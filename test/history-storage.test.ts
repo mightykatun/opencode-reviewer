@@ -7,7 +7,7 @@ import path from "node:path"
 import { build } from "esbuild"
 import { HistorySQL } from "../src/history-schema.js"
 import type { HistorySelection, HistoryTotals, HistoryResolution } from "../src/history-schema.js"
-import { encodeEvent, HistoryInvalid, entryID, reviewID, rootID, sessionID } from "../src/history-records.js"
+import { encodeEvent, HistoryBusy, HistoryInvalid, entryID, reviewID, rootID, sessionID } from "../src/history-records.js"
 import type { HistoryEvent, HistoryOutcome, HistoryPayload, HistoryReview } from "../src/history-records.js"
 import { privateDatabase } from "../src/history-storage-worker.js"
 import { HistoryWorker } from "../src/history-store.js"
@@ -317,15 +317,24 @@ test("two real worker clients concurrently initialize schema and share committed
     platform: "node", format: "cjs", external: ["bun:sqlite", "node:sqlite"] })
   const workers = [new HistoryWorker(bundle.outputFiles[0]!.text), new HistoryWorker(bundle.outputFiles[0]!.text)]
   t.after(async () => { await Promise.all(workers.map(w => w.terminate())); rmSync(directory, { recursive: true, force: true }) })
+  // The worker reports a cold open that lost to the other initializer for longer than
+  // its 250 ms SQLite budget (slow fsync on CI disks) as busy, never initialization.
+  // Like HistoryStore, retry only busy within the 3 s read deadline. Anything else fails.
+  const open = async (worker: HistoryWorker, target: string) => {
+    const end = performance.now() + 3000
+    for (;;) {
+      try { return await worker.call({ type: "open", file: target, adapter: "node" }) }
+      catch (error) { if (!(error instanceof HistoryBusy) || performance.now() >= end) throw error }
+    }
+  }
   // Keep only two actual workers, but exercise cold WAL negotiation repeatedly.
-  // A transient setup BUSY must recover inside its original SQLite wait budget.
   for (let round = 0; round < 50; round++) {
     const cold = path.join(directory, `cold-${round}`, "history-v2.sqlite")
-    assert.deepEqual(await Promise.all(workers.map(w => w.call({ type: "open", file: cold, adapter: "node" }))),
+    assert.deepEqual(await Promise.all(workers.map(w => open(w, cold))),
       [{ environmentKeys: 0, cleanup: true }, { environmentKeys: 0, cleanup: true }])
     await Promise.all(workers.map(w => w.call({ type: "close" })))
   }
-  const ready = await Promise.all(workers.map(w => w.call({ type: "open", file, adapter: "node" })))
+  const ready = await Promise.all(workers.map(w => open(w, file)))
   assert.deepEqual(ready, [{ environmentKeys: 0, cleanup: true }, { environmentKeys: 0, cleanup: true }])
   await Promise.all(workers.map((w, i) => w.call({ type: "apply", writer: `worker${i}`, sequence: 1, event: encodeEvent({
     type: "attemptFinalized", context: { ...context, review: `worker${i}` }, attempt: "1", at: 1, usage: { cost: 1 },
