@@ -5,7 +5,7 @@ import type { View, RequestIdentity } from "./controller.js"
 import type { HostRequest } from "./host-types.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { atLocation, type ReviewLocation } from "./host-locations.js"
-import { hostQueueSnapshot, hostPermissionIdentities, nativeObservationLimit } from "./host-queue.js"
+import { hostPermissionIdentities, nativeObservationLimit } from "./host-queue.js"
 import { refreshNativeFamilies } from "./host-native-observations.js"
 import { setupHostNotifications, type HostNotificationOptions, type ViewerNotifications } from "./host-notifications.js"
 import { PendingRefresh } from "./pending-refresh.js"
@@ -23,6 +23,7 @@ function request(value: PermissionRequest): HostRequest {
 /** Merge scoped reviewer views with this viewer's native queues and event births. */
 export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNotifications, life: PluginLifecycle,
   records: { location: ReviewLocation
+    nativeQueue: HostNotificationOptions["nativeQueue"]
     root?: AncestryReader
     project(request: HostRequest): View<HostRequest>
     openHistory?: HostNotificationOptions["openHistory"]
@@ -62,11 +63,8 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   }
   const ancestry = new SessionAncestry((id, signal) => owned(ctx.client.session.get({ sessionID: id }, { signal })))
   const resolveRoot: AncestryReader = records.root ?? ((id, parent) => ancestry.root(id, parent))
-  const front = (root: string) => hostQueueSnapshot(root, {
-    session, family: id => ctx.data.session.family(id), permissions,
-  })
   const notifications = setupHostNotifications(ctx, state, {
-    signal, nativeQueue: front, resolveRoot, openHistory: records.openHistory, checkpoint: records.checkpoint,
+    signal, nativeQueue: records.nativeQueue, resolveRoot, openHistory: records.openHistory, checkpoint: records.checkpoint,
   })
   // Failed/disabled desktop setup is isolated from the read-only history owner.
   if (!notifications) return
@@ -191,10 +189,12 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     if (stopped || signal.aborted) return
     try {
       notifications.routeChanged()
-      if (!id) { visited = undefined; return }
-      if (deleted.has(id)) return
-      const cached = session(id)
-      if (cached && !here(id, cached.location)) return
+      const cached = id && session(id)
+      if (!id || deleted.has(id) || (cached && !here(id, cached.location))) {
+        if (visited) publish(healthyRoots)
+        visited = undefined
+        return
+      }
       notifications.visit(id)
       if (visited !== id) { visited = id; revision++; invalidate(); void refresh.refresh() }
     } catch { publish(false) }
@@ -226,7 +226,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   const onAbort = () => { void dispose() }
   life.addCleanup(dispose, false)
   life.signal.addEventListener("abort", onAbort, { once: true })
-  if (life.signal.aborted) { void dispose(); return { notifications, refresh, front, visit, views: () => views, dispose, settled } }
+  if (life.signal.aborted) { void dispose(); return { notifications, refresh, visit, views: () => views, dispose, settled } }
   off = ctx.data.listen(({ details: event }) => {
     // Connection revocation belongs to the supervisor, after its checkpoint.
     if (stopped || signal.aborted || event.type === "server.connected") return
@@ -255,5 +255,5 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     views = native.map(records.project)
     publish(healthyRoots)
   }
-  return { notifications, refresh, front, visit, views: () => views, dispose, settled, changed }
+  return { notifications, refresh, visit, views: () => views, dispose, settled, changed }
 }

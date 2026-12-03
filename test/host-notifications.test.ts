@@ -10,7 +10,7 @@ import type { AncestryReader } from "../src/session-ancestry.js"
 import type { HistoryTarget } from "../src/history-records.js"
 import type { NotificationBackend, NotificationClick, NotificationMessage } from "../src/notification-types.js"
 import { HostNotifications, setupHostNotifications, type HostNotificationCheckpoint } from "../src/host-notifications.js"
-import { hostQueueSnapshot, type HostQueueSnapshot } from "../src/host-queue.js"
+import { NativePrompt, type HostQueueSnapshot } from "../src/host-queue.js"
 import { parseNotificationConfig } from "../src/notification-config.js"
 import type { PluginDependencies } from "../src/plugin-dependencies.js"
 
@@ -71,12 +71,13 @@ function fixture(options: Record<string, unknown> = {}, resolveRoot: AncestryRea
       return backend ?? { async show(message, signal) { banners.push(message); signals.push(signal); return { close() {} } }, dispose() {} }
     } },
   }
+  const prompt = new NativePrompt({
+    session: id => context.data.session.get(id), family: id => context.data.session.family(id),
+    permissions: id => context.data.session.permission.list(id),
+  }, () => current)
   const nativeQueue = (root: string): HostQueueSnapshot => {
     if (observedQueue) return observedQueue(root)
-    const queue = hostQueueSnapshot(root, {
-      session: id => context.data.session.get(id), family: id => context.data.session.family(id),
-      permissions: id => context.data.session.permission.list(id),
-    })
+    const queue = prompt.front(root)
     if (!override || queue.state === "unknown") return queue
     if (!nativeOverride) return queue.state === "empty" ? queue : { state: "unknown" }
     const value = queue.family.flatMap(id => permissions.get(id) ?? []).find(value => value.id === nativeOverride)
@@ -370,13 +371,17 @@ test("Safe automation waits silently, mode suspension needs attention, and remin
   f.host.snapshot([{ ...safe, autoApproval: { status: "countdown", seconds: 1 } }]); await settle(); assert.equal(f.banners.length, 0)
   f.host.snapshot([{ request: p, status: "suspended" }]); await settle(); assert.equal(f.banners.length, 1)
   f.permissions.set("root", [disabled, p]); f.host.snapshot([{ request: p, status: "suspended" }])
-  assert.equal(f.signals[0]?.aborted, true)
-  await f.advance(3000); assert.equal(f.banners.length, 1)
-  f.reply(disabled); await settle(); assert.equal(f.banners.length, 1, "handoff does not replay permission initial attention")
-  await f.advance(999); assert.equal(f.banners.length, 1)
-  await f.advance(1); assert.equal(f.banners.length, 2)
-  f.host.snapshot([{ request: p, status: "suspended" }], false)
+  assert.equal(f.signals[0]?.aborted, false)
+  await f.advance(1000); assert.equal(f.banners.length, 2, "the pinned permission still receives reminders")
+  f.route("child")
+  f.host.snapshot([{ request: p, status: "suspended" }])
   assert.equal(f.signals[1]?.aborted, true)
+  await f.advance(3000); assert.equal(f.banners.length, 2)
+  f.reply(disabled); await settle(); assert.equal(f.banners.length, 2, "handoff does not replay permission initial attention")
+  await f.advance(999); assert.equal(f.banners.length, 2)
+  await f.advance(1); assert.equal(f.banners.length, 3)
+  f.host.snapshot([{ request: p, status: "suspended" }], false)
+  assert.equal(f.signals[2]?.aborted, true)
   await f.host.dispose()
 })
 

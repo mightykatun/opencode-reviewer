@@ -1,32 +1,54 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { createSignal } from "solid-js"
+import { createComputed, createRoot, createSignal } from "solid-js"
 import { refreshNativeFamily } from "./host-native-observations.js"
-import { hostPermissionIdentities, hostQueueFront, hostQueueSnapshot, type HostQueueIdentity } from "./host-queue.js"
+import { hostPermissionIdentities, NativePrompt, type HostQueueIdentity } from "./host-queue.js"
 import { PendingRefresh } from "./pending-refresh.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { conversationRoot } from "./route-approval.js"
 
-export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undefined, life: PluginLifecycle) {
+export function setupViewerPrompt(ctx: Plugin.Context, life: PluginLifecycle) {
+  const prompt = new NativePrompt({
+    session: id => ctx.data.session.get(id), family: id => ctx.data.session.family(id),
+    permissions: id => ctx.data.session.permission.list(id),
+  }, () => {
+    const route = ctx.ui.router.current()
+    return route.type === "session" ? route.sessionID : undefined
+  })
+  // Track the mounted prompt even if neither a sidebar nor desktop delivery is active.
+  createRoot(dispose => {
+    life.addCleanup(dispose)
+    createComputed(() => { prompt.observe() })
+  })
+  return prompt
+}
+
+export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undefined, life: PluginLifecycle, prompt: NativePrompt) {
   const session = ctx.data.session
-  const reader = { session: (id: string) => session.get(id), family: (id: string) => session.family(id),
-    permissions: (id: string) => session.permission.list(id) }
+  const reader = { session: (id: string) => session.get(id), family: (id: string) => session.family(id) }
   const work = new TransportOwnership()
   const [verified, setVerified] = createSignal<{ root: string
     front?: HostQueueIdentity }>()
   let revision = 0
-  const head = async (id: string, signal: AbortSignal) => {
+  const verify = async (id: string, signal: AbortSignal, identities: Set<string>) => {
     signal.throwIfAborted()
     await work.track(session.permission.sync(id))
     signal.throwIfAborted()
-    const pending = hostPermissionIdentities(id, await work.track(ctx.client.permission.list({ sessionID: id }, { signal })))
+    const pending = hostPermissionIdentities(id, await work.track(ctx.client.permission.list({ sessionID: id }, { signal })), identities)
     if (!pending) throw Error("Native permissions unavailable")
-    const native = hostPermissionIdentities(id, session.permission.list(id))
-    if (pending[0]?.id !== native?.[0]?.id) {
+    const ids = new Set(pending.map(value => value.id))
+    const agrees = () => {
+      const native = hostPermissionIdentities(id, session.permission.list(id))
+      return native?.length === ids.size && native.every(value => ids.has(value.id))
+    }
+    if (!agrees()) {
+      signal.throwIfAborted()
+      setVerified(undefined)
       session.permission.invalidate(id)
       await work.track(session.permission.sync(id))
+      if (!agrees()) throw Error("Native permissions unavailable")
     }
-    return pending[0] ? { id: pending[0].id, sessionID: id } : undefined
+    return ids
   }
   const refresh = new PendingRefresh({
     get revision() { return revision },
@@ -34,26 +56,27 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
   }, async signal => {
     const root = rootRoute()
     if (!root) return
-    const first = await head(root, signal)
-    if (first) return { root, front: first }
-    const members = await refreshNativeFamily([root], { ...reader, resolveRoot: async () => root,
-      sync: id => session.sync(id), owned: p => work.track(p) }, signal)
-    for (const id of members) {
-      if (id === root) continue
-      const front = await head(id, signal)
-      if (front) return { root, front }
-    }
-    return { root }
+    const shown = prompt.front(root)
+    const members = shown.state === "front" ? [shown.request.sessionID]
+      : await refreshNativeFamily([root], { ...reader, resolveRoot: async () => root,
+        sync: id => session.sync(id), owned: p => work.track(p) }, signal)
+    const identities = new Set<string>(), pending = new Map<string, Set<string>>()
+    for (const id of members) pending.set(id, await verify(id, signal, identities))
+    const queue = prompt.front(root)
+    if (queue.state === "front" && pending.get(queue.request.sessionID)?.has(queue.request.id)) return { root, front: queue.request }
+    if (queue.state === "empty" && !identities.size && queue.family.every(id => pending.has(id))) return { root }
   }, life.signal, (healthy, stale) => { if (!healthy && !stale) setVerified(undefined) })
   const invalidate = () => {
+    prompt.observe()
     revision++
     void refresh.refresh()
   }
   life.addCleanup(ctx.data.listen(({ details }) => {
     if (details.type === "session.moved" || details.type === "session.deleted") invalidate()
     if (details.type === "permission.asked" || details.type === "permission.replied") {
+      const routed = rootRoute()
       const root = conversationRoot(details.data.sessionID, reader.session)
-      if (!root || root === rootRoute()) invalidate()
+      if (!routed || !root || root === routed) invalidate()
     }
   }))
   const tick = setInterval(() => { void refresh.refresh() }, 2000)
@@ -63,12 +86,11 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
     return work.settled()
   })
   void refresh.refresh()
-  return { invalidate, current(root: string) {
+  return { invalidate, nativeQueue: (root: string) => prompt.front(root), current(root: string) {
     const value = verified()
     if (!value || value.root !== root) return
-    if (!value.front) return hostQueueSnapshot(root, reader).state === "empty" ? value : undefined
-    const native = hostQueueFront(root, reader)
-    if (native?.id !== value.front?.id || native?.sessionID !== value.front?.sessionID) return
-    return value
+    const queue = prompt.front(root)
+    if (queue.state === "empty" && !value.front) return value
+    if (queue.state === "front" && queue.request.id === value.front?.id && queue.request.sessionID === value.front.sessionID) return value
   } }
 }

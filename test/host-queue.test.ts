@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { hostFamilyIDs, hostPermissionIdentities, hostQueueFront, hostQueueSnapshot, type HostQueueReader } from "../src/host-queue.js"
+import { hostFamilyIDs, hostPermissionIdentities, NativePrompt, nativeObservationLimit, type HostQueueReader } from "../src/host-queue.js"
 import type { HostRequest } from "../src/host-types.js"
 
 const request = (sessionID: string, id: string, action = "shell"): HostRequest => ({ id, sessionID, action, resources: ["scope"] })
@@ -9,20 +9,184 @@ function fixture() {
     ["deep", { id: "deep", parentID: "child" }]])
   const pending = new Map<string, HostRequest[]>([["root", []], ["child", []], ["deep", []]])
   const reader: HostQueueReader = { session: id => sessions.get(id), family: () => ["deep", "child", "root"], permissions: id => pending.get(id) }
-  return { sessions, pending, reader }
+  let route: string | undefined = "root"
+  const prompt = new NativePrompt(reader, () => route)
+  return { sessions, pending, reader, prompt, front: () => prompt.front("root"),
+    navigate(id?: string) { route = id; return prompt.observe() } }
 }
-test("native root queue is root-first then family/cache order, not ID or event arrival", () => {
+const front = (id: string, sessionID: string, family = ["root", "deep", "child"]) => ({
+  state: "front", request: { id, sessionID }, family,
+})
+
+test("a late start uses root, family and session list order until the shown request is answered", () => {
   const f = fixture()
   f.pending.set("root", [request("root", "z-root", "unknown")])
   f.pending.set("child", [request("child", "a-child")])
   f.pending.set("deep", [request("deep", "z-deep"), request("deep", "a-deep")])
-  assert.equal(hostQueueFront("root", f.reader)?.id, "z-root")
+  assert.deepEqual(f.front(), front("z-root", "root"))
   f.pending.set("root", [])
-  assert.equal(hostQueueFront("root", f.reader)?.id, "z-deep")
+  assert.deepEqual(f.front(), front("z-deep", "deep"))
   f.pending.set("deep", [])
-  assert.equal(hostQueueFront("root", f.reader)?.id, "a-child")
+  assert.deepEqual(f.front(), front("a-child", "child"))
 })
-test("unknown ancestry, unreadable preceding caches, cycles and mismatched ownership fail closed", () => {
+test("a mounted request stays pinned across arrivals and an unreadable cache until it is answered", () => {
+  const f = fixture()
+  const shown = request("child", "shown")
+  f.pending.set("child", [shown])
+  assert.deepEqual(f.front(), front("shown", "child"))
+  f.pending.set("child", [request("child", "another"), shown])
+  f.pending.set("deep", [request("deep", "deep-first")])
+  assert.deepEqual(f.front(), front("shown", "child"))
+  f.pending.delete("deep")
+  f.pending.set("root", [request("root", "root-first")])
+  assert.deepEqual(f.front(), { state: "unknown" })
+  f.pending.set("deep", [])
+  assert.deepEqual(f.front(), front("shown", "child"))
+  f.pending.set("child", [request("child", "another")])
+  assert.deepEqual(f.front(), front("root-first", "root"))
+})
+
+test("a child route shows only its requests and returning to a root starts a new pin", () => {
+  const f = fixture()
+  const shown = request("child", "shown"), next = request("child", "next")
+  f.pending.set("deep", [request("deep", "deep-first")])
+  assert.deepEqual(f.front(), front("deep-first", "deep"))
+  f.pending.set("root", [request("root", "root-first")])
+  f.pending.set("child", [shown])
+  assert.deepEqual(f.front(), front("deep-first", "deep"))
+  assert.deepEqual(f.navigate("child"), front("shown", "child", ["child"]))
+  assert.deepEqual(f.front(), front("root-first", "root"))
+  f.pending.set("child", [next, shown])
+  assert.deepEqual(f.prompt.observe(), front("shown", "child", ["child"]))
+  f.navigate()
+  assert.deepEqual(f.navigate("child"), front("next", "child", ["child"]))
+  f.pending.set("child", [])
+  assert.deepEqual(f.prompt.observe(), { state: "empty", family: ["child"] })
+  assert.deepEqual(f.navigate("root"), front("root-first", "root"))
+})
+
+test("a root remount releases the child's pin even when both routes had shown the same request", () => {
+  const f = fixture()
+  f.pending.set("child", [request("child", "C")])
+  assert.deepEqual(f.front(), front("C", "child"))
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), front("C", "child"))
+  assert.deepEqual(f.navigate("child"), front("C", "child", ["child"]))
+  assert.deepEqual(f.navigate("root"), front("R", "root"))
+})
+
+test("losing the pinned child's list transfers its pin during the unknown observation", () => {
+  const f = fixture()
+  const child = request("child", "C")
+  f.pending.set("child", [child])
+  assert.deepEqual(f.front(), front("C", "child"))
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), front("C", "child"))
+  f.pending.delete("child")
+  assert.deepEqual(f.front(), { state: "unknown" })
+  f.pending.set("child", [child])
+  assert.deepEqual(f.front(), front("R", "root"))
+})
+
+test("a child becomes pinned while the root list is missing and stays pinned when it loads", () => {
+  const f = fixture()
+  f.pending.delete("root")
+  f.pending.set("child", [request("child", "C")])
+  assert.deepEqual(f.front(), { state: "unknown" })
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), front("C", "child"))
+})
+
+test("a sparse list pins the first present request while its observation stays unknown", () => {
+  const f = fixture()
+  const child = request("child", "C"), sparse: HostRequest[] = []
+  sparse[1] = child
+  f.pending.set("child", sparse)
+  assert.deepEqual(f.front(), { state: "unknown" })
+  f.pending.set("child", [child])
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), front("C", "child"))
+})
+
+test("a roster over budget stops before permission reads and leaves an ambiguous pin unknown", () => {
+  const f = fixture()
+  f.pending.set("child", [request("child", "C")])
+  assert.deepEqual(f.front(), front("C", "child"))
+  const family = f.reader.family
+  const reads: string[] = []
+  f.reader.permissions = id => { reads.push(id); return f.pending.get(id) }
+  for (const size of [nativeObservationLimit * 4, nativeObservationLimit]) {
+    const children = Array.from({ length: size }, (_, i) => `child-${i}`)
+    f.reader.family = () => children
+    assert.deepEqual(f.front(), { state: "unknown" })
+    assert.equal(reads.length, 0, "the route also counts toward the family limit")
+  }
+  f.reader.family = family
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), { state: "unknown" }, "neither the old child nor the new first request is proven")
+  f.pending.set("child", [])
+  assert.deepEqual(f.front(), front("R", "root"))
+  f.pending.set("child", [request("child", "C")])
+  assert.deepEqual(f.front(), front("R", "root"))
+})
+
+test("a combined request overflow stops at the offending list before scanning its entries", () => {
+  const f = fixture()
+  const reads: string[] = []
+  let inspected = 0
+  const overBudget = new Proxy(Array<HostRequest>(nativeObservationLimit).fill(request("deep", "later")), {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) inspected++
+      return Reflect.get(target, key, receiver)
+    },
+  })
+  f.reader.permissions = id => { reads.push(id); return f.pending.get(id) }
+  f.pending.set("root", [request("root", "R")])
+  f.pending.set("deep", overBudget)
+  assert.deepEqual(f.front(), { state: "unknown" })
+  assert.deepEqual(reads, ["root", "deep"])
+  assert.equal(inspected, 0)
+  f.pending.set("deep", [request("deep", "D")])
+  assert.deepEqual(f.front(), { state: "unknown" })
+  f.navigate("child")
+  assert.deepEqual(f.navigate("root"), front("R", "root"), "a fresh mount has no ambiguous prior pin")
+})
+
+test("losing session metadata and permission caches drops the pin before recovery", () => {
+  const f = fixture()
+  f.pending.set("child", [request("child", "C")])
+  assert.deepEqual(f.prompt.observe(), front("C", "child"))
+  f.pending.set("root", [request("root", "R")])
+  assert.deepEqual(f.front(), front("C", "child"))
+
+  const sessions = new Map(f.sessions), pending = new Map(f.pending)
+  f.sessions.clear()
+  f.pending.clear()
+  assert.deepEqual(f.prompt.observe(), { state: "unknown" })
+  for (const [id, session] of sessions) f.sessions.set(id, session)
+  for (const [id, requests] of pending) f.pending.set(id, requests)
+  assert.deepEqual(f.front(), front("R", "root"))
+})
+
+test("a request can become pinned while its ancestry or permission ownership is invalid", () => {
+  for (const gap of ["root metadata", "child ancestry", "permission owner", "duplicate identity"]) {
+    const f = fixture()
+    const child = request("child", "C")
+    f.pending.set("child", [child])
+    if (gap === "root metadata") f.sessions.delete("root")
+    if (gap === "child ancestry") f.sessions.set("deep", { id: "deep", parentID: "deep" })
+    if (gap === "permission owner") f.pending.set("child", [request("other", "C")])
+    if (gap === "duplicate identity") f.pending.set("child", [child, child])
+    assert.deepEqual(f.front(), { state: "unknown" }, gap)
+    f.sessions.set("root", { id: "root" })
+    f.sessions.set("deep", { id: "deep", parentID: "child" })
+    f.pending.set("child", [child])
+    f.pending.set("root", [request("root", "R")])
+    assert.deepEqual(f.front(), front("C", "child"), gap)
+  }
+})
+
+test("unknown ancestry, unreadable caches, cycles and mismatched ownership fail closed", () => {
   for (const change of ["ancestry", "cache", "cycle", "owner", "duplicate"] as const) {
     const f = fixture()
     f.pending.set("child", [request("child", "permission")])
@@ -31,11 +195,11 @@ test("unknown ancestry, unreadable preceding caches, cycles and mismatched owner
     if (change === "cycle") f.sessions.set("root", { id: "root", parentID: "child" })
     if (change === "owner") f.pending.set("deep", [request("other", "wrong")])
     if (change === "duplicate") f.reader.family = () => ["deep", "deep"]
-    assert.equal(hostQueueFront("root", f.reader), undefined, change)
+    assert.deepEqual(f.front(), { state: "unknown" }, change)
   }
 })
 
-test("an unknown later queue or ancestry cannot change a known earlier native priority", () => {
+test("an unreadable later member makes even a root request unknown", () => {
   for (const change of ["ancestry", "cache", "owner", "throw"] as const) {
     const f = fixture()
     f.pending.set("root", [request("root", "front")])
@@ -46,24 +210,23 @@ test("an unknown later queue or ancestry cannot change a known earlier native pr
       if (id === "deep") throw Error("Later cache unavailable")
       return f.pending.get(id)
     }
-    assert.deepEqual(hostQueueFront("root", f.reader), { id: "front", sessionID: "root" }, change)
-    assert.deepEqual(hostQueueSnapshot("root", f.reader), { state: "unknown" }, change)
+    assert.deepEqual(f.front(), { state: "unknown" }, change)
   }
 })
 
 test("full native observations distinguish empty, unknown and exact public front", () => {
   const f = fixture()
-  assert.deepEqual(hostQueueSnapshot("root", f.reader), { state: "empty", family: ["root", "deep", "child"] })
+  assert.deepEqual(f.front(), { state: "empty", family: ["root", "deep", "child"] })
   f.pending.set("deep", [request("deep", "z-first"), request("deep", "a-next")])
   f.pending.set("child", [request("child", "earlier-event")])
-  assert.deepEqual(hostQueueSnapshot("root", f.reader), {
+  assert.deepEqual(f.front(), {
     state: "front", family: ["root", "deep", "child"], request: { id: "z-first", sessionID: "deep" },
   })
   f.pending.set("child", [request("child", "z-first")])
-  assert.deepEqual(hostQueueSnapshot("root", f.reader), { state: "unknown" }, "duplicate IDs across owners are unavailable")
+  assert.deepEqual(f.front(), { state: "unknown" }, "duplicate IDs across owners are unavailable")
 })
 
-test("early priority preserves complete current-queue identity validation", () => {
+test("every entry in the route's own queue must have a valid identity", () => {
   for (const values of [
     [request("root", "front"), request("root", "front")],
     [request("root", "front"), request("other", "later")],
@@ -72,8 +235,7 @@ test("early priority preserves complete current-queue identity validation", () =
   ]) {
     const f = fixture()
     f.pending.set("root", values as HostRequest[])
-    assert.equal(hostQueueFront("root", f.reader), undefined)
-    assert.deepEqual(hostQueueSnapshot("root", f.reader), { state: "unknown" })
+    assert.deepEqual(f.front(), { state: "unknown" })
   }
 })
 
@@ -89,7 +251,7 @@ test("full queue health validates later identities, owners, ancestry and observe
     if (change === "family") f.reader.family = () => { throw Error("Family unavailable") }
     if (change === "permissions") f.reader.permissions = () => { throw Error("Queue unavailable") }
     if (change === "metadata") f.reader.session = () => { throw Error("Metadata unavailable") }
-    assert.deepEqual(hostQueueSnapshot("root", f.reader), { state: "unknown" }, change)
+    assert.deepEqual(f.front(), { state: "unknown" }, change)
   }
 })
 
@@ -125,7 +287,7 @@ test("queue identities are bounded globally and do not inspect native request pa
   assert.equal(hostPermissionIdentities("child", [request("child", "extra")], seen), undefined)
   const f = fixture()
   f.pending.set("root", [value])
-  assert.deepEqual(hostQueueSnapshot("root", f.reader), {
+  assert.deepEqual(f.front(), {
     state: "front", family: ["root", "deep", "child"], request: { id: "permission", sessionID: "root" },
   })
 })

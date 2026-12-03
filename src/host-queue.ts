@@ -44,40 +44,72 @@ export function hostPermissionIdentities<T extends HostQueueIdentity>(sessionID:
   return values
 }
 
-/** Full family/queue health, deliberately stricter than early native ownership. */
-export function hostQueueSnapshot(root: string, reader: HostQueueReader): HostQueueSnapshot {
-  try {
-    if (conversationRoot(root, reader.session) !== root) return { state: "unknown" }
-    const family = hostFamilyIDs(root, reader.family(root))
-    if (!family) return { state: "unknown" }
-    const identities = new Set<string>()
-    let first: HostQueueIdentity | undefined
-    for (const id of family) {
-      if (conversationRoot(id, reader.session) !== root) return { state: "unknown" }
-      const requests = hostPermissionIdentities(id, reader.permissions(id), identities)
-      if (!requests) return { state: "unknown" }
-      const head = requests[0]
-      if (!first && head) first = { id: head.id, sessionID: head.sessionID }
-    }
-    return first ? { state: "front", family, request: first } : { state: "empty", family }
-  } catch { return { state: "unknown" } }
+/** Read the same caches as the mounted session, even when its metadata is missing. */
+export function promptList(route: string, reader: HostQueueReader) {
+  const roster = reader.session(route)?.parentID ? [] : reader.family(route)
+  if (!roster || roster.length > nativeObservationLimit) return
+  const family = [route, ...roster.filter(id => id !== route)]
+  if (family.length > nativeObservationLimit) return
+  const queues = []
+  let slots = 0
+  for (const id of family) {
+    const requests = reader.permissions(id)
+    slots += requests?.length ?? 0
+    if (slots > nativeObservationLimit) return
+    queues.push({ id, requests })
+  }
+  return { roster, queues, requests: queues.flatMap(queue => queue.requests ?? []) }
 }
 
-/** Exactly stock V2's root-first family order, including disabled and deep calls.
- * Missing/conflicting ancestry or an unreadable earlier cache cannot yield ownership. */
-export function hostQueueFront(root: string, reader: HostQueueReader): Pick<HostRequest, "id" | "sessionID"> | undefined {
-  try {
-    if (conversationRoot(root, reader.session) !== root) return
-    const ids = hostFamilyIDs(root, reader.family(root))
-    if (!ids) return
-    for (const id of ids) {
-      if (conversationRoot(id, reader.session) !== root) return
-      const requests = hostPermissionIdentities(id, reader.permissions(id))
-      if (!requests) return
-      if (requests.length) {
-        const first = requests[0], identity = first?.id, owner = first?.sessionID
-        return typeof identity === "string" && identity && owner === id ? { id: identity, sessionID: owner } : undefined
-      }
+function verifiedPrompt(route: string, reader: HostQueueReader, list: NonNullable<ReturnType<typeof promptList>>,
+  request: HostQueueIdentity | undefined, rootOnly: boolean): HostQueueSnapshot {
+  const root = conversationRoot(route, reader.session)
+  if (!root || (rootOnly && root !== route)) return { state: "unknown" }
+  const family = hostFamilyIDs(route, list.roster)
+  if (!family) return { state: "unknown" }
+  const identities = new Set<string>()
+  for (const { id, requests } of list.queues) {
+    if ((id !== route && conversationRoot(id, reader.session) !== root)
+      || !hostPermissionIdentities(id, requests, identities)) return { state: "unknown" }
+  }
+  return request ? { state: "front", family, request: { id: request.id, sessionID: request.sessionID } } : { state: "empty", family }
+}
+
+/** Only the mounted session has a pin. Opening any other conversation starts at its first request. */
+export class NativePrompt {
+  private route?: string
+  // null means a skipped list could have changed the native pin. Only a remount
+  // or a bounded list with at most one entry proves the selection again.
+  private shown?: string | null
+  constructor(private reader: HostQueueReader, private routeSession: () => string | undefined) {}
+
+  private mounted() {
+    const route = this.routeSession()
+    if (this.route !== route) {
+      this.route = route
+      this.shown = undefined
     }
-  } catch { return }
+    return route
+  }
+  private select(route: string | undefined, mounted: boolean, rootOnly: boolean): HostQueueSnapshot {
+    if (!route) return { state: "unknown" }
+    try {
+      const list = promptList(route, this.reader)
+      if (!list) {
+        if (mounted) this.shown = null
+        return { state: "unknown" }
+      }
+      const previous = mounted ? this.shown : undefined
+      if (previous === null && list.requests.length > 1) return { state: "unknown" }
+      const request = list.requests.find(entry => entry?.id === previous) ?? list.requests[0]
+      if (mounted) this.shown = request?.id
+      return verifiedPrompt(route, this.reader, list, request, rootOnly)
+    } catch { return { state: "unknown" } }
+  }
+  observe() {
+    return this.select(this.mounted(), true, false)
+  }
+  front(root: string): HostQueueSnapshot {
+    return this.select(root, root === this.mounted(), true)
+  }
 }

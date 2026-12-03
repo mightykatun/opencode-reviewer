@@ -6,11 +6,13 @@ import type { HostNotificationCheckpoint } from "./host-notifications.js"
 import { PluginLifecycle } from "./plugin-lifecycle.js"
 import type { PluginDependencies } from "./plugin-dependencies.js"
 import { viewerFeed, type ViewerSnapshot } from "./viewer-feed.js"
+import { setupViewerPrompt } from "./viewer-front.js"
+import type { NativePrompt } from "./host-queue.js"
 
 type Layer = Parameters<Plugin.Context["keymap"]["layer"]>[0]
 
 function install(ctx: Plugin.Context, life: PluginLifecycle, dependencies: PluginDependencies, home: ViewerLocation,
-  lookup: (location: ReviewLocation) => ViewerLocation | undefined, checkpoint?: HostNotificationCheckpoint) {
+  lookup: (location: ReviewLocation) => ViewerLocation | undefined, prompt: NativePrompt, checkpoint?: HostNotificationCheckpoint) {
   const location = home.feed.location
   const client = ctx.client
   const layers: Layer[] = []
@@ -26,7 +28,7 @@ function install(ctx: Plugin.Context, life: PluginLifecycle, dependencies: Plugi
   } })
   const scoped = new Proxy(ctx, { get: (target, key) =>
     key === "keymap" ? keymap : key === "location" ? location : key === "client" ? client : Reflect.get(target, key) })
-  const runtime = setupHostRuntime(scoped, life, dependencies, home, lookup, checkpoint)
+  const runtime = setupHostRuntime(scoped, life, dependencies, home, lookup, prompt, checkpoint)
   collecting = false
   life.addCleanup(ctx.ui.slot({ append: "app", render() {
     for (const layer of layers) ctx.keymap.layer(layer)
@@ -39,6 +41,7 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
   type Scope = ViewerLocation & { life: PluginLifecycle
     runtime?: ReturnType<typeof install> }
   const scopes = new Map<string, Scope>()
+  const prompt = setupViewerPrompt(ctx, life)
   const notifications = new Map<string, HostNotificationCheckpoint>()
   const retiring = new Set<Promise<void>>()
   const [membership, setMembership] = createSignal(0)
@@ -83,7 +86,7 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
       }, dependencies.observer)
       const scope: Scope = { feed, snapshot, life: child }
       scopes.set(key, scope)
-      scope.runtime = install(ctx, child, dependencies, scope, lookup, notifications.get(key))
+      scope.runtime = install(ctx, child, dependencies, scope, lookup, prompt, notifications.get(key))
       notifications.delete(key)
       changed = true
     }

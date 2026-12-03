@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { CliRenderEvents } from "@opentui/core"
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
-import { viewerFront } from "./viewer-front.js"
+import { setupViewerPrompt, viewerFront } from "./viewer-front.js"
 import { viewerHistory } from "./viewer-history.js"
 import type { ViewerChange, ViewerFeed, ViewerRow, ViewerSnapshot } from "./viewer-feed.js"
 import type { RequestIdentity, View } from "./controller.js"
@@ -26,7 +26,7 @@ export interface ViewerLocation {
 }
 export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dependencies: PluginDependencies,
   home: ViewerLocation, lookup: (location: ReviewLocation) => ViewerLocation | undefined,
-  previousNotifications?: HostNotificationCheckpoint) {
+  prompt = setupViewerPrompt(ctx, life), previousNotifications?: HostNotificationCheckpoint) {
   const { location, rpc } = home.feed
   const options = { location, signal: life.signal }
   const session = (id: string) => ctx.data.session.get(id)
@@ -40,7 +40,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
   const history = viewerHistory(home.feed, available)
   const records = setupHostHistory(ctx, life, { rootRoute, available, reader: history.reader, historyProbe: dependencies.historyProbe,
     sidebarOwner: sidebar, sidebarGeometry: geometry })
-  const front = viewerFront(ctx, rootRoute, life)
+  const front = viewerFront(ctx, rootRoute, life, prompt)
   const owner = (sessionID: string) => {
     const location = reviewLocation(session(sessionID)?.location)
     return location && lookup(location)
@@ -68,7 +68,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     if (!queue) return
     if (queue.front) {
       const row = find(queue.front.sessionID, queue.front.id)
-      if (row?.root === root && row.head && !row.view.resolved && !["identifying", "suspended", "unrelated"].includes(row.view.status)) return row
+      if (row?.root === root && !row.view.resolved && !["identifying", "suspended", "unrelated"].includes(row.view.status)) return row
       return
     }
     const last = previous()
@@ -190,10 +190,10 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
             automation: sessionID => owner(sessionID)?.snapshot()?.automation,
             sound: customSounds === true ? async (kind, signal, format) =>
               await rpc.sound({ kind, format }, { location, signal }) as BundledSound | null : undefined }, desktop, {
-            location, checkpoint, openHistory,
+            location, checkpoint, openHistory, nativeQueue: front.nativeQueue,
             project: request => {
               const row = find(request.sessionID, request.id)
-              if (row) return row.head ? { ...row.view, request } : { request, status: "identifying" }
+              if (row) return { ...row.view, request }
               return { request, status: owner(request.sessionID)?.snapshot()?.review.enabled ? "identifying" : "unavailable" }
             },
           })

@@ -8,6 +8,7 @@ import type { HostRequest } from "../src/host-types.js"
 import type { NotificationMessage } from "../src/notification-types.js"
 import type { AncestryReader } from "../src/session-ancestry.js"
 import { setupHostNotificationOnly } from "../src/host-notification-runtime.js"
+import { NativePrompt } from "../src/host-queue.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { PendingRefresh } from "../src/pending-refresh.js"
 import { parseNotificationConfig } from "../src/notification-config.js"
@@ -93,7 +94,9 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
       async show(message, signal) { banners.push(message); signals.push(signal); return { close() {} } },
       dispose() { backendDisposed++ },
     }) } }
-  const records = { location, root: (id: string, signal: AbortSignal) => hooks.ancestry(id, signal),
+  const prompt = new NativePrompt({ session: id => ctx.data.session.get(id), family: id => ctx.data.session.family(id),
+    permissions: id => ctx.data.session.permission.list(id) }, () => current)
+  const records = { location, nativeQueue: (root: string) => prompt.front(root), root: (id: string, signal: AbortSignal) => hooks.ancestry(id, signal),
     project: (request: HostRequest) => ({ request, status: unavailable === "configuration" ? "unavailable" as const : "suspended" as const }) }
   let runtime: NonNullable<ReturnType<typeof setupHostNotificationOnly>>
   const compose = (pluginState: ViewerNotifications) => {
@@ -420,11 +423,34 @@ for (const unavailable of ["configuration", "companion"] as const) {
     assert.ok(!f.syncs.some(value => value.endsWith(":unvisited") || value.endsWith(":foreign")))
     const fresh = permission("fresh", "deep")
     f.permissions.set("deep", [fresh]); f.ask(fresh); await f.flush()
-    assert.equal(f.banners.length, 0, "root native head blocks descendants regardless of birth order")
+    assert.equal(f.banners.length, 0, "the root baseline remains pinned")
     f.reply(baseline); await f.flush()
     assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["attention", "root"]])
     f.ask(fresh); await f.flush(); assert.equal(f.banners.length, 1)
     assert.deepEqual(f.unexpected, [], "no companion, client transport, controller or second app surface")
+  })
+}
+
+for (const destination of ["child", "foreign"]) {
+  test(`a pinned descendant keeps attention until leaving the root route for ${destination}`, async t => {
+    const f = fixture()
+    t.after(() => f.life.stop())
+    await f.flush()
+    const child = permission("shown", "deep"), root = permission("opening")
+    f.permissions.set("deep", [child])
+    f.ask(child)
+    await f.flush()
+    const announced = (id: string) => f.runtime.notifications.policy.announced("permission", id)
+    assert.deepEqual(announced(child.id), ["attention"])
+    f.permissions.set("root", [root])
+    f.ask(root)
+    await f.flush()
+    assert.deepEqual(announced(root.id), [])
+    assert.equal(f.banners.length, 1)
+    f.route(destination)
+    await tick()
+    assert.deepEqual(announced(root.id), ["attention"], "route change hands off without waiting for a permission event or poll")
+    assert.equal(f.banners.length, 2)
   })
 }
 
@@ -568,7 +594,8 @@ test("descendant failures and interrupted/aborted executions do not produce term
 test("notification backend setup failure does not acquire listeners, polling or UI", async t => {
   const f = fixture(); t.after(() => f.life.stop()); await f.runtime.dispose()
   f.state.dependencies.notifications = () => { throw Error("Desktop unavailable") }
-  const records = { location, root: async (id: string) => id, project: (request: HostRequest) => ({ request, status: "unavailable" as const }) }
+  const records = { location, nativeQueue: () => ({ state: "unknown" as const }), root: async (id: string) => id,
+    project: (request: HostRequest) => ({ request, status: "unavailable" as const }) }
   assert.equal(setupHostNotificationOnly(f.ctx, f.state, f.life, records), undefined)
   assert.equal(f.listening(), false)
   assert.deepEqual(f.unexpected, [])

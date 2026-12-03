@@ -39,7 +39,7 @@ export interface HostNotificationCheckpoint {
 
 export interface HostNotificationOptions {
   resolveRoot: AncestryReader
-  /** Actual public native ownership, including disabled/unsupported permissions. */
+  /** The mounted root's pinned prompt, or the first request on opening another root. */
   nativeQueue(root: string): HostQueueSnapshot
   signal: AbortSignal
   openHistory?(sessionID: string, target: HistoryTarget, lease: NotificationClickLease): void | Promise<void>

@@ -165,7 +165,7 @@ test("subscription loss clears the last report once even when every replacement 
   assert.deepEqual(published, ["baseline:1", "baseline:undefined", "baseline:2"])
 })
 
-test("viewer setup subscribes per location without reading terminal settings and replaces subscriptions after a gap", async t => {
+test("same-route reconnect replaces location subscriptions and verifies the terminal's existing pin", async t => {
   const f = viewerFixture()
   t.after(() => f.life.stop())
   const life = new PluginLifecycle()
@@ -190,13 +190,32 @@ test("viewer setup subscribes per location without reading terminal settings and
       return () => {} } } },
     ui: { value: { ...f.ctx.ui, tabs: { enabled: () => true, list: () => [{ sessionID: "other" }, { sessionID: "child" }] } } },
   })
-  setupCli(ctx, life, {})
+  const child = { id: "C", sessionID: "child", action: "shell", resources: [] }
+  const parent = { ...child, id: "R", sessionID: "root" }
+  f.snapshot.views = [child, parent].map(request => ({ root: "root", attempt: request.id, head: true,
+    view: { request, review: request.id, status: "analyzing" } }))
+  for (const queue of [f.native, f.pending]) queue.set("child", [child])
+  const cli = setupCli(ctx, life, {})
   await tick()
   assert.deepEqual(calls.sort(), ["/other", "/server/project"])
+  assert.equal(cli.runtime?.selected()?.view.request.id, "C")
+  for (const queue of [f.native, f.pending]) queue.set("root", [parent])
+  await f.refresh()
+  assert.equal(cli.runtime?.selected()?.view.request.id, "C")
+  const before = cli.runtime
   connected()
+  assert.notEqual(cli.runtime, before)
+  assert.equal(cli.runtime?.selected(), undefined, "verification belongs to the new connection")
   await tick()
   assert.equal(retired, 2)
   assert.equal(calls.length, 4)
+  assert.equal(cli.runtime?.selected()?.view.request.id, "C")
   await life.stop()
   assert.equal(retired, 4)
+
+  const next = new PluginLifecycle()
+  t.after(() => next.stop())
+  const reloaded = setupCli(ctx, next, {})
+  await tick()
+  assert.equal(reloaded.runtime?.selected()?.view.request.id, "R", "plugin disposal drops the pin")
 })

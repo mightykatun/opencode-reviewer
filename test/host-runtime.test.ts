@@ -46,12 +46,68 @@ test("the native family front selects by root, session and permission even when 
       attempt: child.attempt, action: "cancel" } },
   ])
   f.snapshot.views = [{ ...child, head: false }]
-  assert.equal(f.runtime.selected(), undefined)
+  assert.equal(f.runtime.selected(), f.snapshot.views[0], "the server head flag does not select the TUI prompt")
   f.route({ type: "session", sessionID: "child" })
   assert.equal(f.runtime.rootRoute(), undefined)
   assert.equal(f.runtime.selected(), undefined)
   f.runtime.control("b", child.attempt, "expedite")
   assert.equal(f.calls.filter(call => call.method === "control").length, 1)
+})
+
+test("the sidebar verifies the pinned identity even behind another request in the same session", async t => {
+  const f = viewerFixture()
+  t.after(() => f.life.stop())
+  const shown = row("shown", "child"), earlier = row("earlier-in-list", "child"), parent = row("parent", "root")
+  f.snapshot.views = [parent, earlier, shown]
+  for (const queue of [f.native, f.pending]) queue.set("child", [shown.view.request])
+  await f.refresh()
+  assert.equal(f.runtime.selected(), shown)
+  shown.head = false
+  for (const queue of [f.native, f.pending]) {
+    queue.set("child", [earlier.view.request, shown.view.request])
+    queue.set("root", [parent.view.request])
+  }
+  await f.refresh()
+  assert.equal(f.runtime.selected(), shown)
+  f.pending.set("child", [earlier.view.request])
+  await f.refresh()
+  assert.equal(f.runtime.selected(), undefined, "matching first entries cannot verify a missing pinned request")
+  f.pending.set("child", [earlier.view.request, shown.view.request])
+  f.route({ type: "home" })
+  await f.refresh()
+  f.route({ type: "session", sessionID: "root" })
+  await f.refresh()
+  assert.equal(f.runtime.selected(), parent)
+})
+
+test("a disproven report and its controls are withdrawn before corrective sync finishes", async t => {
+  const f = viewerFixture()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  t.after(async () => { release(); await f.life.stop() })
+  const first = row("first", "root"), next = row("next", "root")
+  f.snapshot.views = [first, next]
+  for (const queue of [f.native, f.pending]) queue.set("root", [first.view.request])
+  await f.refresh()
+  assert.equal(f.runtime.selected(), first)
+
+  let correcting = false
+  t.mock.method(f.ctx.data.session.permission, "invalidate", () => { correcting = true })
+  t.mock.method(f.ctx.data.session.permission, "sync", async () => {
+    if (correcting) {
+      await held
+      f.native.set("root", [next.view.request])
+    }
+  })
+  f.pending.set("root", [next.view.request])
+  await f.refresh()
+  assert.equal(correcting, true)
+  assert.equal(f.runtime.selected(), undefined)
+  f.runtime.control("first", first.attempt, "cancel")
+  assert.equal(f.calls.some(call => call.method === "control"), false)
+  release()
+  await tick()
+  assert.equal(f.runtime.selected(), next)
 })
 
 for (const condition of ["present", "finished", "navigated"] as const) {
