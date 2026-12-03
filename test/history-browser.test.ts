@@ -10,6 +10,8 @@ import { historyLayout, historyMetadata } from "../src/history-layout.js"
 import { uiText } from "../src/ui-text.js"
 import { SessionAncestry } from "../src/session-ancestry.js"
 import { HistoryCoordinator } from "../src/history-coordinator.js"
+import { viewerHistory } from "../src/viewer-history.js"
+import type { ViewerFeed } from "../src/viewer-feed.js"
 
 const tick = async () => { for (let n = 0; n < 8; n++) await Promise.resolve() }
 const entry = "a".repeat(64)
@@ -17,16 +19,23 @@ const selection: HistorySelection = { revision: 1, total: 1, rank: 1, entry,
   order: { completed: 1, tie: "r", id: entry }, record: { outcome: "manual",
     context: { root: "root", session: "root", permission: "p", review: "r", category: "bash", configuredModel: "m", provider: "https://example.com" },
     payload: { safe: true, completedAt: 1, desc: "report" } } }
-function fixture(t: any, ancestry: (id: string, signal: AbortSignal) => Promise<string> = async () => "root") {
-  const pending: { query: HistoryQuery; resolve: (s: HistorySelection) => void; reject: () => void }[] = []
-  let commit = () => {}
+function fixture(t: any, history?: (id: string, signal: AbortSignal) => Promise<HistorySelection>) {
+  const pending: { query: HistoryQuery; signal: AbortSignal; resolve: (s: HistorySelection) => void; reject: () => void }[] = []
   let published: HistoryViewState | undefined
-  const controller = new HistoryController({
-    query: query => new Promise((resolve, reject) => pending.push({ query, resolve, reject: () => reject(Error()) })),
-    onCommit: cb => { commit = cb; return () => {} }, onWriteFailure: () => () => {},
-  }, ancestry, state => { published = state })
+  const adapter = viewerHistory({
+    signal: new AbortController().signal, location: { directory: "/project" },
+    rpc: { history: (input: { sessionID: string }, options: { signal: AbortSignal }) => {
+      const { sessionID, ...cursor } = input
+      if (history) return history(sessionID, options.signal)
+      return new Promise((resolve, reject) => pending.push({
+        query: { type: "history", root: sessionID, ...cursor }, signal: options.signal,
+        resolve, reject: () => reject(Error("RPC unavailable")),
+      }))
+    } },
+  } as unknown as ViewerFeed, () => true)
+  const controller = new HistoryController(adapter.reader, state => { published = state })
   t.after(() => controller.dispose())
-  return { controller, pending, commit: () => commit(), get published() { return published } }
+  return { controller, pending, commit: adapter.changed, get published() { return published } }
 }
 test("history has independent exact copy and extreme footer layouts", () => {
   assert.deepEqual(uiText.history.outcomes, { auto: "Auto approved", manual: "Manually approved", approved: "Manually approved", cancelled: "Canceled", rejected: "Rejected" })
@@ -53,35 +62,44 @@ test("historical metadata order, fallback, usage independence and control saniti
   const unsafe = historyMetadata({ ...selection.record!, payload: { ...selection.record!.payload, reportedModel: "x\x1b[31m\u202ey" } })
   assert.ok(!unsafe.includes("\x1b")); assert.ok(!unsafe.includes("\u202e")); assert.ok(!unsafe.includes("lifetime"))
 })
-test("real bounded ancestry is available without loading disabled or invalid mode records", async t => {
-  let loads = 0
+test("the history RPC receives the selected descendant and resolves its root on the server", async t => {
+  const sessions: string[] = [], roots: string[] = []
   const ancestry = new SessionAncestry(async id => ({ id, ...(id === "child" ? { parentID: "root" } : {}) }))
-  const f = fixture(t, (id, signal) => ancestry.root(id, signal))
-  f.controller.open("child"); await tick()
-  assert.equal(loads, 0); assert.equal((f.pending[0]!.query as any).root, "root")
+  const h = new HistoryCoordinator({ admit: () => true, query: async () => selection, onCommit: () => () => {} },
+    (id, signal) => ancestry.root(id, signal))
+  t.after(() => h.dispose())
+  const f = fixture(t, async (id, signal) => {
+    sessions.push(id); roots.push(await h.root(id, signal)); return selection
+  })
+  f.controller.open("child"); await settle()
+  assert.deepEqual(sessions, ["child"]); assert.deepEqual(roots, ["root"])
+  assert.equal(f.controller.state.selection, selection)
 })
-for (const kind of ["missing", "cycle", "depth"] as const) test(`history rejects actual ${kind} ancestry without mode loads or guessed queries`, async t => {
+for (const kind of ["missing", "cycle", "depth"] as const) test(`history RPC reports unavailable for server ${kind} ancestry`, async t => {
+  const sessions: string[] = []
   const ancestry = new SessionAncestry(async id => {
     if (kind === "missing") return undefined
     return { id, parentID: kind === "cycle" ? id : String(Number(id) + 1) } as any
   })
-  const f = fixture(t, (id, signal) => ancestry.root(id, signal))
+  const f = fixture(t, async (id, signal) => {
+    sessions.push(id); await ancestry.root(id, signal); return selection
+  })
   f.controller.open("0"); await settle()
-  assert.equal(f.controller.state.status, "error"); assert.equal(f.pending.length, 0)
+  assert.equal(f.controller.state.status, "error"); assert.deepEqual(sessions, ["0"])
 })
-test("unavailable ancestry retries after two seconds and close cancels further retry", async t => {
+test("unavailable history RPC retries after two seconds and close cancels polling", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
   let attempts = 0
-  const f = fixture(t, async () => { if (++attempts === 1) throw Error("unavailable"); return "root" })
+  const f = fixture(t, async () => { if (++attempts === 1) throw Error("unavailable"); return selection })
   f.controller.open("child"); await tick(); assert.equal(f.controller.state.status, "error")
   t.mock.timers.tick(1999); await tick(); assert.equal(attempts, 1)
   t.mock.timers.tick(1); await tick(); assert.equal(attempts, 2)
-  f.pending.shift()!.resolve(selection); await tick(); assert.equal(f.controller.state.status, "ready")
+  assert.equal(f.controller.state.status, "ready")
   f.controller.close(); t.mock.timers.tick(4000); await tick(); assert.equal(attempts, 2)
 })
 test("open, insertion refresh, replacement and repeat preserve identity but reset appropriate scroll", async t => {
   const f = fixture(t), c = f.controller
-  c.open("child"); await tick(); assert.deepEqual(f.pending[0]!.query, { type: "history", root: "root" })
+  c.open("child"); await tick(); assert.deepEqual(f.pending[0]!.query, { type: "history", root: "child" })
   f.pending.shift()!.resolve(selection); await tick(); c.scroll = 17
   f.commit(); f.pending.shift()!.resolve({ ...selection, total: 2 }); await tick()
   assert.equal(c.scroll, 17); assert.equal(c.state.selection?.entry, entry)
@@ -138,15 +156,6 @@ test("temporary read failure preserves scroll and requests layout restoration fo
   assert.equal(c.scroll, 17)
   assert.ok(c.state.reset > reset, "the remounted Markdown must restore its saved offset after layout")
   c.recordScroll(23); assert.equal(c.scroll, 23)
-})
-test("late ancestry cannot reopen, invalid roots show error and never query a guessed scope", async t => {
-  let resolve!: (root: string) => void
-  const f = fixture(t, () => new Promise(r => { resolve = r }))
-  f.controller.open("missing"); f.controller.close(); resolve("root"); await tick()
-  assert.equal(f.pending.length, 0)
-  const invalid = fixture(t, async () => { throw Error("cycle/depth/missing") })
-  invalid.controller.open("invalid"); await tick()
-  assert.equal(invalid.controller.state.status, "error"); assert.equal(invalid.pending.length, 0)
 })
 test("selection races discard old reads and navigation ends do not issue queries", async t => {
   const f = fixture(t), c = f.controller
@@ -244,7 +253,7 @@ test("targeted history waits for its report and retains actual read cleanup owne
   const c = new HistoryController({
     onCommit: cb => { commit = cb; return () => {} }, onWriteFailure: () => () => {},
     query: () => ++reads === 1 ? read : Promise.resolve(targeted),
-  }, async () => "root", () => {})
+  }, () => {})
   t.after(() => c.dispose())
   c.openPermission("root", target, () => ready++); await tick()
   finish({ revision: 1, total: 0, rank: 0 }); await tick()
@@ -254,45 +263,39 @@ test("targeted history waits for its report and retains actual read cleanup owne
   assert.equal(reads, 2); assert.equal(c.state.open, true); assert.equal(ready, 1)
 })
 
-test("production ancestry composition coalesces history reopen storms until the actual read settles", async t => {
-  const pending: { id: string; resolve: (v: { id: string }) => void }[] = []
-  const ancestry = new SessionAncestry(id => new Promise(resolve => pending.push({ id, resolve })))
-  const h = new HistoryCoordinator({ admit: () => true, query: async () => ({ revision: 0, total: 0, rank: 0 }), onCommit: () => () => {} }, (id, signal) => ancestry.root(id, signal))
-  const f = fixture(t, (id, signal) => h.root(id, signal))
-  try {
-    f.controller.open("old"); await settle()
-    for (let n = 0; n < 25; n++) { f.controller.open(`new-${n}`); await settle() }
-    assert.equal(pending.length, 1, "caller abort must not release physical ancestry ownership")
-    pending[0]!.resolve({ id: "old" }); await settle()
-    assert.deepEqual(pending.map(p => p.id), ["old", "new-24"])
-    pending[1]!.resolve({ id: "new-24" }); await settle()
-    assert.equal((f.pending[0]!.query as any).root, "new-24")
-  } finally {
-    f.controller.dispose(); h.dispose()
-    for (const p of pending) p.resolve({ id: p.id })
-    await settle()
-  }
+test("changing the selected session aborts the RPC and drops its late response", async t => {
+  const f = fixture(t)
+  f.controller.open("old")
+  const old = f.pending.shift()!
+  f.controller.open("new")
+  const current = f.pending.shift()!
+  assert.equal(old.signal.aborted, true)
+  assert.equal(current.signal.aborted, false)
+  assert.deepEqual(current.query, { type: "history", root: "new" })
+  current.resolve({ ...selection, total: 2 }); await tick()
+  old.resolve({ ...selection, total: 99 }); await tick()
+  assert.equal(f.controller.state.selection?.total, 2)
+  f.controller.close()
+  assert.equal(current.signal.aborted, true)
 })
 
-for (const outcome of ["resolve", "reject"] as const) test(`production history deadline retries retain ancestry cleanup through late ${outcome} and close`, async t => {
+for (const outcome of ["resolve", "reject"] as const) test(`history refresh retains RPC cleanup through late ${outcome} and close`, async t => {
   const clock = monotonicTimers(t, true)
-  let release!: (v: { id: string }) => void, reject!: (e: Error) => void, cleanup!: () => void, calls = 0
-  const actual = new Promise<{ id: string }>((yes, no) => { release = yes; reject = no })
+  let release!: (v: HistorySelection) => void, reject!: (e: Error) => void, cleanup!: () => void, calls = 0
+  const actual = new Promise<HistorySelection>((yes, no) => { release = yes; reject = no })
   const cleaning = new Promise<void>(yes => { cleanup = yes })
-  const ancestry = new SessionAncestry(async () => {
-    calls++; try { return await actual } finally { await cleaning }
-  })
-  const h = new HistoryCoordinator({ admit: () => true, query: async () => ({ revision: 0, total: 0, rank: 0 }), onCommit: () => () => {} }, (id, signal) => ancestry.root(id, signal))
-  const f = fixture(t, (id, signal) => h.root(id, signal))
+  const controller = new HistoryController({
+    query: () => { calls++; return Object.assign(actual, { settled: cleaning }) }, onCommit: () => () => {},
+  }, () => {})
   try {
-    f.controller.open("old"); await settle(); clock.tick(5000); await settle()
-    assert.equal(f.controller.state.status, "error")
+    controller.open("old"); await settle()
     for (let n = 0; n < 10; n++) { clock.tick(2000); await settle() }
     assert.equal(calls, 1)
-    if (outcome === "resolve") release({ id: "old" }); else reject(Error("late failure"))
+    if (outcome === "resolve") release(selection); else reject(Error("late failure"))
     await settle(); assert.equal(calls, 1)
-    f.controller.close(); cleanup(); await settle()
+    assert.equal(controller.state.status, outcome === "resolve" ? "ready" : "error")
+    controller.close(); cleanup(); await settle()
     clock.tick(10000); await settle()
-    assert.equal(calls, 1); assert.equal(f.pending.length, 0); assert.equal(f.controller.state.open, false)
-  } finally { f.controller.dispose(); h.dispose(); release({ id: "old" }); cleanup(); await settle() }
+    assert.equal(calls, 1); assert.equal(controller.state.open, false)
+  } finally { controller.dispose(); release(selection); cleanup(); await settle() }
 })

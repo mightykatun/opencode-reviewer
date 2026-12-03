@@ -21,16 +21,14 @@ export interface HostHistoryRuntimeOptions {
 
 export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifecycle, options: HostHistoryRuntimeOptions) {
   const connected = () => !lifecycle.signal.aborted && options.available()
-  // The RPC resolves the named session on the server.
-  const session = async (id: string) => id
   const [state, setState] = createSignal<HistoryViewState>({ open: false, status: "loading", reset: 0 })
-  const browser = new HistoryController(options.reader, session, setState)
+  const browser = new HistoryController(options.reader, setState)
   const historyInput: HostHistoryInput | undefined = options.historyProbe
     ? { interactive: () => false, scroll: () => {} } : undefined
   const [statisticsState, setStatisticsState] = createSignal<StatisticsState>({
     open: false, view: "lifetime", unavailable: false, ancestry: "none",
   })
-  const statistics = new StatisticsController(options.reader, session, setStatisticsState)
+  const statistics = new StatisticsController(options.reader, setStatisticsState)
   const statisticsUI = setupHostStatistics(context, statistics, statisticsState, connected)
   lifecycle.addCleanup(() => {
     statisticsUI.close()

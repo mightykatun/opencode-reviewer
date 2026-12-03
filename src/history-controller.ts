@@ -1,7 +1,6 @@
 import { HistoryRefresh, type HistoryReader } from "./history-refresh.js"
 import type { HistorySelection } from "./history-schema.js"
 import type { HistoryQuery, HistoryTarget } from "./history-records.js"
-import type { AncestryRead, AncestryReader } from "./session-ancestry.js"
 
 export interface HistoryViewState {
   open: boolean; status: "loading" | "ready" | "error"; selection?: HistorySelection; reset: number
@@ -13,17 +12,11 @@ export class HistoryController {
   scroll = 0
   private generation = 0
   private session?: string
-  private root?: string
   private refresh?: HistoryRefresh
-  private abort?: AbortController
-  private retry?: ReturnType<typeof setTimeout>
   private stopped = false
-  private lookup = false
-  private lookupAgain = false
   private target?: HistoryTarget & { until: number; ready: () => void }
   private targetTimeout?: ReturnType<typeof setTimeout>
-  constructor(private store: HistoryReader,
-    private ancestry: AncestryReader, private publish: (state: HistoryViewState) => void) {}
+  constructor(private store: HistoryReader, private publish: (state: HistoryViewState) => void) {}
   private update(value: Partial<HistoryViewState>) { this.state = { ...this.state, ...value }; this.publish(this.state) }
   recordScroll(offset: number) { if (this.state.status === "ready") this.scroll = offset }
   isCurrent(session: string) { return !this.stopped && this.state.open && this.session === session }
@@ -43,59 +36,35 @@ export class HistoryController {
     this.update({ open: !target, status: "loading", selection: undefined, reset: this.state.reset + 1 })
     const generation = this.generation
     if (target) this.targetTimeout = setTimeout(() => { if (generation === this.generation) this.close() }, 5000)
-    this.abort = new AbortController()
-    void this.resolve(this.generation, session, this.abort.signal)
-  }
-  private async resolve(generation: number, session: string, signal: AbortSignal) {
-    if (this.stopped || signal.aborted || generation !== this.generation) return
-    if (this.lookup) { this.lookupAgain = true; return }
-    this.lookup = true; this.lookupAgain = false
-    let read: AncestryRead | undefined
-    try {
-      read = this.ancestry(session, signal)
-      const root = await read
-      if (generation !== this.generation || signal.aborted) return
-      this.root = root
-      this.refresh = new HistoryRefresh(this.store, this.query(), result => {
-        if (generation !== this.generation || (!this.state.open && !this.target)) return
-        if (!result || !("rank" in result)) { if (!this.target) this.update({ status: "error" }); return }
-        if (result.deleted) { this.close(); return }
-        const target = this.target
-        if (target) {
-          if (performance.now() >= target.until) { this.close(); return }
-          const context = result.record?.context
-          if (!result.entry || !context || context.root !== root
-            || context.session !== target.session || context.permission !== target.permission) return
-          clearTimeout(this.targetTimeout); this.target = undefined
-        }
-        const previous = this.state.selection
-        const replaced = previous?.entry !== result.entry || previous?.order?.tie !== result.order?.tie
-          || JSON.stringify(previous?.record?.payload) !== JSON.stringify(result.record?.payload)
-        if (replaced) this.scroll = 0
-        // Loading/error messages replace Markdown and collapse its scroll extent.
-        // Recovery of the same payload must restore layout without losing its offset.
-        const restore = replaced || this.state.status !== "ready"
-        this.update({ open: true, status: "ready", selection: result, reset: this.state.reset + Number(restore) })
-        // Poll by stable identity, never repeat a direction or jump to a new arrival.
-        this.refresh?.retain(this.query())
-        if (target && generation === this.generation) { try { target.ready() } catch {} }
-      })
-    } catch {
-      if (generation !== this.generation || signal.aborted) return
-      if (!this.target) this.update({ status: "error" })
-      this.retry = setTimeout(() => void this.resolve(generation, session, signal), 2000)
-    } finally {
-      await read?.settled?.catch(() => {})
-      this.lookup = false
-      if (!this.stopped && this.lookupAgain && this.session && this.abort && !this.abort.signal.aborted) {
-        clearTimeout(this.retry)
-        void this.resolve(this.generation, this.session, this.abort.signal)
+    this.refresh = new HistoryRefresh(this.store, this.query(), result => {
+      if (generation !== this.generation || (!this.state.open && !this.target)) return
+      if (!result || !("rank" in result)) { if (!this.target) this.update({ status: "error" }); return }
+      if (result.deleted) { this.close(); return }
+      const target = this.target
+      if (target) {
+        if (performance.now() >= target.until) { this.close(); return }
+        const context = result.record?.context
+        // Notification targets are presented only on their conversation's root route.
+        if (!result.entry || !context || context.root !== session
+          || context.session !== target.session || context.permission !== target.permission) return
+        clearTimeout(this.targetTimeout); this.target = undefined
       }
-    }
+      const previous = this.state.selection
+      const replaced = previous?.entry !== result.entry || previous?.order?.tie !== result.order?.tie
+        || JSON.stringify(previous?.record?.payload) !== JSON.stringify(result.record?.payload)
+      if (replaced) this.scroll = 0
+      // Loading/error messages replace Markdown and collapse its scroll extent.
+      // Recovery of the same payload must restore layout without losing its offset.
+      const restore = replaced || this.state.status !== "ready"
+      this.update({ open: true, status: "ready", selection: result, reset: this.state.reset + Number(restore) })
+      // Poll by stable identity, never repeat a direction or jump to a new arrival.
+      this.refresh?.retain(this.query())
+      if (target && generation === this.generation) { try { target.ready() } catch {} }
+    })
   }
   private query(): HistoryQuery {
     const selected = this.state.selection
-    return { type: "history", root: this.root!, ...(this.target
+    return { type: "history", root: this.session!, ...(this.target
       ? { permission: { session: this.target.session, permission: this.target.permission } }
       : { entry: selected?.entry, order: selected?.order }) }
   }
@@ -105,9 +74,8 @@ export class HistoryController {
   }
   route(session?: string) { if ((this.state.open || this.target) && session !== this.session) this.close() }
   close() {
-    this.lookupAgain = false
-    this.generation++; this.abort?.abort(); this.refresh?.dispose(); this.refresh = undefined
-    clearTimeout(this.retry); this.root = undefined; this.session = undefined
+    this.generation++; this.refresh?.dispose(); this.refresh = undefined
+    this.session = undefined
     clearTimeout(this.targetTimeout); this.target = undefined
     this.scroll = 0
     this.update({ open: false, status: "loading", selection: undefined })

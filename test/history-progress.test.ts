@@ -89,7 +89,7 @@ test("an exact notification history target opens before an ordinary write backlo
   f.hooks.before = async message => { if (message.type === "apply") await settle() }
   for (let n = 0; n < 40; n++) assert.equal(f.store.admit(usage(n)), true)
   let pendingAtOpen = 0
-  const browser = new HistoryController(f.store, async () => "root", () => {})
+  const browser = new HistoryController(f.store, () => {})
   t.after(() => browser.dispose())
   browser.openPermission("root", { session: "root", permission: "p" }, () => { pendingAtOpen = f.store.pendingOperations })
   while (f.store.pendingOperations) await settle()
@@ -108,7 +108,7 @@ for (const session of ["root", "child"]) test(`live ${session} invalidation clos
     }
   }
   const ready: string[] = []
-  const browser = new HistoryController(f.store, async () => "root", state => {
+  const browser = new HistoryController(f.store, state => {
     if (state.status === "ready" && state.selection?.record) ready.push(state.selection.record.payload.desc)
   })
   const history = new HistoryCoordinator(f.store, async () => "root", () => 20)

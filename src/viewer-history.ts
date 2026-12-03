@@ -10,6 +10,8 @@ export function viewerHistory(feed: ViewerFeed, available: () => boolean) {
       const options = { location: feed.location, signal }
       signal.throwIfAborted()
       if (!available()) throw Error("Reviewer unavailable")
+      // Query root fields carry the selected session, including descendants.
+      // Only the server resolves conversation ancestry.
       if (query.type === "history") {
         const { root: sessionID, entry, order, direction, permission } = query
         return await feed.rpc.history({ sessionID, ...(entry && { entry }), ...(order && { order }),

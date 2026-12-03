@@ -4,6 +4,7 @@ import { snapshotQuery } from "./history-records.js"
 import type { HistoryResult } from "./history-schema.js"
 
 export interface HistoryReader {
+  /** Viewer reads address the selected session in root fields. The RPC resolves its ancestry. */
   query(query: HistoryQuery, signal?: AbortSignal): HistoryRead
   onCommit(listener: () => void): () => void
   onWriteFailure?(listener: () => void): () => void

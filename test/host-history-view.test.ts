@@ -293,7 +293,7 @@ test("statistics styles only Safe/Unsafe values in both scopes without changing 
   state.unavailable = true
   assert.deepEqual(hostStatisticsParts(state), [{ text: "Conversation statistics unavailable. Recorded totals have not been reset." }])
   state.unavailable = false; state.ancestry = "loading"
-  assert.deepEqual(hostStatisticsParts(state), [{ text: "Loading recorded usage…" }], "Unknown ancestry cannot render cached values")
+  assert.deepEqual(hostStatisticsParts(state), [{ text: "Loading recorded usage…" }], "Pending conversation reads cannot render cached values")
   state.view = "lifetime"; state.totals = empty()
   assert.deepEqual(hostStatisticsParts(state).filter(part => part.rating), [
     { text: "0 (n/a)", rating: "safe" }, { text: "0 (n/a)", rating: "unsafe" },
