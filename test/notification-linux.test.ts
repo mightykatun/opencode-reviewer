@@ -175,6 +175,110 @@ test("a rejected stream open retains its mixer until cleanup succeeds and fences
   await audio.dispose()
 })
 
+test("cancellation reaches a pending open and later sounds keep the shared mixer", async () => {
+  const native = fakeMixer(), open = native.mixer.playStream.bind(native.mixer)
+  let opening!: AbortSignal, finish!: () => void, opens = 0, settled = false, dispatched = 0
+  native.mixer.playStream = (source, options) => {
+    if (++opens > 1) return open(source, options)
+    opening = options.signal!
+    return new Promise((_, reject) => {
+      finish = () => reject(new DOMException("Opening cancelled", "AbortError"))
+      const removed = () => { throw new Error("Removed abort listener ran") }
+      opening.addEventListener("abort", removed)
+      opening.removeEventListener("abort", removed)
+    })
+  }
+  const audio = new NotificationAudio(native.factory, undefined, {
+    attention: { format: "wav", data: fixtureWav().toString("base64") },
+  })
+  const abort = new AbortController()
+  await audio.ready("attention", abort.signal)
+  const first = audio.play("attention", abort.signal, "root", () => { dispatched++ }).then(() => { settled = true })
+  try {
+    await settle()
+    assert.ok(opening)
+    abort.abort()
+    assert.equal(opening.aborted, true)
+    await settle()
+    assert.equal(settled, false, "Abort cannot release an open before physical settlement")
+    assert.equal(native.counts().disposed, 0)
+    const next = audio.play("attention", new AbortController().signal, "root")
+    await settle()
+    assert.equal(opens, 1)
+    finish()
+    await Promise.all([first, next])
+    assert.equal(opens, 2)
+    assert.equal(dispatched, 0)
+    assert.deepEqual(native.counts(), { created: 1, disposed: 0 })
+  } finally {
+    finish()
+    await first
+    await audio.dispose()
+  }
+})
+
+test("a native abort cleanup exception during open is contained and retains failed cleanup ownership", async () => {
+  const native = fakeMixer()
+  let opening!: AbortSignal, disposals = 0
+  native.mixer.playStream = (_source, options) => {
+    opening = options.signal!
+    return new Promise((_, reject) => {
+      opening.addEventListener("abort", () => {
+        reject(new DOMException("Opening cancelled", "AbortError"))
+        throw new Error("Native stream disposal failed")
+      }, { once: true })
+    })
+  }
+  native.mixer.dispose = () => { if (++disposals === 1) throw new Error("Native child still owned") }
+  const audio = new NotificationAudio(native.factory, undefined, {
+    attention: { format: "wav", data: fixtureWav().toString("base64") },
+  })
+  const abort = new AbortController()
+  await audio.ready("attention", abort.signal)
+  let settled = false
+  const pending = audio.play("attention", abort.signal).then(() => { settled = true })
+  await settle()
+  abort.abort(); await settle()
+  assert.equal(opening.aborted, true)
+  assert.equal(settled, false)
+  assert.equal(disposals, 1)
+  await pending
+  assert.equal(disposals, 2)
+  await audio.dispose()
+})
+
+test("a late stream handle after cancellation is disposed without a dispatch or mixer retirement", async () => {
+  const native = fakeMixer(false, false)
+  let provide!: (stream: Awaited<ReturnType<typeof native.mixer.playStream>>) => void
+  let opening!: AbortSignal, closed!: () => void, disposals = 0, dispatched = 0
+  native.mixer.playStream = (_source, options) => {
+    opening = options.signal!
+    return new Promise(resolve => { provide = resolve })
+  }
+  const stream = Object.assign(new EventEmitter(), {
+    closed: new Promise<void>(resolve => { closed = resolve }),
+    dispose() { disposals++ },
+  })
+  const audio = new NotificationAudio(native.factory, undefined, {
+    attention: { format: "wav", data: fixtureWav().toString("base64") },
+  })
+  const abort = new AbortController()
+  await audio.ready("attention", abort.signal)
+  let settled = false
+  const pending = audio.play("attention", abort.signal, "root", () => { dispatched++ }).then(() => { settled = true })
+  await settle()
+  abort.abort(); await settle()
+  assert.equal(opening.aborted, true)
+  assert.equal(settled, false)
+  provide(stream); await settle()
+  assert.equal(disposals, 1)
+  assert.equal(settled, false, "The returned handle still owns physical stream closure")
+  closed(); await pending
+  assert.equal(dispatched, 0)
+  assert.equal(native.counts().disposed, 0)
+  await audio.dispose()
+})
+
 test("Linux banners are transient, normal, silent by default desktop sound, separate IDs, escaped bodies and bounded click targets", async () => {
   const f = fakeProcesses(), clicks: string[] = []
   const backend = new LinuxNotifications({ notify: true, notifySound: false }, id => clicks.push(id), f.processes, identity)

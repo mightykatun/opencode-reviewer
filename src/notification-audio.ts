@@ -16,7 +16,35 @@ export type NotificationMixer = Pick<Audio, "start" | "dispose"> & ErrorEvents &
 export type NotificationMixerFactory = () => NotificationMixer | Promise<NotificationMixer>
 const nativeMixer: NotificationMixerFactory = async () => (await import("@opentui/core")).Audio.create({ autoStart: false })
 async function releaseNative(action: () => void) {
+  // A cleanup failure is not proof that native work stopped. Keep its owner and
+  // capacity until cleanup succeeds, even if a permanent failure keeps them forever.
   for (;;) { try { action(); return } catch { await wait(1000) } }
+}
+function nativeCancellation(failed: () => void) {
+  const controller = new AbortController(), signal = controller.signal
+  const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal)
+  const listeners = new Map<EventListenerOrEventListenerObject, EventListener>()
+  // Only this owned signal is adapted. EventTarget otherwise rethrows listener
+  // failures outside abort(), where the opening promise cannot catch them.
+  signal.addEventListener = (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) => {
+    if (!listener) return
+    if (type !== "abort") return add(type, listener, options)
+    let guarded = listeners.get(listener)
+    if (!guarded) {
+      guarded = event => {
+        try {
+          if (typeof listener === "function") listener.call(signal, event)
+          else listener.handleEvent(event)
+        } catch { failed() }
+      }
+      listeners.set(listener, guarded)
+    }
+    add(type, guarded, options)
+  }
+  signal.removeEventListener = (type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) => {
+    if (listener) remove(type, type === "abort" ? listeners.get(listener) ?? listener : listener, options)
+  }
+  return controller
 }
 /** One configured sound of one format from the server, or null when that format is absent. */
 export type ViewerSound = (kind: NotificationKind, signal: AbortSignal, format: "wav" | "mp3") => Promise<BundledSound | null>
@@ -184,29 +212,42 @@ export class NotificationAudio {
       signal.throwIfAborted()
       if (!mixer || this.unavailable) return
       signal = AbortSignal.any([signal, AbortSignal.timeout(12000)])
-      const native = new AbortController()
-      const source = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(pcm.data); controller.close() } })
-      const stream = await Promise.resolve().then(() => mixer.playStream(source, {
-        format: "pcm", sampleFormat: "f32le", sampleRate: pcm.sampleRate, channels: pcm.channels, signal: native.signal,
-      })).catch(async error => {
-        this.unavailable = true
-        await releaseNative(() => mixer.dispose())
-        throw error
-      })
-      stream.on("error", () => {})
+      let abortFailed = false
+      const native = nativeCancellation(() => { abortFailed = true })
+      let stream: Awaited<ReturnType<NotificationMixer["playStream"]>> | undefined
       let cancelling: Promise<void> | undefined
-      // Native abort listeners can throw on cleanup failure. Own disposal first,
-      // then abort its signal after the native listener has been removed.
-      const cancel = () => { cancelling ??= releaseNative(() => stream.dispose()).then(() => native.abort()) }
+      const cancel = () => {
+        if (stream) cancelling ??= releaseNative(() => stream!.dispose()).then(() => native.abort(signal.reason))
+        else native.abort(signal.reason)
+      }
       signal.addEventListener("abort", cancel, { once: true })
       try {
+        if (signal.aborted) cancel()
+        const source = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(pcm.data); controller.close() } })
+        stream = await Promise.resolve().then(() => {
+          native.signal.throwIfAborted()
+          return mixer.playStream(source, {
+            format: "pcm", sampleFormat: "f32le", sampleRate: pcm.sampleRate, channels: pcm.channels, signal: native.signal,
+          })
+        }).catch(async error => {
+          const cancelled = native.signal.aborted && !abortFailed
+            && (error === native.signal.reason || error instanceof Error && error.name === "AbortError")
+          if (!cancelled) {
+            this.unavailable = true
+            await releaseNative(() => mixer.dispose())
+          }
+          throw error
+        })
+        stream.on("error", () => {})
         if (signal.aborted || this.unavailable) cancel()
         else dispatched()
       } finally {
-        await stream.closed
+        if (stream) {
+          await stream.closed
+          await cancelling
+          await releaseNative(() => stream!.dispose())
+        }
         signal.removeEventListener("abort", cancel)
-        await cancelling
-        await releaseNative(() => stream.dispose())
       }
     } catch { /* Audio failures do not affect banners, review or approval. */ }
   }

@@ -42,6 +42,57 @@ function nativeMixer() {
   return { calls, factory: () => mixer }
 }
 
+test("the playback deadline cancels both stalled opens and queued playback can recover", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const deadlines: AbortController[] = []
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 12000)
+    const abort = new AbortController()
+    deadlines.push(abort)
+    setTimeout(() => abort.abort(new DOMException("Playback expired", "TimeoutError")), ms)
+    return abort.signal
+  })
+  const opened: AbortSignal[] = [], releases: (() => void)[] = []
+  let disposed = 0
+  const mixer: NotificationMixer = {
+    on() {}, start: () => true, dispose() { disposed++ },
+    playStream(_source, options) {
+      const signal = options.signal!
+      opened.push(signal)
+      if (opened.length > 2) return Promise.resolve({ on() {}, dispose() {}, closed: Promise.resolve() })
+      return new Promise((_, reject) => {
+        const release = () => reject(signal.reason)
+        releases.push(release)
+        signal.addEventListener("abort", release, { once: true })
+      })
+    },
+  }
+  const audio = new NotificationAudio(() => mixer, undefined, {
+    attention: { format: "wav", data: fixtureWav().toString("base64") },
+  })
+  const signal = new AbortController().signal
+  await audio.ready("attention", signal)
+  const first = audio.play("attention", signal, "one"), second = audio.play("attention", signal, "two")
+  const third = audio.play("attention", signal, "three")
+  try {
+    await settle()
+    assert.equal(opened.length, 2)
+    t.mock.timers.tick(11999); await settle()
+    assert.ok(opened.every(signal => !signal.aborted))
+    t.mock.timers.tick(1); await settle()
+    assert.equal(opened[0]!.aborted, true)
+    assert.equal(opened[1]!.aborted, true)
+    await Promise.all([first, second, third])
+    assert.equal(opened.length, 3)
+    assert.equal(disposed, 0, "A timed-out open must not retire the shared mixer")
+  } finally {
+    for (const abort of deadlines) abort.abort()
+    for (const release of releases) release()
+    await Promise.all([first, second, third])
+    await audio.dispose()
+  }
+})
+
 test("process capacity owns 22 physical children, queues the next banner and reserves both control lanes", async () => {
   const f = transport(), pool = new NotificationProcessPool(f.raw)
   const signal = new AbortController().signal
