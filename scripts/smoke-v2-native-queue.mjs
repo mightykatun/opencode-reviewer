@@ -43,7 +43,7 @@ function cliSetup(ctx) {
             value.pending[role] = await ctx.client.permission.list({ sessionID: session.id }, options())
           }
         } else if (command.type === "interrupt") {
-          await ctx.client.session.interrupt({ sessionID: record.sessions[command.role].id, continue: false }, options())
+          await ctx.client.session.interrupt({ sessionID: record.sessions[command.role].id, resume: false }, options())
         } else if (command.type === "route") {
           ctx.ui.router.navigate({ type: "session", sessionID: record.sessions[command.role].id })
         } else throw Error(`Unknown control ${command.type}`)

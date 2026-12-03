@@ -275,7 +275,7 @@ async function monitorSetup(ctx) {
            ctx.renderer.useMouse = false // Public renderer setter, not production configuration or presentation proof.
            value = { mouse: ctx.renderer.useMouse }
          }
-         else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, continue: false }, options())
+         else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
         else throw Error("Unknown V2 review fixture control: " + command.type)
         record.replies[sequence] = { value: value ?? null }
         update(draft => { draft.sequence = sequence })

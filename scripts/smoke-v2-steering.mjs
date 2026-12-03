@@ -68,7 +68,7 @@ async function monitorSetup(ctx) {
         else if (command.type === "statistics") ctx.keymap.dispatch("reviewer.lifetime")
         else if (command.type === "away") ctx.ui.router.navigate({ type: "home" })
         else if (command.type === "navigate") ctx.ui.router.navigate({ type: "session", sessionID: command.sessionID })
-        else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, continue: false }, options())
+        else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
         else throw Error("Unknown steering control")
         record.replies[command.sequence] = { value: value ?? null }
       }

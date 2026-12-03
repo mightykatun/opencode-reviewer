@@ -207,7 +207,7 @@ export default { id: "opencode-reviewer", async setup(ctx) {
     await sleep(1500)
     assert.equal(reviews, 1)
     assert.equal(await readObservation(played, { optional: true }), undefined)
-    await client.session.interrupt({ sessionID: session.id, continue: false })
+    await client.session.interrupt({ sessionID: session.id, resume: false })
     await until("first permission interrupted", async () => !(await client.permission.list({ sessionID: session.id })).length)
     await client.session.prompt({ sessionID: session.id, text: "Run echo COLD_MARKER again." })
     await until("viewer hands the custom sound to its player", async () => (await readObservation(played, { optional: true }))?.length)

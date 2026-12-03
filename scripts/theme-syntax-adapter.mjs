@@ -6,14 +6,14 @@ import path from "node:path"
 // Review all three files when newer upstream source changes these inputs.
 const fingerprints = {
   "index.js": "4f9360a53406c11a0c90ad684999ed6fb4a3c18c8ef7340c2f0d7744cad7f694",
-  "schema.js": "d35764264d8de3b8c3a35cdec2750f07f2878525474b08ae59c07ca06d29c77a",
+  "schema.js": "a3e2b743887ea59092fbe80252ff6ab12eb560cb853d5e7d0949067e751f317a",
   "syntax.js": "6b96cee07d0a806ecad0446687873e4d8843e60acf2fd0b004a8c9cc1ce434b2",
 }
 
 export function verifyThemeSyntaxInputs(manifest, digests) {
   if (manifest?.name !== "@opencode/theme" || !/^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(manifest.version)
     || manifest.exports?.["./tui"]?.import !== "./dist/tui/index.js"
-    || manifest.dependencies?.["@opentui/core"] !== "0.9.4"
+    || manifest.dependencies?.["@opentui/core"] !== "0.9.12"
     || manifest.dependencies?.effect !== "4.1.0") {
     throw new Error("Pinned theme package identity or public barrel changed")
   }

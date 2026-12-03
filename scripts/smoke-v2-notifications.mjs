@@ -133,7 +133,7 @@ async function monitorSetup(ctx) {
           await ctx.client.permission.reply({ sessionID: command.sessionID, requestID: command.requestID, decision: "once" }, options())
         } else if (command.type === "interrupt") {
           record.manual.push({ type: "interrupt", sessionID: command.sessionID })
-          await ctx.client.session.interrupt({ sessionID: command.sessionID, continue: false }, options())
+          await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
         } else if (command.type === "mode-command") {
           assert.ok(["reviewer.enable", "reviewer.disable"].includes(command.id))
           const registered = ctx.keymap.commands().find(item => item.id === command.id)
