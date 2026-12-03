@@ -1,4 +1,4 @@
-// Synthetic stable-V2 native family queue probe. No reviewer or permission replies.
+// Synthetic stable-V2 native prompt pin probe. No reviewer or command execution.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createServer } from "node:http"
@@ -28,7 +28,7 @@ function cliSetup(ctx) {
         let value
         if (command.type === "create") {
           const location = ctx.location ?? ctx.data.location.default(), model = { providerID: "fixture", id: "fixture" }
-          for (const [role, parent] of [["ROOT"], ["CHILD", "ROOT"], ["NESTED", "CHILD"], ["SIBLING", "ROOT"]]) {
+          for (const [role, parent] of [["ROOT"], ["SIBLING", "ROOT"], ["CHILD", "ROOT"], ["NESTED", "CHILD"]]) {
             record.sessions[role] = await ctx.client.session.create({ title: `WQUEUE_${role}`, location, model,
               ...(parent ? { parentID: record.sessions[parent].id } : {}) }, options())
           }
@@ -44,6 +44,11 @@ function cliSetup(ctx) {
           }
         } else if (command.type === "interrupt") {
           await ctx.client.session.interrupt({ sessionID: record.sessions[command.role].id, resume: false }, options())
+        } else if (command.type === "reject") {
+          const sessionID = record.sessions[command.role].id
+          const pending = await ctx.client.permission.list({ sessionID }, options())
+          if (pending.length !== 1 || pending[0].id !== command.requestID) throw Error("Unexpected rejection target")
+          await ctx.client.permission.reply({ sessionID, requestID: command.requestID, decision: "reject" }, options())
         } else if (command.type === "route") {
           ctx.ui.router.navigate({ type: "session", sessionID: record.sessions[command.role].id })
         } else throw Error(`Unknown control ${command.type}`)
@@ -73,7 +78,7 @@ const observation = path.join(artifacts, "observations.json"), controlFile = pat
 const controlPublisher = observationPublisher(controlFile)
 await writeFile(path.join(plugin, "package.json"), JSON.stringify({ name: "research-v2-native-queue", type: "module", exports: { "./tui": "./tui.mjs" } }))
 await writeFile(path.join(plugin, "tui.mjs"), `import { Plugin } from '@opencode/plugin/tui'\nimport { setTimeout as sleep } from 'node:timers/promises'\nimport { observationPublisher, readObservation } from ${JSON.stringify(new URL("./smoke-observations.mjs", import.meta.url).href)}\n${cliSetup}\nexport default Plugin.define({id:'research.v2.native-queue',setup:cliSetup})\n`)
-const errors = [], calls = [], sent = new Set(), windows = []
+const errors = [], calls = [], sent = new Set(), windows = [], expectedReplies = []
 const server = createServer(async (req, res) => {
   try {
     let text = ""
@@ -103,7 +108,12 @@ const capture = () => runtime.tmux("capture-pane", "-p", "-t", "v2-queue")
 const observe = async () => {
   assert.deepEqual(errors, [])
   const value = await readObservation(observation, { optional: true })
-  if (value) { assert.deepEqual(value.errors, []); assert.deepEqual(value.replied, []) }
+  if (value) {
+    assert.deepEqual(value.errors, [])
+    const replies = value.replied.map(({ sessionID, requestID, reply }) => ({ sessionID, requestID, reply }))
+    assert.ok(replies.length <= expectedReplies.length, "No unexpected or duplicate permission replies")
+    assert.deepEqual(replies, expectedReplies.slice(0, replies.length))
+  }
   await assert.rejects(readFile(path.join(project, "executed")), { code: "ENOENT" })
   return value
 }
@@ -129,11 +139,15 @@ const prompted = screen => {
   return index < 0 ? "" : screen.slice(index)
 }
 const hold = async (label, expected, pendingRoles) => {
-  await until(label, () => prompted(capture()).includes(`python3 queue.py WQUEUE_${expected}`))
+  const matches = () => {
+    const prompt = prompted(capture())
+    return expected ? prompt.includes(`python3 queue.py WQUEUE_${expected}`) : prompt === ""
+  }
+  await until(label, matches)
   const start = Date.now()
   do {
     await observe()
-    assert.ok(prompted(capture()).includes(`python3 queue.py WQUEUE_${expected}`), `${label}: native front remains stable`)
+    assert.ok(matches(), `${label}: native front remains stable`)
     await sleep(100)
   } while (Date.now() - start < 1500)
   const snapshot = await control({ type: "snapshot" })
@@ -158,30 +172,51 @@ try {
   // Deep-only membership is observed before any direct child or root request.
   await control({ type: "prompt", role: "NESTED" })
   await hold("deep-only", "NESTED", ["NESTED"])
+  await control({ type: "route", role: "CHILD" })
+  await hold("child-excludes-descendants", null, ["NESTED"])
+  await control({ type: "route", role: "ROOT" })
+  await hold("deep-restored", "NESTED", ["NESTED"])
   await control({ type: "prompt", role: "SIBLING" })
   await until("sibling permission", value => value.asked.length === 2)
+  await hold("pinned-after-sibling", "NESTED", ["NESTED", "SIBLING"])
   await control({ type: "prompt", role: "CHILD" })
   await until("child permission", value => value.asked.length === 3)
+  await hold("pinned-after-child", "NESTED", ["CHILD", "NESTED", "SIBLING"])
   const state = await observe(), beforeRoot = await control({ type: "snapshot" })
   const byID = Object.fromEntries(Object.entries(state.sessions).map(([role, session]) => [session.id, role]))
   const familyOrder = beforeRoot.family.filter(id => id !== state.sessions.ROOT.id).map(id => byID[id])
   assert.equal(new Set(familyOrder).size, 3)
-  assert.ok(familyOrder.includes("NESTED"))
-  await hold("family-order", familyOrder[0], ["CHILD", "NESTED", "SIBLING"])
+  assert.deepEqual([...familyOrder].sort(), ["CHILD", "NESTED", "SIBLING"])
   await control({ type: "prompt", role: "ROOT" })
-  await hold("root-priority", "ROOT", ["ROOT", "CHILD", "NESTED", "SIBLING"])
-  await control({ type: "interrupt", role: "ROOT" })
+  await until("root permission", value => value.asked.length === 4)
+  await hold("pinned-after-root", "NESTED", ["ROOT", "CHILD", "NESTED", "SIBLING"])
+  await control({ type: "route", role: "CHILD" })
+  await hold("child-own-only", "CHILD", ["ROOT", "CHILD", "NESTED", "SIBLING"])
+  await control({ type: "route", role: "ROOT" })
+  await hold("route-reset-root-first", "ROOT", ["ROOT", "CHILD", "NESTED", "SIBLING"])
+  // Reject only the shown root request, allowing exactly its matching native reply.
+  const pending = await control({ type: "snapshot" })
+  const requestID = pending.pending.ROOT[0].id
+  expectedReplies.push({ sessionID: state.sessions.ROOT.id, requestID, reply: "reject" })
+  await control({ type: "reject", role: "ROOT", requestID })
+  await until("root rejection confirmed", value => value.replied.length === expectedReplies.length)
+  await hold("answered-next-in-family", familyOrder[0], ["CHILD", "NESTED", "SIBLING"])
+  // Interrupt clears the request without replying. Refresh the native cache before checking handoff.
+  await control({ type: "interrupt", role: familyOrder[0] })
   await control({ type: "snapshot" })
-  await hold("family-restored", familyOrder[0], ["CHILD", "NESTED", "SIBLING"])
-  for (const role of ["CHILD", "NESTED", "SIBLING"]) await control({ type: "interrupt", role })
+  await hold("interrupted-next-in-family", familyOrder[1], familyOrder.slice(1))
+  for (const role of familyOrder.slice(1)) await control({ type: "interrupt", role })
+  await control({ type: "snapshot" })
+  await hold("all-interrupted", null, [])
   const final = await control({ type: "snapshot" })
   assert.ok(Object.values(final.pending).every(items => items.length === 0))
   await writeFile(cliPath, JSON.stringify({ ...cli, plugins: ["*", "-research.v2.native-queue"] }))
   const cleaned = await until("cleanup", value => value.cleaned)
   await sleep(300)
   assert.deepEqual(await observe(), cleaned)
+  assert.equal(cleaned.replied.length, expectedReplies.length)
   await writeFile(path.join(artifacts, "results.json"), JSON.stringify({ outcome: "pass", version, familyOrder, windows, calls,
-    limitations: "Native permission membership/order only. No forms, autoaccept, notification or reviewer approval coverage; no permission replies.", observations: cleaned }, null, 2))
+    limitations: "Native permission membership, pinning and order only. One explicit root rejection, no command execution. No forms, autoaccept, notification or reviewer approval coverage.", observations: cleaned }, null, 2))
   console.log(`PASS V2 native queue: ${artifacts}`)
 } catch (error) {
   await writeFile(path.join(artifacts, "failed.txt"), capture()).catch(() => {})
