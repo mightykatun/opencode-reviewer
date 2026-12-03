@@ -632,8 +632,10 @@ plugins, and OpenCode's own `attention` notifications in `cli.json` if you want
 only these, to avoid duplicates.
 
 Delivery uses `notify-send`, `stdbuf` and `gdbus`. On Ubuntu they come from
-`libnotify-bin`, `coreutils` and `libglib2.0-bin`. Audio plays with `paplay`
-from `pulseaudio-utils`, or with PipeWire's `pw-play` as a fallback.
+`libnotify-bin`, `coreutils` and `libglib2.0-bin`. Audio streams in memory through
+OpenTUI's native mixer, with no external player or temporary sound files. The
+mixer starts only when a sound plays. If it cannot start, sounds stay silent.
+Banners still work. The terminal does not keep retrying or launch a fallback player.
 
 Six default sounds are bundled, and FFmpeg isn't needed. To replace a sound, put
 a file named after the type (`attention`, `unsafe`, `question`, `approved`,
@@ -645,8 +647,10 @@ to 4 MiB and 10 seconds long. Sounds are normalized to about -20 dBFS RMS with a
 `notificationSoundDirectory` changes. After replacing a file in place, restart the
 terminal.
 
-An approval sound within two seconds of the previous one is dropped. Sounds for
-one conversation never overlap. Notification work never delays approval.
+The notification policy drops approval sounds requested less than two seconds
+apart. Queued approval playback also keeps a two-second gap between starts.
+At most two sounds play at once, and sounds for one conversation never overlap.
+Notification work never delays approval.
 </details>
 
 ## Development

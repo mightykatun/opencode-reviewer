@@ -7,7 +7,7 @@ export interface NotificationProcess {
   started?: Promise<boolean>
   cancel(): void
 }
-export interface ProcessScheduling { lane: "banner" | "audio" | "close" | "activation"; root?: string; attention?: boolean }
+export interface ProcessScheduling { lane: "banner" | "close" | "activation"; root?: string; attention?: boolean }
 export interface NotificationProcesses {
   start(command: string, args: readonly string[], ms: number, signal: AbortSignal,
     line?: (line: string) => void, scheduling?: ProcessScheduling): NotificationProcess | undefined
@@ -84,13 +84,12 @@ export class NotificationProcessPool implements NotificationProcesses {
   private scheduled = false
   constructor(private transport: NotificationProcesses) {}
   start(command: string, args: readonly string[], ms: number, parent: AbortSignal, line?: (line: string) => void,
-    scheduling: ProcessScheduling = { lane: command === "paplay" || command === "pw-play" ? "audio"
-      : command === "gdbus" ? args.includes("org.freedesktop.Notifications.CloseNotification") ? "close" : "activation" : "banner" }): NotificationProcess | undefined {
+    scheduling: ProcessScheduling = { lane: command === "gdbus" ? args.includes("org.freedesktop.Notifications.CloseNotification") ? "close" : "activation" : "banner" }): NotificationProcess | undefined {
     if (this.stopped || parent.aborted) return
     const lane = scheduling.lane
     const queued = this.queue.items.filter(v => v.lane === lane)
     if (lane === "activation") for (const old of queued) old.cancel()
-    if (queued.length >= (lane === "audio" ? 2 : lane === "activation" ? 2 : 64)) return
+    if (queued.length >= (lane === "activation" ? 2 : 64)) return
     let finish!: (value: ProcessResult) => void, start!: (value: boolean) => void
     const result = new Promise<ProcessResult>(resolve => { finish = resolve })
     const started = new Promise<boolean>(resolve => { start = resolve })
@@ -128,7 +127,7 @@ export class NotificationProcessPool implements NotificationProcesses {
       let job: Job | undefined
       while ((job = this.queue.take(next => {
         const same = [...this.active].filter(v => v.lane === next.lane)
-        return this.active.size < 24 && same.length < ({ banner: 20, audio: 2, close: 1, activation: 1 }[next.lane])
+        return this.active.size < 24 && same.length < ({ banner: 20, close: 1, activation: 1 }[next.lane])
           && (next.lane !== "banner" || next.attention || same.filter(v => !v.attention).length < 16)
       }))) job.run()
     })

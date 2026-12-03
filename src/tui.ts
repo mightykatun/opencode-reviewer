@@ -5,6 +5,7 @@ import type { PluginDependencies } from "./plugin-dependencies.js"
 import type { DiagnosticObserver } from "./diagnostics.js"
 import type { HistoryRenderProbe, NotificationBackendFactory } from "./embedding-types.js"
 import type { NotificationProcesses } from "./notification-process.js"
+import type { NotificationMixerFactory } from "./notification-audio.js"
 
 export const pluginID = "opencode-reviewer"
 type Ready = { role: "cli"; state: CliPluginState }
@@ -35,6 +36,7 @@ export function withNotifications(notifications: NotificationBackendFactory) { r
 export function withNotificationProcesses(factory: () => NotificationProcesses) {
   return createPlugin({ notificationProcesses: factory })
 }
+export function withNotificationMixer(notificationMixer: NotificationMixerFactory) { return createPlugin({ notificationMixer }) }
 export type { HistoryRenderProbe, DiagnosticObserver, NotificationBackendFactory }
 export type { DiagnosticEvent } from "./diagnostics.js"
 

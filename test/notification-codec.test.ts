@@ -1,17 +1,18 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
-import { normalizedSound, SOUND_PEAK, SOUND_RMS } from "../src/notification-codec.js"
+import { normalizedSound, SOUND_PEAK, SOUND_RMS, type NotificationPCM } from "../src/notification-codec.js"
 import { fixtureWav } from "./notification-fixtures.js"
-function stats(bytes: Buffer) {
-  assert.equal(bytes.toString("ascii", 0, 4), "RIFF"); assert.equal(bytes.toString("ascii", 8, 12), "WAVE")
-  assert.equal(bytes.readUInt32LE(40), bytes.length - 44)
+function stats({ data: bytes, sampleRate, channels }: NotificationPCM) {
+  assert.ok(sampleRate >= 8000 && sampleRate <= 96000)
+  assert.ok(channels === 1 || channels === 2)
+  assert.equal(bytes.length % (channels * 4), 0)
   let square = 0, peak = 0
-  for (let i = 44; i < bytes.length; i += 2) {
-    const x = bytes.readInt16LE(i) / 32768
+  for (let i = 0; i < bytes.length; i += 4) {
+    const x = bytes.readFloatLE(i)
     square += x * x; peak = Math.max(peak, Math.abs(x))
   }
-  return { rms: Math.sqrt(square / ((bytes.length - 44) / 2)), peak }
+  return { rms: Math.sqrt(square / (bytes.length / 4)), peak }
 }
 
 test("quiet and loud WAV signals converge to the same RMS without modifying originals", async () => {
@@ -24,7 +25,7 @@ test("quiet and loud WAV signals converge to the same RMS without modifying orig
   }
 })
 
-test("silence stays silent; sparse transients respect the peak ceiling", async () => {
+test("silence stays silent and sparse transients respect the peak ceiling", async () => {
   const silence = await normalizedSound(fixtureWav(0), "wav", new AbortController().signal)
   assert.deepEqual(stats(silence), { rms: 0, peak: 0 })
   const spike = fixtureWav(0); spike.writeInt16LE(32767, 44)
@@ -42,10 +43,27 @@ test("all six bundled MP3 assets decode, normalize and yield while the event loo
       const measured = stats(pcm)
       assert.ok(measured.rms > 0.01 && measured.rms <= SOUND_RMS + 0.0001, kind)
       assert.ok(measured.peak <= SOUND_PEAK + 1 / 32768, kind)
-      assert.ok(pcm.length > 1000, kind)
+      assert.ok(pcm.data.length > 1000, kind)
     }
   } finally { clearInterval(tick) }
   assert.ok(turns > 0)
+})
+
+test("stereo normalization preserves interleaved little-endian channel samples and the input rate", async () => {
+  const wave = fixtureWav(0, 8)
+  wave.writeUInt16LE(2, 22); wave.writeUInt32LE(32000, 24)
+  wave.writeUInt32LE(128000, 28); wave.writeUInt16LE(4, 32)
+  for (let i = 44; i < wave.length; i += 4) {
+    wave.writeInt16LE(1000, i)
+    wave.writeInt16LE(-2000, i + 2)
+  }
+  const pcm = await normalizedSound(wave, "wav", new AbortController().signal)
+  assert.equal(pcm.channels, 2)
+  assert.equal(pcm.sampleRate, 32000)
+  assert.equal(pcm.data.length, 8 * 4)
+  assert.ok(pcm.data.readFloatLE(0) > 0)
+  assert.equal(pcm.data.readFloatLE(4), -2 * pcm.data.readFloatLE(0))
+  assert.ok(Math.abs(stats(pcm).rms - 0.1) < 1e-7)
 })
 
 test("malformed WAV, excessive duration, invalid floats and parent cancellation fail without playback", async () => {

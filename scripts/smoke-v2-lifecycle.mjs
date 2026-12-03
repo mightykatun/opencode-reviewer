@@ -100,31 +100,46 @@ try {
   const viewerConfig = path.join(temp, "viewer-config")
   await mkdir(path.join(viewerConfig, "opencode"), { recursive: true })
   let viewer = installed
-  const played = path.join(artifacts, "player.json")
+  const played = path.join(artifacts, "pcm.json")
   if (sounds) {
     viewer = path.join(temp, "recording-viewer")
     await mkdir(viewer)
     await publishObservation(path.join(viewer, "package.json"), { name: "fixture-recording-viewer", type: "module", exports: { "./tui": "./index.mjs" } })
     const helpers = await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
     await writeFile(path.join(viewer, "index.mjs"), helpers + `
-import { withNotificationProcesses } from ${JSON.stringify(pathToFileURL(path.join(installed, "dist/tui.js")).href)}
+import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import { Audio } from "@opentui/core"
+import { withNotificationMixer } from ${JSON.stringify(pathToFileURL(path.join(installed, "dist/tui.js")).href)}
 export default { id: "opencode-reviewer", async setup(ctx) {
+  assert.equal(typeof Audio.create, "function")
   const publisher = observationPublisher(${JSON.stringify(played)})
   const calls = []
-  const stop = await withNotificationProcesses(() => ({
-    start(command, args) {
-      const call = { command }
+  const mixer = Object.assign(new EventEmitter(), {
+    start() { assert.equal(mixer.listenerCount("error"), 1); return true },
+    async playStream(source, options) {
+      assert.equal(options.signal.aborted, false)
+      const chunks = []
+      for await (const chunk of source) chunks.push(chunk)
+      const call = { pcm: Buffer.concat(chunks).toString("base64"), sampleRate: options.sampleRate,
+        channels: options.channels, format: options.format, sampleFormat: options.sampleFormat, closed: false, released: false }
       calls.push(call)
-      const result = (async () => {
-        if (command === "paplay" || command === "pw-play") call.wave = (await fs.readFile(args.at(-1))).toString("base64")
-        await publisher.publish(calls)
-        await publisher.flush()
-        return { code: 0, stdout: "", stderr: "" }
-      })()
-      return { result, started: Promise.resolve(true) }
+      await publisher.publish(calls)
+      let close
+      const stream = Object.assign(new EventEmitter(), {
+        closed: new Promise(resolve => { close = resolve }),
+        dispose() {
+          assert.equal(call.closed, true)
+          call.released = true
+          void publisher.publish(calls)
+        }
+      })
+      setImmediate(() => { call.closed = true; stream.emit("ended"); close() })
+      return stream
     },
-    dispose: async () => {}
-  })).setup(ctx)
+    dispose() { assert.ok(calls.every(call => call.released)) }
+  })
+  const stop = await withNotificationMixer(() => mixer).setup(ctx)
   return async () => {
     await stop()
     await publisher.close()
@@ -210,8 +225,11 @@ export default { id: "opencode-reviewer", async setup(ctx) {
     await client.session.interrupt({ sessionID: session.id, resume: false })
     await until("first permission interrupted", async () => !(await client.permission.list({ sessionID: session.id })).length)
     await client.session.prompt({ sessionID: session.id, text: "Run echo COLD_MARKER again." })
-    await until("viewer hands the custom sound to its player", async () => (await readObservation(played, { optional: true }))?.length)
-    assert.deepEqual(await readObservation(played), [{ command: "paplay", wave: wave(3277).toString("base64") }])
+    await until("viewer completes the custom PCM stream", async () => (await readObservation(played, { optional: true }))?.[0]?.released)
+    const pcm = Buffer.alloc(128 * 4)
+    for (let i = 0; i < 128; i++) pcm.writeFloatLE(i % 2 ? -0.1 : 0.1, i * 4)
+    assert.deepEqual(await readObservation(played), [{ pcm: pcm.toString("base64"), sampleRate: 8000, channels: 1,
+      format: "pcm", sampleFormat: "f32le", closed: true, released: true }])
   }
   await sleep(1500)
   assert.equal(reviews, sounds ? 2 : 1)

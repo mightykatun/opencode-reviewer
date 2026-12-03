@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
 import { setTimeout as sleep } from "node:timers/promises"
-import { NotificationAudio } from "../src/notification-audio.js"
+import { NotificationAudio, type NotificationMixer, type NotificationMixerFactory } from "../src/notification-audio.js"
 import { LinuxNotifications } from "../src/notification-linux.js"
 import { OwnedNotificationProcesses, type NotificationProcesses } from "../src/notification-process.js"
 import { gnomeTerminalIdentity } from "../src/notification-terminal.js"
@@ -15,30 +14,44 @@ let playback: ReturnType<typeof desktopPlaybackCase> | undefined
 const completed: unknown[] = []
 let deliveredAt: number | undefined
 let notificationStartedAt: number | undefined
+const mixer: NotificationMixerFactory = async () => {
+  const audio = (await import("@opentui/core")).Audio.create({ autoStart: false })
+  const measured: NotificationMixer = {
+    start: () => audio.start(), dispose: () => audio.dispose(), on: audio.on.bind(audio),
+    async playStream(source, options) {
+      assert.ok(playback, "Native stream must belong to an active sound case")
+      const chunks: Uint8Array[] = []
+      for await (const chunk of source) chunks.push(chunk)
+      const bytes = Buffer.concat(chunks)
+      const measurement = Promise.resolve().then(() => {
+        assert.equal(options.format, "pcm")
+        assert.equal(options.sampleFormat, "f32le")
+        let square = 0, peak = 0
+        for (let i = 0; i < bytes.length; i += 4) {
+          const sample = bytes.readFloatLE(i)
+          assert.ok(Number.isFinite(sample))
+          square += sample * sample; peak = Math.max(peak, Math.abs(sample))
+        }
+        const rms = Math.sqrt(square / (bytes.length / 4))
+        assert.ok(rms > 0 && rms <= 0.1001); assert.ok(peak <= 10 ** (-3 / 20) + 1e-7)
+        console.log(JSON.stringify({ sound: playback!.report().kind, rms, peak, normalizedBytes: bytes.length,
+          sampleRate: options.sampleRate, channels: options.channels,
+          deliveryToStreamMs: deliveredAt === undefined ? undefined : performance.now() - deliveredAt }))
+      })
+      // Observe measurement failure immediately, even if native stream setup fails.
+      void measurement.catch(() => {})
+      const stream = await audio.playStream((async function* () { yield bytes })(), options)
+      playback.observe(stream, measurement)
+      return stream
+    },
+  }
+  return measured
+}
 const processes: NotificationProcesses = {
   start(command, args, ms, signal, line) {
     if (command === "notify-send") notificationStartedAt = performance.now()
     if (command === "notify-send" && process.argv.includes("--critical")) {
       args = args.map(value => value === "--urgency=normal" ? "--urgency=critical" : value)
-    }
-    const player = command === "paplay" || command === "pw-play"
-    let measurement: Promise<void> | undefined
-    if (player) {
-      assert.ok(playback, "player attempt must belong to an active logical case")
-      assert.equal(args.at(-1)!.split("/").at(-1), `${playback.report().kind}.wav`, "player must match the current sound case")
-      const deliveryToPlayerMs = deliveredAt === undefined ? undefined : performance.now() - deliveredAt
-      const dispatchToPlayerMs = notificationStartedAt === undefined ? undefined : performance.now() - notificationStartedAt
-      console.log(JSON.stringify({ player: command, deliveryToPlayerMs, dispatchToPlayerMs }))
-      measurement = readFile(args.at(-1)!).then(bytes => {
-        let square = 0, peak = 0
-        for (let i = 44; i < bytes.length; i += 2) {
-          const sample = bytes.readInt16LE(i) / 32768
-          square += sample * sample; peak = Math.max(peak, Math.abs(sample))
-        }
-        const rms = Math.sqrt(square / ((bytes.length - 44) / 2))
-        assert.ok(rms > 0 && rms <= 0.1001); assert.ok(peak <= 10 ** (-3 / 20) + 1 / 32768)
-        console.log(JSON.stringify({ sound: args.at(-1)!.split("/").at(-1), rms, peak, normalizedBytes: bytes.length }))
-      })
     }
     const task = owned.start(command, args, ms, signal, value => {
       if (command === "notify-send" && /^[1-9][0-9]*$/.test(value)) {
@@ -48,7 +61,6 @@ const processes: NotificationProcesses = {
       if (process.argv.includes("--click")) console.log(`${command} event: ${JSON.stringify(value.replace(/Activation Token: .*/, "Activation Token: <redacted>"))}`)
       line?.(value)
     })
-    if (player) playback!.observe(command, task?.result, measurement)
     if (task && process.argv.includes("--click")) void task.result.then(result => console.log(`${command}: exit ${result.code}; ${JSON.stringify(result.stdout.replace(/Activation Token: [^\n]*/g, "Activation Token: <redacted>"))}`))
     return task
   }, dispose: () => owned.dispose(),
@@ -57,7 +69,7 @@ if (process.argv.includes("--all")) {
   const backend = new LinuxNotifications({ notify: true, notifySound: true,
     notificationSoundDirectory: new URL("../sounds/", import.meta.url).pathname }, () => {
     console.log("Notification click activated the originating terminal.")
-  }, processes)
+  }, processes, undefined, undefined, undefined, mixer)
   const cases = [
     { kind: "attention", title: "Session needs attention" },
     { kind: "unsafe", title: "Unsafe permission needs human approval" },
@@ -70,7 +82,7 @@ if (process.argv.includes("--all")) {
     console.log("All notification/sound tests start in ten seconds.")
     await sleep(10000)
     for (const item of cases) {
-      console.log(`SHOW ${item.title}; SOUND ${item.kind}`)
+      console.log(`SHOW ${item.title}, SOUND ${item.kind}`)
       playback = desktopPlaybackCase(item.kind)
       deliveredAt = notificationStartedAt = undefined
       const handle = await backend.show({ ...item, body: "Reviewer desktop sound test", sessionID: "desktop-fixture", banner: true, sound: true }, new AbortController().signal)
@@ -86,10 +98,10 @@ if (process.argv.includes("--all")) {
       playback = undefined
     }
     assert.equal(completed.length, cases.length)
-    console.log("PASS: all six banners were delivered and each normalized sound had a successful player exit; attempts are reported per case.")
+    console.log("PASS: all six banners were delivered and each normalized native stream ended without errors.")
   } finally { if (playback) console.log(JSON.stringify(playback.report())); await backend.dispose() }
 } else if (process.argv.includes("--sounds")) {
-  const audio = new NotificationAudio(processes, new URL("../sounds/", import.meta.url).pathname)
+  const audio = new NotificationAudio(mixer, new URL("../sounds/", import.meta.url).pathname)
   try {
     for (const kind of ["attention", "unsafe", "question", "approved", "error", "ended"] as const) {
       console.log(`PLAY ${kind}`)
@@ -102,7 +114,7 @@ if (process.argv.includes("--all")) {
       await sleep(300)
     }
     assert.equal(completed.length, 6, "all six logical sound cases must complete successful desktop playback")
-    console.log("PASS: all six normalized sounds had a successful player exit; attempts are reported per case.")
+    console.log("PASS: all six normalized native streams ended without errors.")
   } finally { if (playback) console.log(JSON.stringify(playback.report())); await audio.dispose(); owned.dispose() }
 } else if (process.argv.includes("--click")) {
   assert.ok(gnomeTerminalIdentity(), "run directly inside GNOME Terminal, outside tmux/SSH")

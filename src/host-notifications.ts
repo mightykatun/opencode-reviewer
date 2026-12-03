@@ -97,7 +97,7 @@ export class HostNotifications {
     const click: NotificationClick = (sessionID, target) => this.beginClick(sessionID, target).commit()
     click.begin = (sessionID, target) => this.beginClick(sessionID, target)
     const backend = state.dependencies.notifications?.(click, config)
-      ?? new LinuxNotifications(config, click, state.dependencies.notificationProcesses?.(), undefined, undefined, state.sound)
+      ?? new LinuxNotifications(config, click, state.dependencies.notificationProcesses?.(), undefined, undefined, state.sound, state.dependencies.notificationMixer)
     this.policy = new NotificationPolicy<RequestIdentity>(config, state.automatic, backend, this.clock)
     const previous = options.checkpoint
     if (previous?.client === context.client && atLocation(previous.location, this.location)) {

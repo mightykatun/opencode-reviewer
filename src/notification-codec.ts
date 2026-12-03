@@ -9,6 +9,7 @@ export const SOUND_RMS = 0.1 // -20 dBFS, consistent defaults/custom files.
 export const SOUND_PEAK = 10 ** (-3 / 20)
 
 interface Audio { channels: Float32Array[]; rate: number }
+export interface NotificationPCM { data: Buffer; sampleRate: number; channels: 1 | 2 }
 function valid(audio: Audio) {
   if (!Number.isInteger(audio.rate) || audio.rate < 8000 || audio.rate > MAX_RATE || ![1, 2].includes(audio.channels.length)
     || !audio.channels[0]?.length || audio.channels[0].length > audio.rate * MAX_SOUND_SECONDS
@@ -82,7 +83,7 @@ async function mp3(bytes: Uint8Array, signal: AbortSignal): Promise<Audio> {
 }
 
 /** One normalization path for bundled/custom MP3 and PCM/float WAV, no external decoder. */
-export async function normalizedSound(bytes: Uint8Array, format: "mp3" | "wav", signal: AbortSignal): Promise<Buffer> {
+export async function normalizedSound(bytes: Uint8Array, format: "mp3" | "wav", signal: AbortSignal): Promise<NotificationPCM> {
   signal.throwIfAborted()
   if (!bytes.length || bytes.length > MAX_SOUND_BYTES) throw new Error("Notification sound size limit")
   const audio = format === "wav" ? await wav(Buffer.from(bytes), signal) : await mp3(bytes, signal)
@@ -98,15 +99,10 @@ export async function normalizedSound(bytes: Uint8Array, format: "mp3" | "wav", 
   }
   const rms = Math.sqrt(square / (length * count))
   const gain = rms > 1e-8 && peak > 0 ? Math.min(SOUND_RMS / rms, SOUND_PEAK / peak) : 1
-  const dataBytes = length * count * 2
-  const result = Buffer.alloc(44 + dataBytes)
-  result.write("RIFF", 0); result.writeUInt32LE(36 + dataBytes, 4); result.write("WAVEfmt ", 8)
-  result.writeUInt32LE(16, 16); result.writeUInt16LE(1, 20); result.writeUInt16LE(count, 22)
-  result.writeUInt32LE(audio.rate, 24); result.writeUInt32LE(audio.rate * count * 2, 28)
-  result.writeUInt16LE(count * 2, 32); result.writeUInt16LE(16, 34); result.write("data", 36); result.writeUInt32LE(dataBytes, 40)
+  const data = Buffer.alloc(length * count * 4)
   for (let i = 0; i < length; i++) {
     if (i % 8192 === 0) { await yieldTurn(); signal.throwIfAborted() }
-    for (let channel = 0; channel < count; channel++) result.writeInt16LE(Math.round(audio.channels[channel]![i]! * gain * 32767), 44 + (i * count + channel) * 2)
+    for (let channel = 0; channel < count; channel++) data.writeFloatLE(audio.channels[channel]![i]! * gain, (i * count + channel) * 4)
   }
-  return result
+  return { data, sampleRate: audio.rate, channels: count as 1 | 2 }
 }

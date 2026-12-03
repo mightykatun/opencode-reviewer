@@ -1,31 +1,28 @@
 import assert from "node:assert/strict"
 
-/** One logical sound, with separate diagnostics for every owned player attempt. */
+/** One native stream, whose error event and actual closure both determine success. */
 export function desktopPlaybackCase(kind) {
-  const attempts = [], pending = []
+  const state = { kind, closed: false, ended: false, measured: false }
+  let pending
   let finished
   const terminal = new Promise(resolve => { finished = resolve })
-  const report = () => ({ kind, success: attempts.some(attempt => attempt.code === 0) && attempts.every(attempt => attempt.measured),
-    attempts: attempts.map(attempt => ({ ...attempt })) })
+  const report = () => ({ ...state, success: state.closed && state.ended && state.measured && !state.error && !state.measurementError })
   const complete = async () => {
-    await Promise.all(pending)
+    await pending
     const result = report()
     assert.ok(result.success, `Desktop playback failed: ${JSON.stringify(result)}`)
     return result
   }
   return {
     report,
-    observe(player, result, measurement) {
-      const attempt = { player, code: null, measured: false }
-      attempts.push(attempt)
-      // Attach both handlers immediately: measurement rejection must not escape
-      // while a slow player still owns its process and normalized file.
-      pending.push(Promise.all([
-        Promise.resolve(result).then(value => { attempt.code = value?.code ?? null }, error => { attempt.processError = String(error) }),
-        Promise.resolve(measurement).then(() => { attempt.measured = true }, error => { attempt.measurementError = String(error) }),
-      ]).then(() => {
-        if (attempt.code === 0 || player === "pw-play" || !result) finished()
-      }))
+    observe(stream, measurement) {
+      assert.equal(pending, undefined, "A logical sound must own exactly one stream")
+      stream.on("error", error => { state.error = String(error) })
+      stream.on("ended", () => { state.ended = true })
+      pending = Promise.all([
+        stream.closed.then(() => { state.closed = true }, error => { state.error = String(error) }),
+        Promise.resolve(measurement).then(() => { state.measured = true }, error => { state.measurementError = String(error) }),
+      ]).then(finished)
     },
     complete,
     async wait(timeoutMs = 30000) {
