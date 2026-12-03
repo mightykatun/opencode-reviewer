@@ -35,9 +35,9 @@ export interface HostPermissionTransport extends NativeApprovalTransport<HostReq
  * rejection is a steering reject with its message. Each instance is pinned to
  * one connected client/location/companion epoch.
  */
-/** Native permission reads and writes the transport needs. The terminal supplies
- * the connected client. The server supplies its in-process context for writes and
- * the verified self-client for the location-wide pending list. */
+/** Native permission reads and writes the transport needs. The server engine supplies
+ * its in-process context for writes and the verified self-client for the
+ * location-wide pending list. */
 export type PermissionClient = {
   permission: Pick<OpenCodeClient["permission"], "get" | "list" | "reply"> & { request: Pick<OpenCodeClient["permission"]["request"], "list"> }
   session: Pick<OpenCodeClient["session"], "get">

@@ -47,7 +47,7 @@ export class FileAccess {
 
 export interface CanonicalPath { path: string | null; reason?: string }
 
-/** The pinned Bun host normalizes `..` before realpath, unlike Node. Resolve each
+/** The Bun host normalizes `..` before realpath, unlike Node. Resolve each
  * preceding directory physically before taking its parent, within one owned
  * probe. Directory descriptors also reject file/.. instead of selecting a decoy.
  * This inspects paths only, never directory entries or file contents. */
