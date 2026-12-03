@@ -1,16 +1,77 @@
 import { Rpc } from "@opencode/plugin/rpc"
+import type { View } from "./controller.js"
+import type { HostRequest } from "./host-types.js"
+import { notificationKinds } from "./notification-types.js"
+import type { NotificationConfig } from "./notification-config.js"
+
+const nonceSchema = { type: "string", minLength: 36, maxLength: 36 } as const
+const nonceRegex = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
+export const validNonce = (value: unknown): value is string => typeof value === "string" && nonceRegex.test(value)
 
 /** Proof that an HTTP endpoint dispatches to this exact plugin instance. */
 const identitySchema = {
   type: "object",
-  properties: { nonce: { type: "string", format: "uuid" }, pid: { type: "integer", minimum: 1 } },
+  properties: { nonce: nonceSchema, pid: { type: "integer", minimum: 1 } },
   required: ["nonce", "pid"], additionalProperties: false,
 } as const
 const empty = { type: "object", properties: {}, additionalProperties: false } as const
 const text = { type: "string", minLength: 1, maxLength: 16384 } as const
-const loose = { type: "object" } as const
-const nullable = { anyOf: [{ type: "null" }, loose] } as const
 const errors = { scope: empty, unavailable: empty } as const
+const string = { type: "string" } as const
+const nonempty = { type: "string", minLength: 1 } as const
+const flag = { type: "boolean" } as const
+const count = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const
+const amount = { type: "number", minimum: 0, maximum: Number.MAX_VALUE } as const
+const object = (required: Record<string, object>, optional: Record<string, object> = {}) => ({
+  type: "object", properties: { ...required, ...optional }, required: Object.keys(required), additionalProperties: false,
+} as const)
+const choices = (...values: string[]) => ({ type: "string", enum: values } as const)
+const either = (...schemas: object[]) => ({ anyOf: schemas })
+const nullable = (schema: object) => either({ type: "null" }, schema)
+const usage = either(object({ input: count, output: count }, { cost: amount }), object({ cost: amount }))
+const assessment = object({ safe: flag, reason: nonempty, desc: nonempty }, { steering: nonempty, usage, toolCalls: count })
+const preview = object({}, { safe: flag, desc: string, reason: string, steering: string, reasonComplete: flag, steeringComplete: flag })
+const progress = either(
+  object({ attempt: count, phase: choices("retrieving", "retrieval-retrying", "asking", "evaluating", "retrying", "thinking") }),
+  object({ attempt: count, phase: choices("streaming") }, { preview }),
+)
+const decision = choices("once", "reject")
+const request = object({ id: nonempty, sessionID: nonempty }, { action: string, source: object({ assistantID: nonempty, id: nonempty }) })
+const view = object({
+  request, status: choices("identifying", "unidentified", "analyzing", "complete", "unavailable", "unrelated", "suspended"),
+}, {
+  review: nonempty, assessment, progress, error: string, autoDecision: decision, steering: string, steerable: flag,
+  approvalPendingConfirmed: flag, retained: flag, resolved: flag,
+  autoApproval: either(object({ status: choices("countdown"), seconds: count }),
+    object({ status: choices("waiting", "checking", "allowing", "cancelled", "failed", "approved") })),
+})
+const controls = object({ banner: flag, sound: flag })
+const tui = object({ notify: flag, notifySound: flag, staleReminderSeconds: count, customSounds: flag, soundGeneration: count,
+  notifications: object(Object.fromEntries(notificationKinds.map(kind => [kind, controls]))) })
+const snapshot = object({
+  nonce: nonceSchema, revision: count, historyRevision: count, location: object({ directory: nonempty }, { workspaceID: nonempty }),
+  hosting: either(object({ status: choices("verified") }), object({ status: choices("unavailable"), reason: choices("unregistered", "foreign", "unreachable") })),
+  review: either(object({ enabled: { const: true } }), object({ enabled: { const: false }, reason: choices("no-policy", "invalid-policy", "hosting") })),
+  views: { type: "array", items: object({ attempt: string, head: flag, view }, { root: nonempty }) },
+  recent: { type: "array", maxItems: 64, items: object({ sessionID: nonempty, permissionID: nonempty, attempt: nonempty, decision, revision: count }) },
+}, { reviewError: string, tuiError: string, tui,
+  automation: object({ autoApprove: flag, autoRejectSteering: flag, fastMode: flag }, { unavailable: choices("ledger") }) })
+
+const order = object({ completed: count, tie: text, id: text })
+const context = object({ root: text, session: text, permission: text, review: text, configuredModel: text, provider: text,
+  category: choices("bash", "edit", "mcp", "custom", "external_directory", "skill", "registered-tool", "tool") })
+const payload = object({ safe: flag, desc: nonempty, completedAt: count }, { reportedModel: text, usage, toolCalls: count,
+  timing: object({ fullReportMs: amount, ratingMs: amount }) })
+const record = object({ context, payload, outcome: choices("auto", "manual", "approved", "rejected", "cancelled") },
+  { approvingReview: text, reason: nonempty, steering: nonempty })
+const history = object({ revision: count, total: count, rank: count }, { entry: text, older: text, newer: text, order,
+  session: text, record, unreadable: flag, deleted: flag })
+const since = nullable(count)
+const activity = object({ reviews: count, usageRequests: count, retries: count, autoApproved: count, manuallyApproved: count,
+  rejected: count, toolCalls: count, timedReviews: count, meanFullReportMs: amount, meanRatingMs: amount, since }, { autoRejected: count })
+const totals = object({ requests: count, tokenRequests: count, input: count, output: count, priced: count, cost: amount,
+  since, safe: count, unsafe: count, ratingsSince: since, activity })
+const statistics = object({ revision: count, totals }, { conversation: object({ totals, partialHistory: flag }) })
 
 /** Viewer controls name the exact permission and the attempt they saw. */
 const controlInput = {
@@ -26,22 +87,22 @@ const controlOutput = {
 /** The server reviewer's public RPC. The viewer and the server's own self-binding
  * share this contract. Outputs are nonsecret projections: no evidence bodies,
  * prompts, credentials or filesystem paths cross this boundary. Viewers never
- * nominate roots or paths; the server resolves the root of a named session. */
+ * nominate roots or paths. The server resolves the root of a named session. */
 export const reviewerRpc = Rpc.define({
   id: "opencode-reviewer",
   methods: {
     identity: { input: empty, output: identitySchema },
     /** Current revision, hosting status, review availability, viewer settings and pending views. */
-    snapshot: { input: empty, output: loose, errors },
+    snapshot: { input: empty, output: snapshot, errors },
     /** One indexed saved report of the named session's conversation. */
     history: {
       input: { type: "object", properties: { sessionID: text, entry: text, direction: { enum: ["older", "newer"] },
-        order: loose, permission: { type: "object", properties: { session: text, permission: text }, required: ["session", "permission"], additionalProperties: false } },
+        order, permission: { type: "object", properties: { session: text, permission: text }, required: ["session", "permission"], additionalProperties: false } },
         required: ["sessionID"], additionalProperties: false },
-      output: nullable, errors,
+      output: history, errors,
     },
     /** Lifetime totals, with the named session's conversation totals when given. */
-    statistics: { input: { type: "object", properties: { sessionID: text }, additionalProperties: false }, output: nullable, errors },
+    statistics: { input: { type: "object", properties: { sessionID: text }, additionalProperties: false }, output: statistics, errors },
     /** Read or set the review mode of the named session's root conversation. */
     mode: {
       input: { type: "object", properties: { sessionID: text, set: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
@@ -74,7 +135,7 @@ export interface ReviewerIdentity { nonce: string; pid: number }
 export function readIdentity(value: unknown): ReviewerIdentity | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return
   const { nonce, pid } = value as Record<string, unknown>
-  if (typeof nonce !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(nonce)) return
+  if (!validNonce(nonce)) return
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) return
   return { nonce, pid }
 }
@@ -99,14 +160,16 @@ export interface ConfirmedDecisionProjection { sessionID: string; permissionID: 
  * views in JSON form plus the attempt token that controls must name. The request
  * inside each view carries identity only: id, sessionID, action and source. */
 export interface ReviewerSnapshot {
+  nonce: string
   revision: number
+  historyRevision: number
   location: { directory: string; workspaceID?: string }
   hosting: HostingProjection
   review: ReviewProjection
   /** Fixed validation text without filesystem paths. */
   reviewError?: string
   automation?: AutomationProjection
-  tui?: unknown
+  tui?: Omit<NotificationConfig, "notificationSoundDirectory"> & { customSounds: boolean; soundGeneration: number }
   tuiError?: string
   views: readonly ReviewerViewProjection[]
   recent: readonly ConfirmedDecisionProjection[]
@@ -117,5 +180,7 @@ export interface ReviewerViewProjection {
   root?: string
   /** Whether this request is the native head of its own session's queue. */
   head: boolean
-  view: unknown
+  view: Omit<View<Pick<HostRequest, "id" | "sessionID"> & Partial<Pick<HostRequest, "action" | "source">>>, "assessment"> & {
+    assessment?: Omit<NonNullable<View["assessment"]>, "metadata">
+  }
 }

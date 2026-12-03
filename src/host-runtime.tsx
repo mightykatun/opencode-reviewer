@@ -3,7 +3,7 @@ import { CliRenderEvents } from "@opentui/core"
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
 import { viewerFront } from "./viewer-front.js"
 import { viewerHistory } from "./viewer-history.js"
-import type { ViewerFeed, ViewerRow, ViewerSnapshot } from "./viewer-feed.js"
+import type { ViewerChange, ViewerFeed, ViewerRow, ViewerSnapshot } from "./viewer-feed.js"
 import type { RequestIdentity, View } from "./controller.js"
 import { HostReviewPanel } from "./host-review-panel.js"
 import { setupHostSessionInstructions } from "./host-session-instructions.js"
@@ -150,8 +150,8 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
   }
   let settings: string | undefined
   let delivery: ReturnType<typeof setupHostNotificationOnly>
-  /** Confirmed decisions already handed to notifications, keyed by session, permission and attempt. */
-  const deliveredDecisions = new Set<string>()
+  /** Silent or delivered confirmations still present in each source's last snapshot. */
+  const recorded = new WeakMap<ViewerLocation, Set<string>>()
   let desktop: PluginLifecycle | undefined
   const retiring = new Set<Promise<void>>()
   const stopDesktop = () => {
@@ -167,19 +167,10 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     stopDesktop()
     await Promise.allSettled(retiring)
   })
-  /** Sources whose latest publication was a snapshot. The first snapshot after a gap is a silent baseline. */
-  const live = new Set<ViewerLocation>()
-  /** Hand each confirmed decision to notifications once, keyed by session, permission and attempt. */
-  const handed = (sessionID: string, permissionID: string, attempt: string) => {
-    const key = `${sessionID}\u0000${permissionID}\u0000${attempt}`
-    if (deliveredDecisions.has(key)) return false
-    deliveredDecisions.add(key)
-    if (deliveredDecisions.size > 256) for (const old of deliveredDecisions) { deliveredDecisions.delete(old); if (deliveredDecisions.size <= 256) break }
-    return true
-  }
-  const changed = (source: ViewerLocation) => {
+  // A caller without a feed cursor requests a full refresh.
+  const changed = (source: ViewerLocation, change: ViewerChange = "history") => {
     const snapshot = home.snapshot()
-    if (source === home) history.changed()
+    if (source === home && change !== "live") history.changed()
     // Only a received snapshot decides delivery settings. A reviewer RPC outage keeps the last
     // validated settings and the native observer, so manual attention continues from native events.
     const next = snapshot ? JSON.stringify(snapshot.tui) : settings
@@ -212,21 +203,30 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     const current = source.snapshot()
     // Snapshot reconciliation is silent. The first snapshot of a source after a gap, or ever,
     // only records the decisions it carries. Later revisions deliver new decisions once each.
-    const baseline = !live.has(source)
-    if (current) live.add(source)
-    else live.delete(source)
+    const prior = recorded.get(source)
+    const baseline = change === "baseline" || !prior
+    const seen = new Set<string>()
+    const shouldDeliver = (sessionID: string, permissionID: string, attempt: string) => {
+      const key = JSON.stringify([sessionID, permissionID, attempt])
+      if (seen.has(key)) return false
+      const fresh = !baseline && !prior.has(key)
+      if (fresh && owner(sessionID) !== source) return false
+      seen.add(key)
+      return fresh
+    }
     const decisions: View<RequestIdentity>[] = []
     for (const row of current?.views ?? []) {
-      if (!row.view.resolved || owner(row.view.request.sessionID) !== source) continue
-      if (handed(row.view.request.sessionID, row.view.request.id, row.attempt) && !baseline) decisions.push(row.view)
+      if (row.view.resolved && shouldDeliver(row.view.request.sessionID, row.view.request.id, row.attempt)) decisions.push(row.view)
     }
     // A confirmed decision can leave the pending views before this viewer fetched the
     // snapshot. The server keeps recent confirmations, each delivered here once.
     for (const entry of current?.recent ?? []) {
-      if (owner(entry.sessionID) !== source || !handed(entry.sessionID, entry.permissionID, entry.attempt) || baseline) continue
+      if (!shouldDeliver(entry.sessionID, entry.permissionID, entry.attempt)) continue
       decisions.push({ request: { id: entry.permissionID, sessionID: entry.sessionID }, review: entry.attempt, status: "complete",
         resolved: true, autoApproval: { status: "approved" }, autoDecision: entry.decision })
     }
+    if (current) recorded.set(source, seen)
+    else recorded.delete(source)
     delivery?.changed?.(decisions)
   }
   life.addCleanup(ctx.ui.slot({ append: "app", render: () => {

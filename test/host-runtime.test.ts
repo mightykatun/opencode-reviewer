@@ -6,6 +6,10 @@ import { viewerFixture } from "./viewer-fixture.js"
 import type { ViewerRow } from "../src/viewer-feed.js"
 import type { HostRequest } from "../src/host-types.js"
 import type { View } from "../src/controller.js"
+import { HostNotifications } from "../src/host-notifications.js"
+import { setupHostRuntime } from "../src/host-runtime.js"
+import { parseNotificationConfig } from "../src/notification-config.js"
+import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 
 function row(id: string, sessionID: string): ViewerRow & { view: View<HostRequest> } {
   return { root: "root", attempt: `attempt-${id}`, head: true,
@@ -94,4 +98,51 @@ test("a reviewer RPC outage keeps the native observer and the last delivery sett
   assert.deepEqual([created, disposed], [2, 1])
   delete (f.snapshot as { tui?: unknown }).tui; f.runtime.changed(f.home); await tick()
   assert.deepEqual([created, disposed], [2, 2])
+})
+
+const notifications = () => ({ show: async () => undefined, dispose() {} })
+const tui = { ...parseNotificationConfig(), customSounds: false, soundGeneration: 0 }
+const confirmed = (sessionID: string, permissionID: string) => ({ sessionID, permissionID, attempt: `attempt-${permissionID}`, decision: "once" as const, revision: 1 })
+
+test("baseline views and recent decisions stay silent when their session first becomes known", t => {
+  const f = viewerFixture({ notifications })
+  t.after(() => f.life.stop())
+  const handed = t.mock.method(HostNotifications.prototype, "confirmed")
+  f.snapshot.tui = tui
+  const retained = row("retained", "missing")
+  retained.view.resolved = true
+  f.snapshot.views = [retained]
+  f.snapshot.recent = [confirmed("missing", "old")]
+  f.runtime.changed(f.home, "baseline")
+  f.sessions.set("missing", { id: "missing", location: f.home.feed.location })
+  f.snapshot.recent = [...f.snapshot.recent, confirmed("missing", "fresh")]
+  f.runtime.changed(f.home, "live")
+  f.runtime.changed(f.home, "live")
+  assert.deepEqual(handed.mock.calls.map(call => call.arguments[0].request.id), ["fresh"])
+})
+
+test("five locations with full recent lists cannot evict one another's baseline confirmations", t => {
+  const f = viewerFixture()
+  t.after(() => f.life.stop())
+  const life = new PluginLifecycle()
+  t.after(() => life.stop())
+  const handed = t.mock.method(HostNotifications.prototype, "confirmed")
+  f.snapshot.tui = tui
+  const sources = Array.from({ length: 5 }, (_, index) => {
+    const location = index ? { directory: `/member-${index}` } : f.home.feed.location
+    const snapshot = index ? { ...f.snapshot, location } : f.snapshot
+    const source = index ? { feed: { ...f.home.feed, location }, snapshot: () => snapshot } : f.home
+    const session = `member-${index}`
+    f.sessions.set(session, { id: session, location })
+    snapshot.recent = Array.from({ length: 64 }, (_, n) => confirmed(session, `old-${n}`))
+    return source
+  })
+  const runtime = setupHostRuntime(f.ctx, life, { notifications }, f.home,
+    location => sources.find(source => source.feed.location.directory === location.directory))
+  for (const source of sources) runtime.changed(source, "baseline")
+  for (const source of sources) runtime.changed(source, "live")
+  assert.equal(handed.mock.callCount(), 0)
+  f.snapshot.recent = [...f.snapshot.recent.slice(2), confirmed("member-1", "foreign"), confirmed("member-0", "fresh")]
+  runtime.changed(f.home, "live")
+  assert.deepEqual(handed.mock.calls.map(call => call.arguments[0].request.id), ["fresh"])
 })

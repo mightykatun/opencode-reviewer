@@ -9,6 +9,15 @@ import { DatabaseSync } from "node:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { createServer } from "node:http"
+import { EventEmitter, on } from "node:events"
+import { JsonSchema, Schema, SchemaRepresentation } from "effect"
+import { reviewerRpc } from "../src/reviewer-protocol.js"
+import type { Plugin as TuiPlugin } from "@opencode/plugin/tui"
+import { HistorySQL } from "../src/history-schema.js"
+import { HistoryStore } from "../src/history-store.js"
+import type { HistoryQuery } from "../src/history-records.js"
+import { setupCli } from "../src/cli-plugin.js"
+import { viewerFixture } from "./viewer-fixture.js"
 import { DECISION_LEDGER_CAPACITY, DecisionLedger, DecisionLedgerBusy, decisionKey } from "../src/decision-ledger.js"
 import type { View } from "../src/controller.js"
 import { setupServerRuntime, type ServerRuntime, type ServerRuntimeDependencies } from "../src/server-runtime.js"
@@ -16,6 +25,12 @@ import { setupServerRuntime, type ServerRuntime, type ServerRuntimeDependencies 
 const location = { directory: "/server/project" }
 const project = { id: "project", directory: "/server/project", canonical: "/server/project" }
 const serverPolicy = { baseURL: "http://127.0.0.1:1/v1", model: "judge", autoApprove: true, autoApproveDelaySeconds: 0 }
+
+function assertWireOutput(method: "identity" | "snapshot", output: unknown) {
+  const document = JsonSchema.fromSchemaDraft2020_12(reviewerRpc.methods[method].output)
+  const codec = Schema.make<Schema.Codec<unknown>>(SchemaRepresentation.fromJsonSchemaDocument(document).ast)
+  assert.deepEqual(Schema.decodeUnknownSync(codec)(output), output)
+}
 
 /** A fake hosting server and plugin context around one location. */
 function fakeHost(echoReplies = false) {
@@ -73,7 +88,7 @@ function fakeHost(echoReplies = false) {
   return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory }
 }
 
-async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { policy?: object; hosting?: boolean; echoReplies?: boolean; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
+async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { policy?: object; hosting?: boolean; echoReplies?: boolean; history?: ServerRuntimeDependencies["history"]; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
   const dir = await mkdtemp(path.join(tmpdir(), "reviewer-server-runtime-"))
   chmodSync(dir, 0o700)
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -83,7 +98,7 @@ async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { 
   t.after(() => life.stop())
   let runtime!: ServerRuntime
   await life.start(async () => {
-    runtime = await setupServerRuntime(host.ctx, life, { policyFile: policy, registrationFile: path.join(dir, "service.json"), stateRoot: dir, ledger: options.ledger ? options.ledger(dir) : null, accounting: null,
+    runtime = await setupServerRuntime(host.ctx, life, { policyFile: policy, registrationFile: path.join(dir, "service.json"), stateRoot: dir, ledger: options.ledger ? options.ledger(dir) : null, accounting: options.history ? undefined : null, history: options.history,
       hosting: { discover: async () => options.hosting === false ? undefined : { url: "http://fake", auth: undefined }, makeClient: () => host.client as never, pid: process.pid } })
   })
   return { ...host, runtime, life, policy, dir }
@@ -313,7 +328,106 @@ test("without a policy file the server identifies itself but reviews nothing", a
   const identity = await fixture.handlers["opencode-reviewer"].identity({}, fixture.call)
   assert.equal(identity.nonce, fixture.runtime.nonce)
   assert.equal(identity.pid, process.pid)
+  const empty = await fixture.handlers["opencode-reviewer"].snapshot({}, fixture.call)
+  assert.deepEqual(empty.views, [])
+  assert.equal(empty.nonce, identity.nonce)
+  assertWireOutput("identity", identity)
+  assertWireOutput("snapshot", empty)
   assert.deepEqual(Object.keys(fixture.handlers), ["opencode-reviewer"], "the reviewer RPC is the only public surface")
+})
+
+test("pricing refreshes on catalog changes and resubscription and owns both reads until settlement", async t => {
+  const host = fakeHost()
+  const events = new EventEmitter()
+  let subscriptions = 0
+  t.mock.method(host.ctx.event, "subscribe", ({ types, signal }: { types: string[]; signal: AbortSignal }) => ({
+    async *[Symbol.asyncIterator]() {
+      assert.ok(types.includes("model.updated") && types.includes("provider.updated"))
+      subscriptions++
+      for await (const [event] of on(events, "event", { signal })) {
+        if (!event) return
+        yield event
+      }
+    },
+  }))
+  const pending: { signal: AbortSignal; release(): void }[] = []
+  const model = t.mock.method(host.ctx.model, "list", async () => {
+    assert.ok(subscriptions > 0)
+    if (subscriptions === 1 && pending.length === 1) throw Error("Optional model catalog unavailable")
+    return { location, data: [] }
+  })
+  t.mock.method(host.ctx.provider, "list", async (_input: unknown, { signal }: { signal: AbortSignal }) => {
+    await new Promise<void>(release => pending.push({ signal, release }))
+    return { location, data: [] }
+  })
+  const fixture = await runtimeFixture(t, {}, host)
+  assert.equal(pending.length, 1)
+  const event = (type: string, location?: object) => events.emit("event", { type, location, data: {} })
+  event("model.updated", { directory: "/other" })
+  pending[0]!.release()
+  await nextTurn()
+  assert.equal(pending.length, 1)
+  event("model.updated")
+  await nextTurn()
+  assert.equal(pending.length, 2)
+  for (let i = 0; i < 12; i++) event("provider.updated", location)
+  await nextTurn()
+  assert.equal(pending.length, 2, "one rejected catalog cannot release its stalled sibling")
+  pending[1]!.release()
+  await nextTurn()
+  assert.equal(pending.length, 3, "one follow-up for the burst")
+  pending[2]!.release()
+  await nextTurn()
+  events.emit("event", null)
+  await until("refresh after subscription gap", () => subscriptions === 2 && pending.length === 4)
+  event("provider.updated")
+  await nextTurn()
+  const stopping = fixture.life.stop()
+  let settled = false
+  const physical = fixture.life.settled().then(() => { settled = true })
+  await nextTurn()
+  assert.equal(pending[3]!.signal.aborted, true)
+  assert.equal(settled, false)
+  pending[3]!.release()
+  await Promise.all([stopping, physical])
+  assert.equal(model.mock.callCount(), 4, "disposal discards the queued follow-up")
+})
+
+test("a transient catalog failure retains estimated costs and recovers without another catalog event", async t => {
+  const baseURL = await safeJudge(t)
+  const host = fakeHost()
+  let release!: () => void
+  const retry = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  t.mock.method(host.ctx.model, "list", async () => {
+    reads++
+    if (reads === 2) throw Error("Temporary catalog failure")
+    if (reads >= 3) await retry
+    const rate = reads === 1 ? 1_000_000 : 2_000_000
+    return { location, data: [{ modelID: "judge", providerID: "local",
+      cost: [{ input: rate, output: rate, cache: { read: 0, write: 0 } }] }] }
+  })
+  t.mock.method(host.ctx.provider, "list", async () => ({ location, data: [{ id: "local", settings: { baseURL } }] }))
+  const f = await runtimeFixture(t, { policy: { server: { ...serverPolicy, baseURL, retrieval: false } } }, host)
+  const cost = async (id: string) => {
+    const request = shellRequest(id)
+    captureShell(f, request)
+    f.pending.push(request)
+    f.push(birth(id))
+    const view = () => f.runtime.snapshot().views.find(row => row.view.request.id === id)?.view
+    await until("completed priced review", () => view()?.status === "complete")
+    return view()!.assessment!.usage?.cost
+  }
+  try {
+    f.push({ type: "model.updated", data: {} })
+    await until("transient catalog failure", () => reads >= 2)
+    assert.equal(await cost("cached-price"), 2)
+    await until("retry without an event", () => reads === 3)
+    assert.equal(await cost("pending-price"), 2)
+    release()
+    await nextTurn()
+    assert.equal(await cost("new-price"), 4)
+  } finally { release() }
 })
 
 test("an unverified hosting service keeps a valid policy manual with the hosting reason", async t => {
@@ -321,6 +435,69 @@ test("an unverified hosting service keeps a valid policy manual with the hosting
   assert.deepEqual(fixture.runtime.snapshot().review, { enabled: false, reason: "hosting" })
   assert.equal(fixture.runtime.engine(), undefined)
   assert.equal(fixture.runtime.snapshot().hosting.status, "unavailable")
+})
+
+test("live previews leave history and statistics reads idle and one committed report refreshes both", async t => {
+  const sql = new HistorySQL(new DatabaseSync(":memory:"))
+  const queries: string[] = []
+  const commit = t.mock.method(HistoryStore.prototype, "onCommit")
+  const server = await runtimeFixture(t, { history: { transport: () => ({
+    async terminate() { sql.close() },
+    async call(message) {
+      if (message.type === "apply") return sql.apply(String(message.writer), Number(message.sequence), String(message.event))
+      if (message.type === "query") {
+        const query = message.query as HistoryQuery
+        queries.push(query.type)
+        return sql.query(query)
+      }
+    },
+  }) } })
+  const rpc = server.handlers["opencode-reviewer"]
+  const store = commit.mock.calls.at(-1)!.this as HistoryStore
+  server.sessions.set("root", { id: "root", location })
+  const viewer = viewerFixture()
+  t.after(() => viewer.life.stop())
+  const events = new EventEmitter()
+  let preview = 0, fetched = 0
+  const ctx = Object.create(viewer.ctx) as TuiPlugin.Context
+  Object.defineProperties(ctx, {
+    client: { value: { ...viewer.ctx.client, rpc: () => ({
+      ...rpc, snapshot: async () => {
+        const snapshot = await rpc.snapshot({}, server.call)
+        fetched++
+        return { ...snapshot, revision: snapshot.revision + preview, views: [{ head: true, root: "root", attempt: "live",
+          view: { request: { id: "pending", sessionID: "root" }, review: "live", status: "analyzing",
+            progress: { attempt: 0, phase: "streaming", preview: { desc: "x".repeat(preview) } } } }] }
+      },
+      events: { async *subscribe(_name: string, { signal }: { signal: AbortSignal }) {
+        for await (const [event] of on(events, "changed", { signal })) yield event
+      } },
+    }) } },
+    data: { value: { ...viewer.ctx.data, on: () => () => {} } },
+  })
+  const cli = setupCli(ctx, viewer.life, {})
+  await nextTurn()
+  cli.runtime!.records.browser.open("root")
+  await nextTurn()
+  assert.deepEqual(queries, ["totals", "history"])
+  const notify = () => events.emit("changed", { location })
+  for (let i = 0; i < 32; i++) {
+    preview++
+    notify()
+    await nextTurn()
+  }
+  assert.equal(fetched, 33)
+  assert.deepEqual(queries, ["totals", "history"])
+  const committed = new Promise<void>(resolve => store.onCommit(resolve))
+  assert.equal(store.admit({ type: "permissionResolved", at: 1, outcome: "manual",
+    context: { root: "root", session: "root", permission: "saved", review: "r", configuredModel: "judge", category: "bash", provider: "https://example.test" },
+    payload: { safe: true, completedAt: 1, desc: "Saved" } }), true)
+  await committed
+  assert.equal(server.runtime.snapshot().historyRevision, 1)
+  notify()
+  await nextTurn()
+  assert.deepEqual(queries.slice(2).sort(), ["history", "totals"])
+  assert.equal(cli.runtime!.records.state().selection?.record?.payload.desc, "Saved")
 })
 
 test("without a decision ledger the engine is advisory and the snapshot says why", async t => {
@@ -338,8 +515,7 @@ test("a valid policy starts one engine per server generation and tui edits leave
   assert.ok(first, "engine created for a valid policy on a verified service")
   assert.deepEqual(fixture.runtime.snapshot().review, { enabled: true })
   assert.equal((fixture.runtime.snapshot().tui as { notify: boolean }).notify, false)
-  assert.equal("notificationSoundDirectory" in (fixture.runtime.snapshot().tui as object), true)
-  assert.equal((fixture.runtime.snapshot().tui as { notificationSoundDirectory?: string }).notificationSoundDirectory, undefined)
+  assert.equal("notificationSoundDirectory" in fixture.runtime.snapshot().tui!, false)
   await writeFile(fixture.policy, JSON.stringify({ server: serverPolicy, tui: { notify: true } }), { mode: 0o600 })
   await until("tui change", () => (fixture.runtime.snapshot().tui as { notify: boolean })?.notify === true)
   assert.equal(fixture.runtime.engine(), first, "a tui-only edit does not replace the engine")
@@ -359,6 +535,8 @@ test("pending permissions reach the controller with per-session heads, and contr
   fixture.push({ type: "permission.asked", location, data: fixture.pending[0] })
   await until("views", () => fixture.runtime.snapshot().views.length === 2)
   const views = fixture.runtime.snapshot().views
+  assert.deepEqual(views[0]!.view.request, { id: "per_1", sessionID: "ses_root", action: "shell",
+    source: { assistantID: "msg_1", id: "call_1" } })
   assert.deepEqual(views.map(item => item.head), [true, false], "only the first request of the session is its head")
   await until("unidentified without a capture", () => fixture.runtime.snapshot().views.every(item => (item.view as { status: string }).status === "unidentified"))
   const control = fixture.handlers["opencode-reviewer"].control
@@ -408,6 +586,11 @@ test("a committed Cancel for a startup inventory request resolves on disappearan
   const baseURL = await safeJudge(t)
   await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, baseURL, retrieval: false } }), { mode: 0o600 })
   await until("startup request assessed", () => f.runtime.engine()?.controller.views[0]?.status === "complete")
+  const snapshot = await f.handlers["opencode-reviewer"].snapshot({}, f.call)
+  assert.deepEqual(snapshot, JSON.parse(JSON.stringify(snapshot)), "every projected property already has a wire value")
+  assert.ok(snapshot.views[0].view.assessment.safe)
+  assertWireOutput("snapshot", snapshot)
+  assert.equal(Object.hasOwn(snapshot.views[0].view.assessment, "metadata"), false)
   const engine = f.runtime.engine()!, attempt = engine.controller.views[0]!.review
   assert.equal(ledger.read(key(request.id)), undefined)
   assert.deepEqual(await f.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id, attempt, action: "cancel" }),

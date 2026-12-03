@@ -4,7 +4,7 @@ import { open } from "node:fs/promises"
 import { constants } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
-import type { OpenCodeClient } from "@opencode/client"
+import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
 import { hostPermissionTransport, type PermissionClient } from "./host-permissions.js"
 import { evaluateHostReview } from "./host-evaluate.js"
@@ -28,7 +28,8 @@ import { DecisionLedger, DecisionLedgerBusy, DecisionLedgerUnavailable, canonica
 import { hostPricingLookup } from "./host-pricing.js"
 import { HistoryStore, type HistoryStoreOptions } from "./history-store.js"
 import { HistoryCoordinator, drainHistory } from "./history-coordinator.js"
-import type { HistoryQuery, HistoryTarget } from "./history-records.js"
+import type { HistoryOrder, HistoryQuery, HistoryTarget } from "./history-records.js"
+import type { HistorySelection, HistoryTotals } from "./history-schema.js"
 import type { PricingLookup } from "./usage.js"
 import type { HostInvocation, HostPendingRequest, HostPendingSnapshot, HostRequestSnapshot, HostScope } from "./host-types.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
@@ -104,6 +105,34 @@ const MAX_RECENT_DECISIONS = 64
 /** Permission IDs whose views left the engine, so controls can answer `resolved`. */
 const MAX_RESOLVED_IDS = 1024
 const MAX_TRACKED_IDS = 16384
+
+/** Pick named JSON fields, omitting optional properties that have no value. */
+function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> {
+  return Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]])) as Pick<T, K>
+}
+
+function viewerReport(view: View<HostPendingRequest>): ReviewerViewProjection["view"] {
+  const { request, assessment, progress, autoApproval } = view
+  const source = "source" in request ? request.source : undefined
+  return {
+    ...fields(view, "review", "status", "error", "autoDecision", "steering", "steerable", "approvalPendingConfirmed", "retained", "resolved"),
+    request: { id: request.id, sessionID: request.sessionID, ...("action" in request && { action: request.action }),
+      ...(source && { source: fields(source, "assistantID", "id") }) },
+    ...(autoApproval && { autoApproval: autoApproval.status === "countdown" ? fields(autoApproval, "status", "seconds") : fields(autoApproval, "status") }),
+    ...(assessment && { assessment: { ...fields(assessment, "safe", "reason", "desc", "steering", "toolCalls"),
+      ...(assessment.usage && { usage: fields(assessment.usage, "input", "output", "cost") }) } }),
+    ...(progress && { progress: { ...fields(progress, "phase", "attempt"), ...(progress.preview && {
+      preview: fields(progress.preview, "safe", "desc", "reason", "steering", "reasonComplete", "steeringComplete") }) } }),
+  }
+}
+
+function historySelection(value: HistorySelection): HistorySelection {
+  const { record } = value
+  return {
+    ...fields(value, "revision", "total", "rank", "entry", "older", "newer", "session", "order", "unreadable", "deleted"),
+    ...(record && { record: fields(record, "context", "payload", "outcome", "approvingReview", "reason", "steering") }),
+  }
+}
 
 export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginLifecycle, dependencies: ServerRuntimeDependencies = {}): Promise<ServerRuntime> {
   // The companion runs in process only. No evidence, invocation or filesystem RPC is public.
@@ -183,6 +212,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   // Revision and change publication for viewers. Small invalidations only.
   let revision = 0
+  let historyRevision = 0
   let publishTimer: ReturnType<typeof setTimeout> | undefined
   let emit: ((revision: number) => void) | undefined
   const changed = () => {
@@ -191,6 +221,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     publishTimer = setTimeout(() => { publishTimer = undefined; try { emit?.(revision) } catch {} }, 50)
   }
   lifecycle.addCleanup(() => { if (publishTimer) clearTimeout(publishTimer) })
+  if (store) lifecycle.addCleanup(store.onCommit(() => { historyRevision++; changed() }))
   /** Confirmed automatic decisions and recently resolved permissions, for viewers and controls. */
   const recent: ConfirmedDecisionProjection[] = []
   const resolvedIDs = new Set<string>()
@@ -200,16 +231,37 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   }
 
   // Optional pricing from the location's own catalog. Never changes a review.
-  let pricingCatalog: { models: unknown[]; providers: unknown[] } | undefined
-  const refreshPricing = async () => {
-    try {
-      const [models, providers] = await Promise.all([ctx.model.list(), ctx.provider.list()])
-      pricingCatalog = { models: models.data as unknown[], providers: providers.data as unknown[] }
-    } catch { /* Missing optional pricing cannot change the review. */ }
+  let pricingCatalog: { models: ModelInfo[]; providers: ProviderInfo[] } | undefined
+  let pricingWork: Promise<void> | undefined
+  let pricingDirty = false
+  let pricingRetry: ReturnType<typeof setTimeout> | undefined
+  let pricingDelay = 1000
+  const refreshPricing = () => {
+    if (lifecycle.signal.aborted) return
+    clearTimeout(pricingRetry)
+    if (pricingWork) { pricingDirty = true; return }
+    pricingDirty = false
+    const signal = AbortSignal.any([lifecycle.signal, AbortSignal.timeout(5000)])
+    pricingWork = Promise.allSettled([
+      Promise.resolve().then(() => ctx.model.list({}, { signal })),
+      Promise.resolve().then(() => ctx.provider.list({}, { signal })),
+    ]).then(([models, providers]) => {
+      if (pricingDirty || lifecycle.signal.aborted) return
+      if (!signal.aborted && models.status === "fulfilled" && providers.status === "fulfilled"
+        && models.value?.location?.directory === location.directory && providers.value?.location?.directory === location.directory
+        && Array.isArray(models.value.data) && Array.isArray(providers.value.data)) {
+        pricingCatalog = { models: models.value.data, providers: providers.value.data }
+        pricingDelay = 1000
+      } else {
+        pricingRetry = setTimeout(refreshPricing, pricingDelay)
+        pricingDelay = Math.min(30000, pricingDelay * 2)
+      }
+    }).finally(() => {
+      pricingWork = undefined
+      if (pricingDirty) refreshPricing()
+    })
   }
-  void refreshPricing()
-  const pricingTimer = setInterval(() => { void refreshPricing() }, 60000)
-  lifecycle.addCleanup(() => clearInterval(pricingTimer))
+  lifecycle.addCleanup(() => { clearTimeout(pricingRetry); return pricingWork }, false)
 
   const hostingBinder = new HostingBinder(location, ctx.app.channel, { ...dependencies.hosting, registrationFile: dependencies.registrationFile, identity: { nonce } }, lifecycle.signal)
   lifecycle.addCleanup(() => hostingBinder.dispose())
@@ -410,9 +462,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       let pricing: PricingLookup | undefined, retrievalPricing: PricingLookup | undefined
       try {
         if (pricingCatalog) {
-          pricing = hostPricingLookup(config.baseURL, pricingCatalog.models as never, pricingCatalog.providers as never)
+          pricing = hostPricingLookup(config.baseURL, pricingCatalog.models, pricingCatalog.providers)
           retrievalPricing = config.retrievalBaseURL && config.retrievalBaseURL !== config.baseURL
-            ? hostPricingLookup(config.retrievalBaseURL, pricingCatalog.models as never, pricingCatalog.providers as never) : pricing
+            ? hostPricingLookup(config.retrievalBaseURL, pricingCatalog.models, pricingCatalog.providers) : pricing
         }
       } catch { /* Optional. */ }
       return evaluateHostReview(evaluationClient, snapshot, config, prompts, signal, identified, {
@@ -581,7 +633,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     let attempt = 0
     while (!lifecycle.signal.aborted && !subscriptions.signal.aborted) {
       try {
-        const stream = ctx.event.subscribe({ types: ["permission.asked", "permission.replied", "session.deleted", "session.moved", "session.step.failed"], signal: subscriptions.signal })
+        const stream = ctx.event.subscribe({ types: ["permission.asked", "permission.replied", "session.deleted", "session.moved", "session.step.failed",
+          "model.updated", "provider.updated"], signal: subscriptions.signal })
+        // Start consuming the live subscription before reading either catalog.
+        queueMicrotask(refreshPricing)
         eventsPendingReconcile = true
         attempt = 0
         if (engine) { engine.event({ type: "stream.resumed", data: {} }) }
@@ -590,6 +645,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           if (lifecycle.signal.aborted) return
           if (event.type === "session.moved") { ancestry.deleted((event.data as { sessionID: string }).sessionID); continue }
           if (event.location && !sameLocation(event.location)) continue
+          if (event.type === "model.updated" || event.type === "provider.updated") { refreshPricing(); continue }
           if (event.type === "session.step.failed" && (event.data as { error?: { type?: string } }).error?.type !== "aborted") continue
           if (event.type === "permission.asked") {
             const data = event.data as { sessionID?: string; id?: string }
@@ -638,35 +694,30 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const publicError = (text: string | undefined) => text && !/[\\/]/.test(text) ? text : text ? "Reviewer policy invalid" : undefined
   const snapshot = (): ReviewerSnapshot => {
     const generation = watcher.current
-    const tui = generation?.tui ? { ...generation.tui, notificationSoundDirectory: undefined, customSounds: generation.tui.notificationSoundDirectory ? true : false, soundGeneration } : undefined
+    const tui = generation?.tui ? { ...fields(generation.tui, "notify", "notifySound", "staleReminderSeconds", "notifications"),
+      customSounds: !!generation.tui.notificationSoundDirectory, soundGeneration } : undefined
     const config = generation?.server?.config
     const automation: AutomationProjection | undefined = config ? automationProjection(config) : undefined
-    const views: ReviewerViewProjection[] = engine ? engine.controller.views.map((view: View<HostPendingRequest>) => {
+    const views: ReviewerViewProjection[] = engine ? engine.controller.views.map(view => {
       const root = engine!.controller.root(view.request.id)
-      const { id, sessionID, action } = view.request as { id: string; sessionID: string; action?: string }
-      const source = "unavailable" in view.request ? undefined : view.request.source
-      // Identity only. Resources, save patterns, metadata and messages never cross to viewers.
-      const request = { id, sessionID, ...(action ? { action } : {}), ...(source ? { source } : {}) }
-      return { attempt: view.review ?? "", ...(root ? { root } : {}), head: engine!.heads.get(sessionID) === id, view: { ...view, request } }
+      return { attempt: view.review ?? "", ...(root ? { root } : {}), head: engine!.heads.get(view.request.sessionID) === view.request.id, view: viewerReport(view) }
     }) : []
     const reviewError = publicError(generation?.serverError), tuiError = publicError(generation?.tuiError)
-    return { revision, location, hosting: hostingProjection(), review: reviewProjection(),
-      ...(reviewError ? { reviewError } : {}), ...(automation ? { automation } : {}), tui, ...(tuiError ? { tuiError } : {}), views, recent }
+    return { nonce, revision, historyRevision, location, hosting: hostingProjection(), review: reviewProjection(),
+      ...(reviewError ? { reviewError } : {}), ...(automation ? { automation } : {}), ...(tui && { tui }), ...(tuiError ? { tuiError } : {}), views, recent: [...recent] }
   }
   const rootOf = (sessionID: string, signal: AbortSignal): Promise<string> => historyRoot(sessionID, signal)
-  // Results cross the RPC as JSON: undefined fields are omitted, never encoded.
-  const json = (value: unknown): never => JSON.parse(JSON.stringify(value)) as never
   const registration = await ctx.rpc.register(reviewerRpc, {
     identity: async () => ({ nonce, pid: process.pid }),
-    snapshot: async () => json(snapshot()),
+    snapshot: async () => snapshot(),
     history: async (input, call) => {
-      const { sessionID, entry, direction, order, permission } = input as { sessionID: string; entry?: string; direction?: "older" | "newer"; order?: HistoryQuery extends { order?: infer O } ? O : never; permission?: HistoryTarget }
+      const { sessionID, entry, direction, order, permission } = input as { sessionID: string; entry?: string; direction?: "older" | "newer"; order?: HistoryOrder; permission?: HistoryTarget }
       if (!store) return call.error("unavailable", "History storage unavailable", {})
       try {
         const root = await rootOf(sessionID, call.signal)
         const query: HistoryQuery = { type: "history", root, ...(entry ? { entry } : {}), ...(direction ? { direction } : {}),
-          ...(order ? { order: order as never } : {}), ...(permission ? { permission } : {}) }
-        return json(await store.query(query, call.signal))
+          ...(order ? { order } : {}), ...(permission ? { permission } : {}) }
+        return historySelection(await store.query(query, call.signal) as HistorySelection)
       } catch { return call.error("unavailable", "History unavailable", {}) }
     },
     statistics: async (input, call) => {
@@ -674,7 +725,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (!store) return call.error("unavailable", "Statistics storage unavailable", {})
       try {
         const root = sessionID ? await rootOf(sessionID, call.signal) : undefined
-        return json(await store.query({ type: "totals", ...(root ? { conversation: { root } } : {}) }, call.signal))
+        const result = await store.query({ type: "totals", ...(root ? { conversation: { root } } : {}) }, call.signal) as HistoryTotals
+        return fields(result, "revision", "totals", "conversation")
       } catch { return call.error("unavailable", "Statistics unavailable", {}) }
     },
     mode: async (input, call) => {

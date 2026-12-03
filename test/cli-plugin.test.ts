@@ -14,6 +14,8 @@ test("each subscription filters location, fences old snapshots and recovers from
   const location = { directory: "/project" }
   let revision = 4
   let nonce = "10000000-1000-4000-8000-100000000000"
+  const firstNonce = nonce
+  const calls: string[] = []
   let off = 0
   const events = new EventEmitter()
   const changed = (event: { location: typeof location }) => events.emit("changed", event)
@@ -25,13 +27,14 @@ test("each subscription filters location, fences old snapshots and recovers from
         for await (const [event] of on(events, name, { signal })) yield event
       } finally { off++ }
     } },
-    identity: async (_input: unknown, opts: { location: unknown }) => {
+    identity: async () => { calls.push("identity"); return { nonce, pid: 5 } },
+    snapshot: async (_input: unknown, opts: { location: unknown }) => {
+      calls.push("snapshot")
       assert.deepEqual(opts.location, location)
-      return { nonce, pid: 5 }
+      return { nonce, location, revision, historyRevision: 0, views: [], recent: [], hosting: { status: "verified" }, review: { enabled: false, reason: "no-policy" } }
     },
-    snapshot: async () => ({ location, revision, views: [], review: { enabled: false, reason: "no-policy" } }),
   }) } as unknown as Plugin.Context["client"]
-  viewerFeed(client, location, life, data => publish.push(data?.revision))
+  const feed = viewerFeed(client, location, life, data => publish.push(data?.revision))
   await tick()
   revision = 5
   changed({ location: { directory: "/other" } })
@@ -43,15 +46,123 @@ test("each subscription filters location, fences old snapshots and recovers from
   changed({ location })
   await tick()
   assert.deepEqual(publish, [4, 5])
-  nonce = "invalid"
+  nonce = "x".repeat(36)
   changed({ location })
   await tick()
   nonce = "20000000-1000-4000-8000-100000000000"
   changed({ location })
   await tick()
   assert.deepEqual(publish, [4, 5, undefined, 3])
+  nonce = firstNonce
+  revision = 100
+  changed({ location })
+  await tick()
+  assert.deepEqual(publish, [4, 5, undefined, 3], "a late snapshot of the retired runtime cannot replace the new baseline")
+  assert.deepEqual(calls, Array(6).fill("snapshot"), "one snapshot RPC per refresh, including reconnect and recovery")
+  for (let index = 0; index < 65; index++) {
+    nonce = `30000000-1000-4000-8000-${index.toString(16).padStart(12, "0")}`
+    await feed.refresh()
+  }
+  const count = publish.length
+  nonce = firstNonce
+  revision++
+  await feed.refresh()
+  assert.equal(publish.length, count, "the oldest retired nonce remains fenced beyond 64 replacements")
   await life.stop()
   assert.equal(off, 1)
+})
+
+for (const settle of ["during gap", "after resubscription"]) test(`a pre-gap read settling ${settle} cannot consume the replacement baseline`, async t => {
+  const life = new PluginLifecycle()
+  t.after(() => life.stop())
+  const location = { directory: "/project" }, nonce = "10000000-1000-4000-8000-100000000000"
+  const events = new EventEmitter()
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  let calls = 0, revision = 1
+  const client = { rpc: () => ({
+    events: { async *subscribe(_name: string, { signal }: { signal: AbortSignal }) {
+      for await (const [event] of on(events, "changed", { signal })) {
+        if (!event) return
+        yield event
+      }
+    } },
+    snapshot: async () => {
+      const snapshot = { location, nonce, revision, historyRevision: 0, views: [], recent: revision < 3 ? [] : [
+        { sessionID: "s", permissionID: "gap", attempt: "a", decision: "once", revision: 3 },
+      ], review: { enabled: true }, hosting: { status: "verified" } }
+      if (++calls === 2) await hold
+      return snapshot
+    },
+  }) } as unknown as Plugin.Context["client"]
+  const published: string[] = []
+  const feed = viewerFeed(client, location, life, (value, change) => published.push(`${change}:${value?.revision}`))
+  await tick()
+  revision++
+  events.emit("changed", { location })
+  await tick()
+  assert.equal(calls, 2)
+  events.emit("changed", null)
+  await tick()
+  revision++
+  if (settle === "during gap") {
+    release()
+    await tick()
+    assert.equal(calls, 2, "no snapshot starts without a subscription")
+  }
+  const reconnected = feed.refresh()
+  release()
+  await reconnected
+  revision++
+  events.emit("changed", { location })
+  await tick()
+  assert.deepEqual(published, ["baseline:1", "baseline:undefined", "baseline:3", "live:4"])
+})
+
+test("subscription loss clears the last report once even when every replacement closes before its read fails", async t => {
+  const life = new PluginLifecycle()
+  t.after(() => life.stop())
+  const events = new EventEmitter()
+  const location = { directory: "/project" }
+  let revision = 1, failing = false
+  let rejectRead!: (error: Error) => void
+  let reads = 0
+  const client = { rpc: () => ({
+    events: { async *subscribe(_name: string, { signal }: { signal: AbortSignal }) {
+      for await (const [event] of on(events, "changed", { signal })) {
+        if (!event) return
+        yield event
+      }
+    } },
+    snapshot: async () => {
+      reads++
+      if (failing) await new Promise<void>((_resolve, reject) => { rejectRead = reject })
+      return { nonce: "10000000-1000-4000-8000-100000000000", location, revision, historyRevision: 0, recent: [],
+        hosting: { status: "verified" }, review: { enabled: true },
+        views: [{ attempt: "a", head: true, view: { request: { id: "p", sessionID: "s" }, review: "a", status: "complete",
+          assessment: { safe: true, reason: "Read only", desc: "Lists files" } } }] }
+    },
+  }) } as unknown as Plugin.Context["client"]
+  const published: string[] = []
+  const feed = viewerFeed(client, location, life, (value, change) => published.push(`${change}:${value?.revision}`))
+  await tick()
+  events.emit("changed", null)
+  await tick()
+  assert.deepEqual(published, ["baseline:1", "baseline:undefined"], "stream closure alone clears the visible report")
+  failing = true
+  for (let i = 0; i < 6; i++) {
+    const read = feed.refresh()
+    events.emit("changed", null)
+    await tick()
+    rejectRead(Error("Reviewer unreachable"))
+    await read
+  }
+  assert.equal(reads, 7)
+  assert.deepEqual(published, ["baseline:1", "baseline:undefined"])
+  failing = false
+  revision++
+  await feed.refresh()
+  assert.deepEqual(published, ["baseline:1", "baseline:undefined", "baseline:2"])
 })
 
 test("viewer setup subscribes per location without reading terminal settings and replaces subscriptions after a gap", async t => {
@@ -69,11 +180,10 @@ test("viewer setup subscribes per location without reading terminal settings and
         try { yield* on(new EventEmitter(), "changed", { signal }) }
         finally { retired++ }
       } },
-      identity: async () => ({ nonce: "10000000-1000-4000-8000-100000000000", pid: 1 }),
       statistics: async () => null,
       snapshot: async (_input: unknown, { location }: { location: { directory: string } }) => {
         calls.push(location.directory)
-        return { ...f.snapshot, location }
+        return { ...f.snapshot, location, nonce: "10000000-1000-4000-8000-100000000000", historyRevision: 0 }
       },
     }) } },
     data: { value: { ...f.ctx.data, on: (_name: string, cb: typeof connected) => { connected = cb

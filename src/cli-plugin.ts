@@ -75,11 +75,11 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
       if (scopes.has(key)) continue
       const child = new PluginLifecycle()
       const [snapshot, setSnapshot] = createSignal<ViewerSnapshot>()
-      const feed = viewerFeed(client, location, child, data => {
+      const feed = viewerFeed(client, location, child, (data, change) => {
         const scope = scopes.get(key)
         if (!scope || scope.life !== child) return
         setSnapshot(data)
-        for (const value of scopes.values()) value.runtime?.changed(scope)
+        for (const value of scopes.values()) value.runtime?.changed(scope, change)
       }, dependencies.observer)
       const scope: Scope = { feed, snapshot, life: child }
       scopes.set(key, scope)

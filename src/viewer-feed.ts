@@ -1,49 +1,42 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import type { View } from "./controller.js"
-import type { HostPendingRequest } from "./host-types.js"
 import { atLocation, type ReviewLocation } from "./host-locations.js"
-import { readIdentity, reviewerRpc, type ReviewerSnapshot, type ReviewerViewProjection } from "./reviewer-protocol.js"
+import { validNonce, reviewerRpc, type ReviewerSnapshot, type ReviewerViewProjection } from "./reviewer-protocol.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { emitDiagnostic, type DiagnosticObserver } from "./diagnostics.js"
 
-export interface ViewerRow extends ReviewerViewProjection {
-  view: View<HostPendingRequest>
-}
-export interface ViewerSnapshot extends ReviewerSnapshot {
-  views: readonly ViewerRow[]
-}
+export type ViewerRow = ReviewerViewProjection
+/** The feed owns instance and commit cursors. Panels consume only the presentation fields. */
+export type ViewerSnapshot = Omit<ReviewerSnapshot, "nonce" | "historyRevision">
+export type ViewerChange = "baseline" | "history" | "live"
 
-/** A present assessment must carry a boolean rating and string texts, or the panel could misreport. */
-function validAssessment(value: unknown): boolean {
-  if (value === undefined) return true
-  if (!value || typeof value !== "object") return false
-  const { safe, reason, desc } = value as Record<string, unknown>
-  return typeof safe === "boolean" && typeof reason === "string" && typeof desc === "string"
-}
-
-function snapshot(value: unknown, location: ReviewLocation): ViewerSnapshot {
-  const data = value as ViewerSnapshot | null
-  if (!data || !atLocation(data.location, location) || !Number.isSafeInteger(data.revision) || data.revision < 0
-    || typeof data.review?.enabled !== "boolean" || !Array.isArray(data.views)
-    || !data.views.every(row => typeof row?.attempt === "string" && typeof row.head === "boolean"
-      && typeof row.view?.request?.sessionID === "string" && typeof row.view.request.id === "string" && validAssessment(row.view.assessment))
-    || (data.recent !== undefined && (!Array.isArray(data.recent) || !data.recent.every(entry => typeof entry?.sessionID === "string"
-      && typeof entry.permissionID === "string" && typeof entry.attempt === "string" && (entry.decision === "once" || entry.decision === "reject"))))) {
+function snapshot(value: unknown, location: ReviewLocation): ReviewerSnapshot {
+  const data = value as ReviewerSnapshot | null
+  if (!data || !validNonce(data.nonce) || !atLocation(data.location, location) || !Number.isSafeInteger(data.revision) || data.revision < 0
+    || !Number.isSafeInteger(data.historyRevision) || data.historyRevision < 0 || data.historyRevision > data.revision
+    || !data.views.every(row => row.attempt === (row.view.review ?? "")) || !data.recent.every(entry => entry.revision <= data.revision)) {
     throw Error("Invalid reviewer snapshot")
   }
-  return data.recent ? data : { ...data, recent: [] }
+  return data
 }
 
 /** One live subscription on one client. A new connection installs a new feed. */
 export function viewerFeed(client: Plugin.Context["client"], location: ReviewLocation, life: PluginLifecycle,
-  publish: (value: ViewerSnapshot | undefined) => void, observe?: DiagnosticObserver) {
+  publish: (value: ViewerSnapshot | undefined, change: ViewerChange) => void, observe?: DiagnosticObserver) {
   const rpc = client.rpc(reviewerRpc)
   let nonce: string | undefined
+  // One nonce per replaced runtime observed during this feed's lifetime, independent of snapshot traffic.
+  const retired = new Set<string>()
   let revision = -1
+  let historyRevision = -1
   let pending: Promise<void> | undefined
   let subscription: Promise<void> | undefined
   let again = false
   let available = false
+  const unavailable = () => {
+    if (!available || life.signal.aborted) return
+    available = false
+    publish(undefined, "baseline")
+  }
   const refresh = () => {
     if (life.signal.aborted) return
     if (pending) {
@@ -53,27 +46,33 @@ export function viewerFeed(client: Plugin.Context["client"], location: ReviewLoc
     pending = (async () => {
       do {
         again = false
+        const source: Promise<void> | undefined = subscription
+        if (!source) return
         const signal = AbortSignal.any([life.signal, AbortSignal.timeout(5000)])
         try {
-          const identity = readIdentity(await rpc.identity({}, { location, signal }))
-          if (!identity) throw Error("Reviewer unavailable")
           const start = performance.now()
           const data = snapshot(await rpc.snapshot({}, { location, signal }), location)
           signal.throwIfAborted()
+          if (source !== subscription) continue
           if (observe) {
             const at = performance.now()
             emitDiagnostic(observe, { phase: "viewer-snapshot", at, duration: at - start })
           }
-          if (nonce !== identity.nonce || data.revision >= revision) {
-            const changed = !available || nonce !== identity.nonce || data.revision !== revision
-            nonce = identity.nonce
-            revision = data.revision
-            available = true
-            if (changed) publish(data)
+          if (retired.has(data.nonce) || (nonce === data.nonce && (data.revision < revision || data.historyRevision < historyRevision))) continue
+          if (nonce && data.nonce !== nonce) {
+            retired.add(nonce)
+            available = false
           }
+          const changed = !available || data.revision !== revision
+          const change = !available ? "baseline" : data.historyRevision !== historyRevision ? "history" : "live"
+          nonce = data.nonce
+          revision = data.revision
+          historyRevision = data.historyRevision
+          available = true
+          if (changed) publish(data, change)
         } catch {
-          available = false
-          if (!life.signal.aborted) publish(undefined)
+          if (source !== subscription) continue
+          unavailable()
         }
       } while (again && !life.signal.aborted)
     })().finally(() => { pending = undefined })
@@ -87,8 +86,9 @@ export function viewerFeed(client: Plugin.Context["client"], location: ReviewLoc
           if (atLocation(event.location, location)) void refresh()
         }
       })().catch(() => {}).finally(() => {
+        // Only a read started on the replacement subscription can establish its baseline.
         subscription = undefined
-        void refresh()
+        unavailable()
       })
     }
     return refresh()
