@@ -11,6 +11,7 @@ import { conversationRoot } from "./route-approval.js"
 import { withDeadline } from "./deadline.js"
 import { LinuxNotifications } from "./notification-linux.js"
 import { NotificationPolicy, type NotificationAnnouncement } from "./notification-policy.js"
+import type { AutomationProjection } from "./reviewer-protocol.js"
 import { notificationClock, type NotificationClock, type NotificationClick, type NotificationClickLease,
   type NotificationInteraction } from "./notification-types.js"
 import { uiText } from "./ui-text.js"
@@ -50,9 +51,8 @@ export interface ViewerNotifications {
   notificationConfig: NotificationConfig
   dependencies: PluginDependencies
   sound?: ViewerSound
-  /** Whether the server policy approves Safe reports automatically, from `snapshot.automation`.
-   * A Safe report that no automation will approve needs attention. */
-  automatic?: () => boolean | undefined
+  /** Effective automation at the location reviewing the named session. */
+  automation?: (sessionID: string) => AutomationProjection | undefined
 }
 
 /** Scope filtering, native cache synchronization and route observation belong to
@@ -98,7 +98,7 @@ export class HostNotifications {
     click.begin = (sessionID, target) => this.beginClick(sessionID, target)
     const backend = state.dependencies.notifications?.(click, config)
       ?? new LinuxNotifications(config, click, state.dependencies.notificationProcesses?.(), undefined, undefined, state.sound, state.dependencies.notificationMixer)
-    this.policy = new NotificationPolicy<RequestIdentity>(config, state.automatic, backend, this.clock)
+    this.policy = new NotificationPolicy<RequestIdentity>(config, state.automation, backend, this.clock)
     const previous = options.checkpoint
     if (previous?.client === context.client && atLocation(previous.location, this.location)) {
       const copy = (values: ReadonlyMap<string, Birth>) => new Map([...values].map(([id, birth]) => [id, {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setImmediate as tick } from "node:timers/promises"
+import { EventEmitter } from "node:events"
 import { CliRenderEvents } from "@opentui/core"
 import { viewerFixture } from "./viewer-fixture.js"
 import type { ViewerRow } from "../src/viewer-feed.js"
@@ -103,6 +104,43 @@ test("a reviewer RPC outage keeps the native observer and the last delivery sett
 const notifications = () => ({ show: async () => undefined, dispose() {} })
 const tui = { ...parseNotificationConfig(), customSounds: false, soundGeneration: 0 }
 const confirmed = (sessionID: string, permissionID: string) => ({ sessionID, permissionID, attempt: `attempt-${permissionID}`, decision: "once" as const, revision: 1 })
+
+for (const childAutomatic of [false, true]) test(`a Safe worktree permission uses child automation (${childAutomatic}) for its attention banner`, async t => {
+  const f = viewerFixture()
+  t.after(() => f.life.stop())
+  const events = new EventEmitter()
+  t.mock.method(f.ctx.data, "listen", (listener: () => void) => {
+    events.on("event", listener)
+    return () => { events.off("event", listener) }
+  })
+  const location = { directory: "/worktree" }
+  f.sessions.set("child", { id: "child", parentID: "root", location })
+  const enabled = { autoApprove: true, autoRejectSteering: true, fastMode: false }
+  const advisory = { autoApprove: false, autoRejectSteering: false, fastMode: false, unavailable: "ledger" as const }
+  f.snapshot.automation = childAutomatic ? advisory : enabled
+  f.snapshot.tui = tui
+  const value = row("pending", "child")
+  delete value.view.autoApproval
+  const snapshot = { ...f.snapshot, location, views: [value], automation: childAutomatic ? enabled : advisory }
+  const child = { feed: { ...f.home.feed, location }, snapshot: () => snapshot }
+  const banners: string[] = []
+  const runtime = setupHostRuntime(f.ctx, f.life, { notifications: () => ({
+    async show(message) { if (message.banner) banners.push(message.kind); return undefined }, dispose() {},
+  }) }, f.home, at => at.directory === location.directory ? child : f.home)
+  runtime.changed(f.home, "baseline")
+  runtime.changed(child, "baseline")
+  await tick()
+  f.native.set("child", [value.view.request])
+  events.emit("event", { details: { type: "permission.asked", location, data: value.view.request } })
+  await tick()
+  assert.deepEqual(banners, childAutomatic ? [] : ["attention"])
+  if (childAutomatic) {
+    snapshot.automation = advisory
+    runtime.changed(child, "live")
+    await tick()
+    assert.deepEqual(banners, ["attention"], "losing the child's ledger makes the same waiting request actionable")
+  }
+})
 
 test("baseline views and recent decisions stay silent when their session first becomes known", t => {
   const f = viewerFixture({ notifications })

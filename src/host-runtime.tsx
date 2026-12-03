@@ -187,7 +187,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
           const notificationConfig = parseNotificationConfig({ notify, notifySound, notifications, staleReminderSeconds })
           desktop = new PluginLifecycle()
           delivery = setupHostNotificationOnly(ctx, { dependencies, notificationConfig,
-            automatic: () => (home.snapshot()?.automation as { autoApprove?: boolean } | undefined)?.autoApprove,
+            automation: sessionID => owner(sessionID)?.snapshot()?.automation,
             sound: customSounds === true ? async (kind, signal, format) =>
               await rpc.sound({ kind, format }, { location, signal }) as BundledSound | null : undefined }, desktop, {
             location, checkpoint, openHistory,

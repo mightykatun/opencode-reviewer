@@ -11,7 +11,8 @@ const view = (id = "a", status: View["status"] = "analyzing", safe = true): View
   request: { id, sessionID: "root", action: "shell", resources: ["command"], source: { assistantID: "assistant", id: "call" } },
   status, ...(status === "complete" ? { assessment: { safe, desc: "Fixture" } } : {}),
 })
-function fixture(auto = false, notify = true, sound = true, options: Record<string, unknown> = {}, deferDispatch = false) {
+function fixture(auto: ConstructorParameters<typeof NotificationPolicy>[1] = false, notify = true, sound = true,
+  options: Record<string, unknown> = {}, deferDispatch = false) {
   let now = 0
   const timers = new Set<{ at: number; callback: () => void }>()
   const messages: NotificationMessage[] = [], closed: string[] = []
@@ -701,6 +702,25 @@ test("child deletion withdraws an exact approval target even when its banner bel
   for (const dismiss of f.dismissals) dismiss()
   await settle(); assert.equal(f.messages.length, 48)
   await f.policy.dispose()
+})
+
+test("Unsafe attention follows the requesting session's steering policy independently of Safe approval", async t => {
+  let autoRejectSteering = true
+  const f = fixture(sessionID => {
+    assert.equal(sessionID, "child")
+    return { autoApprove: false, autoRejectSteering, fastMode: false }
+  })
+  t.after(() => f.policy.dispose())
+  const unsafe = view("a", "complete", false)
+  unsafe.request = { ...unsafe.request, sessionID: "child" }
+  unsafe.steerable = true
+  f.add(unsafe)
+  await settle()
+  assert.equal(f.messages.length, 0)
+  autoRejectSteering = false
+  f.policy.snapshot([unsafe])
+  await settle()
+  assert.deepEqual(f.messages.map(message => message.kind), ["unsafe"])
 })
 
 test("a steerable Unsafe report stays silent until it falls back to manual, and a confirmed rejection notifies once", async () => {

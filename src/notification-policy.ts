@@ -6,6 +6,7 @@ import { notificationClock, notificationText, type NotificationBackend, type Not
   type NotificationHandle, type NotificationKind, type NotificationMessage, type NotificationInteraction } from "./notification-types.js"
 import { withDeadline } from "./deadline.js"
 import type { HistoryTarget } from "./history-records.js"
+import type { AutomationProjection } from "./reviewer-protocol.js"
 import { actionable, NotificationQueue } from "./notification-queue.js"
 
 interface Target { root: string; sessionID: string; title: string }
@@ -29,7 +30,7 @@ export type NotificationAnnouncement = "attention" | "unsafe" | "question"
 
 /** Absence of a countdown is not evidence of manual-only approval. A completed
  * Safe request can still be waiting for its native queue position or conversation. */
-function permissionAttention(view: View<RequestIdentity>, auto: boolean | undefined): "attention" | "unsafe" | undefined {
+function permissionAttention(view: View<RequestIdentity>, automation: Partial<AutomationProjection> | undefined): "attention" | "unsafe" | undefined {
   if (view.status === "identifying" || view.status === "analyzing") return
   const state = view.autoApproval?.status
   if (state === "countdown" || state === "waiting" || state === "checking" || state === "allowing") return
@@ -38,8 +39,9 @@ function permissionAttention(view: View<RequestIdentity>, auto: boolean | undefi
     if (!view.assessment) return
     // Like a Safe report awaiting automatic approval, a steerable one stays silent
     // until it is canceled, fails or falls back to manual.
-    if (!view.assessment.safe) return view.steerable && state !== "cancelled" && state !== "failed" ? undefined : "unsafe"
-    if (auto === false || state === "cancelled" || state === "failed") return "attention"
+    if (state === "cancelled" || state === "failed" || automation?.unavailable) return view.assessment.safe ? "attention" : "unsafe"
+    if (!view.assessment.safe) return view.steerable && automation?.autoRejectSteering !== false ? undefined : "unsafe"
+    if (automation?.autoApprove === false) return "attention"
     return
   }
   // These are terminal no-report states, not an evaluation in progress.
@@ -59,10 +61,8 @@ export class NotificationPolicy<R extends RequestIdentity = HostRequest> {
   private draining = false
   private stopped = false
   private lastApprovalSound = -Infinity
-  /** `auto` is whether the server policy approves automatically. A getter follows live policy edits. */
-  constructor(private config: NotificationConfig, private auto: boolean | undefined | (() => boolean | undefined),
+  constructor(private config: NotificationConfig, private automation: boolean | undefined | ((sessionID: string) => AutomationProjection | undefined),
     private backend: NotificationBackend, private clock: NotificationClock = notificationClock) {}
-  private get automaticApproval(): boolean | undefined { return typeof this.auto === "function" ? this.auto() : this.auto }
 
   private remember(key: string) {
     if (this.seen.has(key)) return false
@@ -247,7 +247,9 @@ export class NotificationPolicy<R extends RequestIdentity = HostRequest> {
   private update(view: View<R>) {
     const entry = this.permissions.get(view.request.id)
     if (!entry) return
-    const kind = entry.blocking ? permissionAttention(view, this.automaticApproval) : undefined
+    if (!entry.blocking) return this.wait(entry)
+    const automation = typeof this.automation === "function" ? this.automation(view.request.sessionID) : { autoApprove: this.automation }
+    const kind = permissionAttention(view, automation)
     if (kind) this.attention(entry, kind)
     else this.wait(entry)
   }
