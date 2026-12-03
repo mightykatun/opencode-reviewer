@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { Controller, type ApprovalFact, type View } from "../src/controller.js"
 import type { HostRequest } from "../src/host-types.js"
 import { parseConfig } from "../src/config.js"
+import { parseNotificationConfig } from "../src/notification-config.js"
 import { HistoryCoordinator } from "../src/history-coordinator.js"
 import { HistorySQL, type HistorySelection, type HistoryTotals } from "../src/history-schema.js"
 import { encodeEvent, type HistoryEvent } from "../src/history-records.js"
@@ -24,7 +25,7 @@ async function fixture(t: TestContext, options: Record<string, unknown> = {}, ho
   changed?: (views: View[]) => void; approval?: (fact: ApprovalFact) => void
 } = {}) {
   const config = parseConfig({ baseURL: "https://fixture.invalid/v1", model: "fixture", stream: true, autoApprove: true,
-    fastMode: true, autoApproveDelaySeconds: 999, notifySound: false, staleReminderSeconds: 0, ...options })
+    fastMode: true, autoApproveDelaySeconds: 999, ...options })
   const sql = new HistorySQL(new DatabaseSync(":memory:")), events: HistoryEvent[] = [], banners: NotificationMessage[] = [], facts: ApprovalFact[] = []
   let sequence = 0, enabled = true, ready = true, failedStorage = false
   const history = new HistoryCoordinator({
@@ -32,7 +33,7 @@ async function fixture(t: TestContext, options: Record<string, unknown> = {}, ho
     query: query => Promise.resolve(sql.query(query)), onCommit: () => () => {},
   }, async () => "root")
   const target = { root: "root", sessionID: "root", title: "Fixture" }
-  const policy = new NotificationPolicy(config, config.autoApprove, {
+  const policy = new NotificationPolicy(parseNotificationConfig({ notifySound: false, staleReminderSeconds: 0 }), config.autoApprove, {
     async show(message) { banners.push(message); return { close() {} } }, dispose() {},
   })
   const workers = new Map<string, { signal: AbortSignal; progress(p: ReviewProgress): void; finish(safe?: boolean): void; fail(): void }>()

@@ -7,7 +7,7 @@ import { shellEvidence, verdictEvidence } from "./review-fixtures.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
 
 const evidence = shellEvidence({ command: "true", cwd: "/target", userPrompt: "check" })
-const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1", notify: false })
+const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1" })
 const envelope = (model?: unknown, content = '{"safe":true,"reason":"Decisive reason.","desc":"report"}', usage: unknown = { cost: 0 }) =>
   Response.json({ model, usage, choices: [{ message: { content } }] })
 

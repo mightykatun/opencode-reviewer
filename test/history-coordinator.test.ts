@@ -14,7 +14,7 @@ import manifest from "../package.json" with { type: "json" }
 
 const request: HostRequest = { id: "permission", sessionID: "child", action: "shell", resources: ["secret command"],
   source: { assistantID: "message", id: "call" } }
-const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1", notify: false })
+const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1" })
 const result = (review = "review", safe = true): ReviewResult => ({ safe, desc: `private report ${review}`,
   metadata: { review, kind: "shell", configuredModel: config.model, provider: config.baseURL, reportedModel: "reported" }, usage: { cost: 0 } })
 const accepted = (value = result(), req = request, completedAt = 100): ReviewLifecycleFact => ({ type: "accepted", request: req,

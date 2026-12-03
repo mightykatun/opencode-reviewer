@@ -4,6 +4,7 @@ import { setImmediate as settle } from "node:timers/promises"
 import type { HostRequest } from "../src/host-types.js"
 import { Controller, type ApprovalFact } from "../src/controller.js"
 import { parseConfig } from "../src/config.js"
+import { parseNotificationConfig } from "../src/notification-config.js"
 import { NotificationPolicy } from "../src/notification-policy.js"
 import type { NotificationMessage } from "../src/notification-types.js"
 import { review } from "../src/reviewer.js"
@@ -31,12 +32,12 @@ for (const failure of ["transport", "format", "transport+format"] as const) {
   for (const ordering of ["before", "after"] as const) {
     test(`source reviewer SSE ${failure}: replacement Safe ${ordering} held GET settlement`, async t => {
       const config = parseConfig({ baseURL: "https://fixture.invalid/v1", model: "fixture", autoApprove: true,
-        fastMode: true, stream: true, staleReminderSeconds: 0 })
+        fastMode: true, stream: true })
       const oldRead = deferred<HostRequest[]>(), replacement = deferred<Response>(), nextPOST = deferred<void>()
       const facts: ApprovalFact[] = [], messages: NotificationMessage[] = [], bodies: string[] = []
       const progress: ReviewProgress[] = [], attempts: ReviewAttemptEvent[] = []
       const target = { root: "root", sessionID: "root", title: "Fixture" }
-      const policy = new NotificationPolicy(config, true, {
+      const policy = new NotificationPolicy(parseNotificationConfig({ staleReminderSeconds: 0 }), true, {
         async show(message) { messages.push(message); return { close() {} } }, dispose() {},
       })
       let first!: ReadableStreamDefaultController<Uint8Array>, reads = 0, writes = 0
@@ -134,11 +135,11 @@ for (const failure of ["transport", "format", "transport+format"] as const) {
 for (const stream of [false, true]) for (const safe of [false, true]) {
   test(`${stream ? "SSE" : "nonstream"} source format correction final ${safe ? "Safe" : "Unsafe"} control`, async t => {
     const config = parseConfig({ baseURL: "https://fixture.invalid/v1", model: "fixture", autoApprove: true,
-      fastMode: true, stream, staleReminderSeconds: 0 })
+      fastMode: true, stream })
     const nextPOST = deferred<void>(), replacement = deferred<Response>(), held = deferred<HostRequest[]>()
     let reads = 0, writes = 0, posts = 0, reviewing!: Promise<ReviewResult>
     const messages: NotificationMessage[] = []
-    const policy = new NotificationPolicy(config, true, {
+    const policy = new NotificationPolicy(parseNotificationConfig({ staleReminderSeconds: 0 }), true, {
       async show(message) { messages.push(message); return { close() {} } }, dispose() {},
     })
     const controller = new Controller((_req, signal, identified, onProgress) => {

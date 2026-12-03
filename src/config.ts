@@ -1,6 +1,5 @@
 import type { Limits, ReviewKind } from "./types.js"
 import path from "node:path"
-import { parseNotificationConfig, type NotificationConfig } from "./notification-config.js"
 import { reasoningEfforts, type ReasoningEffort } from "./model-endpoint.js"
 
 export interface ModelConnection {
@@ -12,7 +11,7 @@ export interface ModelConnection {
   reasoningEffort?: ReasoningEffort
 }
 
-export interface Config extends ModelConnection, Limits, NotificationConfig {
+export interface Config extends ModelConnection, Limits {
   retrievalBaseURL?: string
   retrievalModel?: string
   retrievalApiKey?: string
@@ -84,7 +83,7 @@ export function configuredEvidenceBytes(options: Readonly<Record<string, unknown
 }
 
 export function parseConfig(options: Record<string, unknown> = {}): Config {
-  const keys = new Set(["baseURL", "model", "apiKey", "apiKeyEnv", "retrievalBaseURL", "retrievalModel", "retrievalApiKey", "retrievalApiKeyEnv", "reasoningEffort", "retrievalReasoningEffort", "instructions", "stream", "reviewBash", "reviewEdits", "reviewSkills", "reviewTools", "reviewExternalDirectories", "retrieval", "retrievalKinds", "retrievalClarification", "maxRetrievalRounds", "retrievalTimeoutMs", "autoApprove", "autoRejectSteering", "maxSteeringRejections", "fastMode", "extraCareful", "autoApproveDelaySeconds", "formatRetries", "timeoutMs", "maxOutputTokens", "maxFiles", "maxEvidenceBytes", "notify", "notifySound", "notificationSoundDirectory", "staleReminderSeconds", "notifications"])
+  const keys = new Set(["baseURL", "model", "apiKey", "apiKeyEnv", "retrievalBaseURL", "retrievalModel", "retrievalApiKey", "retrievalApiKeyEnv", "reasoningEffort", "retrievalReasoningEffort", "instructions", "stream", "reviewBash", "reviewEdits", "reviewSkills", "reviewTools", "reviewExternalDirectories", "retrieval", "retrievalKinds", "retrievalClarification", "maxRetrievalRounds", "retrievalTimeoutMs", "autoApprove", "autoRejectSteering", "maxSteeringRejections", "fastMode", "extraCareful", "autoApproveDelaySeconds", "formatRetries", "timeoutMs", "maxOutputTokens", "maxFiles", "maxEvidenceBytes"])
   for (const key of Object.keys(options)) if (!keys.has(key)) throw new Error(`Unknown opencode-reviewer setting: ${key}`)
   const text = (name: string, optional = false): string | undefined => {
     const value = options[name]
@@ -144,7 +143,6 @@ export function parseConfig(options: Record<string, unknown> = {}): Config {
     throw new Error("instructions must be an absolute prompt-directory path; inline instructions are no longer supported")
   }
   return {
-    ...parseNotificationConfig(options),
     baseURL,
     model: text("model")!, apiKeyEnv,
     apiKey: text("apiKey", true), reasoningEffort: effort("reasoningEffort"),

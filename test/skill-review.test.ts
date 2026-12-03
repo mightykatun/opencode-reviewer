@@ -8,7 +8,7 @@ import { skillEvidence, verdictEvidence } from "./review-fixtures.js"
 for (const stream of [false, true]) test(`native skill review selects its own guidance and retains exact data through corrections (stream=${stream})`, async () => {
   const evidence = skillEvidence(), bodies: any[] = []
   const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "reviewer", stream, autoApprove: true,
-    formatRetries: 1, notify: false })
+    formatRetries: 1 })
   const fetcher = (async (_url, options) => {
     const body = JSON.parse(String(options?.body)); bodies.push(body)
     const content = bodies.length === 1 ? '{"safe":"yes","reason":"Decisive reason.","desc":"Invalid"}' : '{"safe":true,"reason":"Decisive reason.","desc":"Routine skill loading."}'

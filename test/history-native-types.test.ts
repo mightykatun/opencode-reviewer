@@ -14,7 +14,7 @@ import { shellEvidence } from "./review-fixtures.js"
 
 const request: HostRequest = { id: "permission", sessionID: "child", action: "edit", resources: ["target.txt"],
   source: { assistantID: "assistant", id: "call" } }
-const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1", notify: false })
+const config = parseConfig({ model: "configured", baseURL: "https://openrouter.ai/api/v1" })
 const result = (execution = "execution"): ReviewResult => ({ safe: true, desc: "Final validated native report.",
   metadata: { review: execution, kind: "edit", configuredModel: config.model, provider: config.baseURL } })
 const accepted = (value = result(), req = request): ReviewLifecycleFact<HostRequest> => ({ type: "accepted", request: req,

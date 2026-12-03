@@ -22,7 +22,7 @@ test("missing mandatory evidence remains visible and manual while its native per
   const snapshot = snapshotRequest(request("root"), scope)!
   let reads = 0, posts = 0
   const client = { rpc: () => ({ invocation: async () => { reads++; return null } }) } as unknown as OpenCodeClient
-  const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", notify: false, retrieval: false })
+  const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", retrieval: false })
   const controller = new Controller((_request, signal, identified) =>
     evaluateHostReview(client, snapshot, config, BUILTIN_PROMPTS, signal, identified, {
       access: rpcTestAccess(client as unknown as RPCTestClient, scope),

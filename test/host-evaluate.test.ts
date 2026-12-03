@@ -16,7 +16,7 @@ const project = { id: "project", directory: "/server", canonical: "/server" }
 const raw = { id: "permission", sessionID: "session", action: "edit", resources: ["target.txt"], source: { type: "tool", messageID: "assistant", id: "call" },
   metadata: { files: [{ file: "target.txt", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new\n" }] } }
 const input = { path: "target.txt", content: "new\n" }
-const config = () => parseConfig({ baseURL: "http://127.0.0.1:40999/v1", model: "reviewer", stream: false, notify: false, retrieval: false })
+const config = () => parseConfig({ baseURL: "http://127.0.0.1:40999/v1", model: "reviewer", stream: false, retrieval: false })
 
 function fixture() {
   const snapshot = snapshotRequest(raw, scope)!
@@ -193,7 +193,7 @@ test("a paired steering reaches only the verdict, and a category mismatch or new
       }
       return f.fetcher(url, init)
     }
-    const value = parseConfig({ baseURL: "http://127.0.0.1:40999/v1", model: "reviewer", stream: false, notify: false, retrieval, retrievalKinds: { edit: true }, autoRejectSteering: true })
+    const value = parseConfig({ baseURL: "http://127.0.0.1:40999/v1", model: "reviewer", stream: false, retrieval, retrievalKinds: { edit: true }, autoRejectSteering: true })
     await evaluateHostReview(f.client, f.snapshot, value, BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher, steeringRecord: record })
     assert.equal(retrievalPosts > 0, retrieval)
     const [system, user] = f.posts.at(-1).messages
