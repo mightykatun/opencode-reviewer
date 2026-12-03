@@ -370,10 +370,15 @@ export class Controller<R extends RequestIdentity = HostRequest> {
    * dispatch. */
   cancelAutoApproval(id: string): boolean {
     const entry = this.entries.get(id)
-    if (!entry || !this.active(entry) || entry.view.resolved || entry.approvalDispatched || this.manual.has(id)
+    const manual = this.manual.get(id)
+    // An unrecorded birth already blocks dispatch. An explicit Cancel may
+    // still replace that preparation failure with a committed cancellation.
+    if (manual && !(manual === "preparation-failed" && this.cancelRecord)) return false
+    if (!entry || !this.active(entry) || entry.view.resolved || entry.approvalDispatched
       || (!entry.approvalArmed && !this.automatic(entry))) return false
     let durable = true
     if (this.cancelRecord) { try { durable = this.cancelRecord(entry.view.request, entry.review) } catch { durable = false } }
+    if (manual && !durable) return false
     this.lifecycleFact({ type: "cancelled", request: entry.view.request, reason: "explicit" })
     entry.cancelTimer?.()
     entry.cancelTimer = undefined

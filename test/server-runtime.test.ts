@@ -274,8 +274,9 @@ test("a live snapshot cannot bind a locationless reply to a replacement ledger r
 })
 
 test("a competing writer refuses the birth without replacing the engine or replaying the birth", async t => {
+  const baseURL = await safeJudge(t)
   let db!: DatabaseSync, lock!: DatabaseSync, ledger!: DecisionLedger
-  const f = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: dir => {
+  const f = await runtimeFixture(t, { policy: { server: { ...serverPolicy, baseURL, retrieval: false } }, ledger: dir => {
     const file = path.join(dir, "decisions.sqlite")
     db = new DatabaseSync(file)
     ledger = new DecisionLedger(db)
@@ -285,17 +286,43 @@ test("a competing writer refuses the birth without replacing the engine or repla
   t.after(() => lock.close())
   assert.equal(db.prepare("PRAGMA busy_timeout").get()!.timeout, 0)
   assert.equal(db.prepare("PRAGMA synchronous").get()!.synchronous, 2)
-  const first = f.runtime.engine()
+  const first = f.runtime.engine()!
+  const request = shellRequest("busy")
+  captureShell(f, request)
+  f.pending.push(request)
+  const probe = t.mock.method(ledger, "checkWritableCapacity")
+  const admit = t.mock.method(ledger, "admitBirth")
+  const fingerprint = t.mock.method(ledger, "fingerprint")
   lock.exec("BEGIN IMMEDIATE")
   const start = performance.now()
   assert.throws(() => ledger.observe(key("contended"), f.runtime.nonce), DecisionLedgerBusy)
   t.diagnostic(`Contended ledger write returned in ${(performance.now() - start).toFixed(2)} ms`)
-  f.push(birth("busy"))
-  await nextTurn()
+  const hold = holdNextInventory(f)
+  f.push(birth(request.id))
+  try { await hold.started } finally { lock.exec("ROLLBACK"); hold.release() }
   assert.equal(f.runtime.engine(), first)
-  lock.exec("ROLLBACK")
   assert.equal(ledger.read(key("busy")), undefined)
   assert.equal(ledger.read(key("contended")), undefined)
+  await until("Safe verdict and recovery probe", () => first.controller.views[0]?.assessment?.safe === true && probe.mock.callCount() > 0)
+  await first.refresh.refresh()
+  assert.ok(admit.mock.calls.find(call => call.arguments[0] === key("busy"))?.error instanceof DecisionLedgerBusy)
+  assert.equal(admit.mock.calls.filter(call => call.arguments[0] === key("busy")).length, 1)
+  assert.equal(fingerprint.mock.callCount(), 1)
+  assert.equal(fingerprint.mock.calls[0]!.error, undefined, "the lock was released before fingerprinting")
+  assert.equal(probe.mock.calls[0]!.error, undefined)
+  assert.equal(f.runtime.snapshot().automation?.autoApprove, true)
+  const { view, head } = f.runtime.snapshot().views[0]!
+  assert.equal(head, true)
+  assert.equal(view.autoApproval?.status, "failed")
+  assert.equal(view.approvalPendingConfirmed, true)
+  assert.deepEqual(f.replies, [])
+  lock.exec("BEGIN IMMEDIATE")
+  try {
+    const result = await f.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id,
+      attempt: view.review, action: "cancel" })
+    assert.deepEqual(result, { result: "unavailable" }, "Cancel still requires a committed write")
+    assert.equal(first.controller.views[0]?.autoApproval?.status, "failed")
+  } finally { lock.exec("ROLLBACK") }
   f.push(birth("next"))
   await nextTurn()
   assert.equal(ledger.read(key("busy")), undefined)
@@ -592,6 +619,10 @@ test("a committed Cancel for a startup inventory request resolves on disappearan
   assertWireOutput("snapshot", snapshot)
   assert.equal(Object.hasOwn(snapshot.views[0].view.assessment, "metadata"), false)
   const engine = f.runtime.engine()!, attempt = engine.controller.views[0]!.review
+  await engine.refresh.refresh()
+  const view = f.runtime.snapshot().views[0]!.view
+  assert.equal(view.autoApproval?.status, "failed", "an unobserved startup request needs manual attention")
+  assert.equal(view.approvalPendingConfirmed, true)
   assert.equal(ledger.read(key(request.id)), undefined)
   assert.deepEqual(await f.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id, attempt, action: "cancel" }),
     { result: "accepted" })
@@ -622,6 +653,7 @@ test("Cancel acknowledges a foreign tombstone without giving the cancelling runt
   local.push(birth(request.id))
   const engine = local.runtime.engine()!
   await until("overlapping request assessed locally", () => engine.controller.views[0]?.assessment?.safe === true)
+  assert.equal(engine.controller.checkpoint().manual.has(request.id), false, "a foreign birth is not a missed birth")
   assert.deepEqual(await local.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id,
     attempt: engine.controller.views[0]!.review, action: "cancel" }), { result: "accepted" })
   const cancelled = ledger.read(key(request.id))

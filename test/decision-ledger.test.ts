@@ -40,6 +40,8 @@ test("only an observed birth of this owner with a matching fingerprint may dispa
   const key = decisionKey(location, "ses_1", "per_1"), fingerprint = decisionFingerprint(identity)
   // An absent row is never evidence of safety.
   assert.equal(first.dispatchable(key, "owner-a", fingerprint), false)
+  assert.equal(first.fingerprint(key, "owner-a", fingerprint), undefined, "missing birth differs from a refused foreign fingerprint")
+  assert.equal(first.read(key), undefined)
   assert.throws(() => first.reserve(key, "owner-a", fingerprint), /not dispatchable/)
   assert.equal(first.observe(key, "owner-a", 10), true)
   assert.equal(first.dispatchable(key, "owner-a", fingerprint), false, "no fingerprint recorded yet")

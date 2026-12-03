@@ -474,6 +474,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         observeEvidence: (evidence, invocation) => {
           let recorded: boolean | undefined
           try { recorded = recordFingerprint(request, evidence, invocation) } catch {}
+          // A missed birth and startup inventory both lack a local decision
+          // record. A foreign or already spent row is a separate refusal (false).
           if (recorded === undefined && observation && (config.autoApprove || config.autoRejectSteering))
             controller.failApprovalPreparation(request.id, observation.review)
           if (observation && config.autoRejectSteering) try { followUps.observe(observation.review, evidence) } catch {}

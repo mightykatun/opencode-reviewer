@@ -142,11 +142,11 @@ export class DecisionLedger {
   }
 
   private transition(key: string, allowed: (row: DecisionRow | undefined) => boolean,
-    next: (row: DecisionRow | undefined) => Omit<DecisionRow, "key">, commit = true): Omit<DecisionRow, "key"> | false {
+    next: (row: DecisionRow | undefined) => Omit<DecisionRow, "key">, commit = true): Omit<DecisionRow, "key"> | false | undefined {
     try { this.db.exec("BEGIN IMMEDIATE") } catch (error) { throw ledgerError(error) }
     try {
       const current = this.row(key)
-      if (!allowed(current)) { this.db.exec("ROLLBACK"); return false }
+      if (!allowed(current)) { this.db.exec("ROLLBACK"); return current ? false : undefined }
       const total = this.statement("SELECT count(*) AS n FROM decisions").get().n
       if (!Number.isSafeInteger(total)) throw new DecisionLedgerUnavailable("Invalid decision ledger")
       if (!current && total >= DECISION_LEDGER_CAPACITY) {
@@ -187,11 +187,13 @@ export class DecisionLedger {
     if (admitted) return { owner: admitted.owner, at: admitted.at }
   }
 
-  /** The evidence of an observed request validated. Recorded once per owner. */
-  fingerprint(key: string, owner: string, fingerprint: string): boolean {
+  /** An absent birth needs manual attention. An existing row owned elsewhere or
+   * no longer eligible retains its decision state. Neither refusal creates a row. */
+  fingerprint(key: string, owner: string, fingerprint: string): boolean | undefined {
     if (!fingerprint) return false
-    return !!this.transition(key, row => !!row && row.state === "observed" && row.owner === owner && (row.fingerprint === "" || row.fingerprint === fingerprint),
+    const recorded = this.transition(key, row => !!row && row.state === "observed" && row.owner === owner && (row.fingerprint === "" || row.fingerprint === fingerprint),
       row => ({ ...row!, fingerprint }))
+    return recorded === undefined ? undefined : !!recorded
   }
 
   /** Durable before acknowledgement. A cancelled request is never dispatched later. */
@@ -199,7 +201,7 @@ export class DecisionLedger {
     const cancelled = this.transition(key, row => !row || row.state === "observed" || row.state === "cancelled",
       row => ({ owner: row?.owner ?? owner, fingerprint: fingerprint || row?.fingerprint || "", state: "cancelled",
         at: row?.at ?? this.birthStamp(at) }))
-    return cancelled && { owner: cancelled.owner, at: cancelled.at }
+    return cancelled ? { owner: cancelled.owner, at: cancelled.at } : false
   }
 
   /** Immediately before the native call. Fails unless this owner observed the request
