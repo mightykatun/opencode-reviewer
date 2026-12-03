@@ -43,7 +43,7 @@ test("only an observed birth of this owner with a matching fingerprint may dispa
   assert.throws(() => first.reserve(key, "owner-a", fingerprint), /not dispatchable/)
   assert.equal(first.observe(key, "owner-a", 10), true)
   assert.equal(first.dispatchable(key, "owner-a", fingerprint), false, "no fingerprint recorded yet")
-  assert.equal(first.fingerprint(key, "owner-a", fingerprint, 11), true)
+  assert.equal(first.fingerprint(key, "owner-a", fingerprint), true)
   assert.equal(first.dispatchable(key, "owner-a", fingerprint), true)
   assert.equal(first.dispatchable(key, "owner-b", fingerprint), false, "another owner never dispatches this birth")
   assert.equal(first.dispatchable(key, "owner-a", "other"), false, "a changed fingerprint stays manual")
@@ -56,12 +56,13 @@ test("only an observed birth of this owner with a matching fingerprint may dispa
   assert.equal(first.observe(key, "owner-a"), false, "a cancelled row is kept")
   const other = decisionKey(location, "ses_1", "per_2")
   assert.equal(first.observe(other, "owner-a", 20), true)
-  assert.equal(first.fingerprint(other, "owner-a", fingerprint, 21), true)
+  assert.equal(first.fingerprint(other, "owner-a", fingerprint), true)
   assert.equal(first.observe(other, "owner-b"), false, "a second owner cannot take over an observed birth")
-  first.reserve(other, "owner-a", fingerprint, 22)
+  first.reserve(other, "owner-a", fingerprint)
+  assert.equal(first.cancel(other, "owner-b", fingerprint), false, "a conflicting reservation cannot acknowledge Cancel")
   assert.throws(() => first.reserve(other, "owner-a", fingerprint), /not dispatchable/)
-  first.sent(other, 23)
-  assert.deepEqual(first.read(other), { key: other, owner: "owner-a", fingerprint, state: "sent", at: 23 })
+  first.sent(other)
+  assert.deepEqual(first.read(other), { key: other, owner: "owner-a", fingerprint, state: "sent", at: 20 })
   assert.throws(() => first.sent(key), /not reserved/)
   first.close()
   const reopened = DecisionLedger.open(dir, construct)
@@ -80,10 +81,55 @@ test("capacity prunes only resolved rows and otherwise fails closed", async t =>
   const fingerprint = decisionFingerprint(identity)
   for (let index = 0; index < DECISION_LEDGER_CAPACITY; index++) value.cancel(decisionKey(location, "ses", `per_${index}`), "owner", fingerprint, index)
   assert.throws(() => value.observe(decisionKey(location, "ses", "overflow"), "owner"), DecisionLedgerUnavailable)
+  assert.throws(() => value.checkWritableCapacity(), DecisionLedgerUnavailable)
   value.resolve(decisionKey(location, "ses", "per_0"), 1)
+  value.checkWritableCapacity()
+  assert.equal(value.read(decisionKey(location, "ses", "per_0"))?.state, "resolved", "the probe rolls back pruning")
   assert.equal(value.observe(decisionKey(location, "ses", "overflow"), "owner", 2), true)
   assert.equal(value.read(decisionKey(location, "ses", "per_0")), undefined, "the oldest resolved row was pruned")
   assert.equal(value.read(decisionKey(location, "ses", "per_1"))?.state, "cancelled")
+})
+
+test("owner and birth stamp must both match inside the resolution transaction", async t => {
+  const { ledger: value } = await ledger(t)
+  const first = value.admitBirth("key", "owner", 10)!
+  assert.equal(value.admitBirth("key", "other", 10), undefined)
+  assert.equal(value.resolve("key", 10, { ...first, owner: "other" }), false)
+  assert.equal(value.resolve("key", 10, first), true)
+  const second = value.admitBirth("key", "owner", 10)!
+  assert.notEqual(first.at, second.at)
+  assert.deepEqual(value.cancel("key", "other", ""), second, "Cancel returns the committed row's original owner and stamp")
+  assert.equal(value.resolve("key", 10, first), false)
+  assert.equal(value.read("key")?.state, "cancelled")
+  assert.equal(value.resolve("key", 10, second), true)
+})
+
+test("resolution changes a live row once and never creates a dispatchable record", async t => {
+  const { ledger: value } = await ledger(t)
+  value.resolve("absent", 2)
+  assert.equal(value.read("absent"), undefined)
+  for (const key of ["observed", "cancelled", "reserved", "sent"]) {
+    value.observe(key, "owner")
+    value.fingerprint(key, "owner", "fp")
+    if (key === "cancelled") value.cancel(key, "owner", "fp")
+    if (key === "reserved" || key === "sent") value.reserve(key, "owner", "fp")
+    if (key === "sent") value.sent(key)
+    value.resolve(key, 10)
+    value.resolve(key, 20)
+    assert.deepEqual(value.read(key), { key, owner: "owner", fingerprint: "fp", state: "resolved", at: 10 })
+    assert.equal(value.dispatchable(key, "owner", "fp"), false)
+    assert.throws(() => value.reserve(key, "other-owner", "fp"), /not dispatchable/)
+  }
+})
+
+test("a failure to start a write transaction reports unavailable storage", () => {
+  const db = new DatabaseSync(":memory:")
+  const value = new DecisionLedger(db)
+  try {
+    db.exec("BEGIN IMMEDIATE")
+    assert.throws(() => value.observe("new", "owner"), DecisionLedgerUnavailable)
+    assert.ok(db.isTransaction, "the ledger did not roll back someone else's transaction")
+  } finally { value.close() }
 })
 
 test("the ledger refuses an unsafe state directory", async t => {

@@ -80,6 +80,7 @@ const clock: ApprovalClock = {
 const permissionResolved = Object.freeze({ reason: "permission resolved" })
 const requestChanged = Object.freeze({ reason: "pending request changed" })
 type Options = ReviewOptions & Partial<Pick<Config, "autoApprove" | "autoRejectSteering" | "maxSteeringRejections" | "fastMode" | "autoApproveDelaySeconds" | "stream">>
+type ManualReason = "cancelled" | "failed" | "preparation-failed"
 /** Host closures own admitted snapshots/location/epoch. The controller sees only
  * reviewer requests, never snapshot envelopes or projected requests. */
 export interface NativeApproval<R extends RequestIdentity = HostRequest> extends NativeApprovalTransport<R> {
@@ -105,7 +106,7 @@ export type NativeFront<R extends RequestIdentity = HostRequest> = (root: string
 /** Local continuity only. No assessments, evidence, native caches or write leases
  * cross a connection boundary. Request identity is checked again on admission. */
 export interface ControllerCheckpoint<R extends RequestIdentity> {
-  manual: ReadonlyMap<string, "cancelled" | "failed">
+  manual: ReadonlyMap<string, ManualReason>
   pending: ReadonlyMap<string, { request: R; deadline?: number }>
   /** Consecutive dispatched steering rejections per session. A policy edit never resets the cap. */
   steered?: ReadonlyMap<string, number>
@@ -150,7 +151,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private stopped = false
   private version = 0
   private modeChanges = new Map<string, number>()
-  private manual = new Map<string, "cancelled" | "failed">()
+  private manual = new Map<string, ManualReason>()
   /** Consecutive dispatched steering rejections per session, reset by any approval. Memory only. */
   private steered = new Map<string, number>()
   private workers = new Set<Promise<unknown>>()
@@ -205,7 +206,15 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   /** Notifications consume only the final pending snapshot. Controller facts
    * continue publishing synchronously during reconciliation. */
   get reconciling() { return this.reconciliation > 0 }
-  get views() { return [...this.entries.values()].map((entry) => entry.view) }
+  get views(): View<R>[] {
+    return [...this.entries.values()].map(entry => {
+      if (this.manual.get(entry.view.request.id) !== "preparation-failed") return entry.view
+      // The missing record fences any write. It is a visible decision failure
+      // only while the verdict qualifies for a configured automatic decision.
+      if (this.automatic(entry)) return { ...entry.view, autoApproval: { status: "failed" } }
+      return { ...entry.view, approvalPendingConfirmed: undefined }
+    })
+  }
   /** The resolved conversation root of a pending request, once its ancestry read completed. */
   root(requestID: string): string | undefined { return this.entries.get(requestID)?.root }
   /** Whether a request waits on a failed saved-mode or ancestry read. Only an accepted fresh snapshot retries it. */
@@ -345,6 +354,15 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     this.publish()
     // Even zero delay goes through the same cancellable single-flight path.
     this.schedule(entry)
+  }
+
+  /** A required decision record failed before the verdict. Keep the assessment
+   * running and use the ordinary failed-approval state for manual attention. */
+  failApprovalPreparation(id: string, review: string) {
+    const entry = this.entries.get(id)
+    if (!entry || entry.review !== review || !this.reviewing(entry) || entry.approvalArmed || this.manual.has(id)) return
+    this.manual.set(id, "preparation-failed")
+    this.publish()
   }
 
   /** Returns whether the cancellation was recorded durably. The in-memory
@@ -776,6 +794,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     const enabled = !!error || this.candidate(request, this.options)
     const previous = this.previous.get(request.id)
     if (previous && !isDeepStrictEqual(previous.request, request)) this.manual.set(request.id, "failed")
+    const manual = this.manual.get(request.id)
     const review = randomUUID()
     const entry: Entry<R> = {
       abort: new AbortController(),
@@ -788,7 +807,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         request,
         review,
         status: enabled ? "identifying" : "unrelated",
-        ...(this.manual.has(request.id) ? { autoApproval: { status: this.manual.get(request.id)! } } : {}),
+        ...(manual === "cancelled" || manual === "failed" ? { autoApproval: { status: manual } } : {}),
       },
     }
     this.entries.set(request.id, entry)
@@ -979,7 +998,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           entry.view = { ...entry.view, autoApproval: undefined }
           this.publish()
         }
-        if (entry?.view.autoApproval?.status === "failed" && !entry.view.approvalPendingConfirmed) {
+        if (entry && !entry.view.approvalPendingConfirmed
+          && (entry.view.autoApproval?.status === "failed" || this.manual.get(request.id) === "preparation-failed")) {
           entry.view = { ...entry.view, approvalPendingConfirmed: true }
           this.publish()
         }

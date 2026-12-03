@@ -7,6 +7,7 @@ import { transportOwnership } from "./transport-ownership.js"
 import type { CompanionAccess } from "./companion-access.js"
 import type { HostInvocation, HostRequestSnapshot, HostScope } from "./host-types.js"
 import { registeredInvocationProject } from "./host-project.js"
+import { SessionAncestry } from "./session-ancestry.js"
 
 export interface HostInvocationRead {
   snapshot: HostRequestSnapshot
@@ -19,16 +20,15 @@ export interface HostInvocationRead {
 /** Conversation reads the binding needs from the verified client. */
 export type HostReaderClient = Pick<OpenCodeClient, "session" | "message" | "permission" | "project" | "worktree">
 
-/** Bind the captured direct or outer Code Mode invocation before any server
- * filesystem collection. The caller owns the enclosing transaction deadline.
+/** Bind the exact pending request to its captured direct or outer Code Mode invocation.
+ * No conversation history is read.
  */
-export async function preparePendingInvocation(client: HostReaderClient, snapshot: HostRequestSnapshot,
-  signal: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
+export async function bindPendingInvocation(client: HostReaderClient, snapshot: HostRequestSnapshot,
+  signal: AbortSignal, access: CompanionAccess): Promise<{ snapshot: HostRequestSnapshot; invocation: HostInvocation } | undefined> {
   if (!snapshot?.request.source) return
   const { scope, request } = snapshot
   signal.throwIfAborted()
   const owned = <T>(work: Promise<T>) => transportOwnership(signal)?.track(work) ?? work
-  const options = { location: scope.location, signal }
   const raw = await access.invocation(request.sessionID, request.id, signal)
   signal.throwIfAborted()
   const result = readHostEnvelope(raw, { request: hostJSONBytes, invocation: hostJSONBytes })
@@ -37,11 +37,52 @@ export async function preparePendingInvocation(client: HostReaderClient, snapsho
   if (!fresh || !sameRequest(snapshot, fresh)) return
   const captured = readHostInvocation(result.invocation)
   if (!captured) return
-  const source = request.source!
-  const message = await owned(client.session.message.get({ sessionID: request.sessionID, messageID: source.assistantID }, options))
+  const options = { location: scope.location, signal }
+  const message = await owned(client.session.message.get({ sessionID: request.sessionID, messageID: request.source!.assistantID }, options))
   signal.throwIfAborted()
   const invocation = bindHostInvocation(snapshot, request.sessionID, message, captured)
-  if (!invocation) return
+  return invocation && { snapshot, invocation }
+}
+
+export interface ReviewedAttribution {
+  root: HostConversationContext["root"]
+  project: HostInvocation["project"]
+}
+
+/** Dispatch needs fresh session metadata up to the reviewed root. A review-mode
+ * ancestry cache or the transcript cannot prove the current parent chain. */
+export async function verifyInvocationAttribution(client: HostReaderClient, invocation: HostInvocation,
+  reviewed: ReviewedAttribution, signal: AbortSignal): Promise<boolean> {
+  const ancestry = new SessionAncestry(async (id, bounded) => {
+    const read = client.session.get({ sessionID: id }, { signal: bounded })
+    transportOwnership(signal)?.track(read)
+    const session = await read
+    bounded.throwIfAborted()
+    if (session.id !== id || typeof session.projectID !== "string" || !session.projectID
+      || typeof session.location?.directory !== "string" || !session.location.directory) return
+    if (id === invocation.sessionID && (session.location.directory !== invocation.location.directory || session.projectID !== reviewed.project.id)) return
+    if (id === reviewed.root.id && (session.location.directory !== reviewed.root.location.directory || session.projectID !== reviewed.root.projectID)) return
+    return session
+  })
+  const chain = ancestry.root(invocation.sessionID, signal)
+  try {
+    if (await chain !== reviewed.root.id) return false
+  } finally { await chain.settled }
+  signal.throwIfAborted()
+  const project = invocation.project.id === reviewed.project.id ? invocation.project
+    : await registeredInvocationProject(client as OpenCodeClient, invocation, reviewed.project.id, signal)
+  signal.throwIfAborted()
+  return sameHostJSON(project, reviewed.project)
+}
+
+/** Bind the invocation, then load the conversation evidence the verdict needs, before
+ * any server filesystem collection. The caller owns the enclosing transaction deadline.
+ */
+export async function preparePendingInvocation(client: HostReaderClient, snapshot: HostRequestSnapshot,
+  signal: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
+  const bound = await bindPendingInvocation(client, snapshot, signal, access)
+  if (!bound) return
+  const { invocation } = bound, { scope, request } = snapshot
   const conversation = await loadHostConversationContext({ sessionID: request.sessionID, location: scope.location }, client, signal)
   signal.throwIfAborted()
   const registeredProject = conversation.current.projectID === invocation.project.id ? undefined

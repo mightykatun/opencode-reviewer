@@ -8,7 +8,7 @@ import type { OpenCodeClient } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
 import { hostPermissionTransport, type PermissionClient } from "./host-permissions.js"
 import { evaluateHostReview } from "./host-evaluate.js"
-import { preparePendingInvocation } from "./host-reader.js"
+import { bindPendingInvocation, verifyInvocationAttribution, type ReviewedAttribution } from "./host-reader.js"
 import { serverRequestJSON } from "./host-request.js"
 import { SteeringFollowUps, followUpCategory } from "./steering-follow-up.js"
 import { PendingRefresh } from "./pending-refresh.js"
@@ -24,7 +24,7 @@ import { HostingBinder, type HostingDependencies, type HostingState } from "./ho
 import { loadPolicy, policyFile, PolicyWatcher, type PolicyGeneration } from "./policy.js"
 import { reviewerRpc, type AutomationProjection, type ConfirmedDecisionProjection, type HostingProjection, type ReviewProjection, type ReviewerSnapshot,
   type ReviewerViewProjection } from "./reviewer-protocol.js"
-import { DecisionLedger, canonicalJSON, decisionFingerprint, decisionKey } from "./decision-ledger.js"
+import { DecisionLedger, DecisionLedgerBusy, DecisionLedgerUnavailable, canonicalJSON, decisionFingerprint, decisionKey, type DecisionBirth } from "./decision-ledger.js"
 import { hostPricingLookup } from "./host-pricing.js"
 import { HistoryStore, type HistoryStoreOptions } from "./history-store.js"
 import { HistoryCoordinator, drainHistory } from "./history-coordinator.js"
@@ -139,19 +139,21 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const instructions = new SessionInstructionsStore(path.join(stateRoot, "session-instructions-v1"))
   lifecycle.addCleanup(() => instructions.flush(), false)
   let ledger: DecisionLedger | undefined
+  const openLedger = () => dependencies.ledger ?? DecisionLedger.open(historyStateRoot(stateRoot))
   if (dependencies.ledger !== null) {
-    try { ledger = dependencies.ledger ?? DecisionLedger.open(historyStateRoot(stateRoot)) } catch { ledger = undefined }
-    if (ledger) lifecycle.addCleanup(() => ledger!.close(), false)
+    try { ledger = openLedger() } catch { /* Retry under the runtime's backoff. */ }
+    lifecycle.addCleanup(() => ledger?.close(), false)
   }
   const ledgerKey = (sessionID: string, requestID: string) => decisionKey(location, sessionID, requestID)
+  let ledgerHealthy = !!ledger
   /** The configuration an engine runs. Without a ledger no automatic reply can be recorded,
    * so the engine is advisory: no countdown, no fast reply, no steering request. */
-  const effectiveConfig = (configured: Config): Config => ledger ? configured
+  const effectiveConfig = (configured: Config): Config => ledgerHealthy ? configured
     : { ...configured, autoApprove: false, autoRejectSteering: false, fastMode: false }
   const automationProjection = (configured: Config): AutomationProjection => {
     const config = effectiveConfig(configured)
     return { autoApprove: config.autoApprove, autoRejectSteering: config.autoRejectSteering, fastMode: config.fastMode,
-      ...(!ledger && (configured.autoApprove || configured.autoRejectSteering) ? { unavailable: "ledger" as const } : {}) }
+      ...(!ledgerHealthy && (configured.autoApprove || configured.autoRejectSteering) ? { unavailable: "ledger" as const } : {}) }
   }
   // The server records outcomes and usage once in the shared v2 store. Storage
   // failures show unavailable and never gate review, approval or recovery.
@@ -211,7 +213,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   const hostingBinder = new HostingBinder(location, ctx.app.channel, { ...dependencies.hosting, registrationFile: dependencies.registrationFile, identity: { nonce } }, lifecycle.signal)
   lifecycle.addCleanup(() => hostingBinder.dispose())
-  // Counts server-section changes only. A tui-only edit never touches the engine.
+  // A new server policy or a change in ledger availability can replace the engine.
   let serverGeneration = 0
   // A nonsecret counter that changes with the configured sound source, so viewers can
   // drop prepared audio. Never the directory itself.
@@ -235,6 +237,96 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   /** Explicit controls, native resolutions and steering caps carried across engine generations. */
   let continuity: ControllerCheckpoint<HostPendingRequest> | undefined
+
+  const setLedgerHealthy = (healthy: boolean) => {
+    if (healthy === ledgerHealthy) return
+    ledgerHealthy = healthy
+    const config = watcher.current?.server?.config
+    if (config?.autoApprove || config?.autoRejectSteering) {
+      serverGeneration++
+      changed()
+      void reconsider(true)
+    }
+  }
+  // Births and committed cancels witness the exact row for cleanup. Only the
+  // ledger's observed state, owner and fingerprint can authorize dispatch.
+  const resolutionReceipts = new Map<string, DecisionBirth>()
+  const pendingResolutions = new Map<string, DecisionBirth>()
+  let recoveryDelay = 250
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined
+  const scheduleRecovery = () => {
+    if (recoveryTimer || lifecycle.signal.aborted || dependencies.ledger === null) return
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = undefined
+      if (lifecycle.signal.aborted) return
+      try {
+        ledger ??= openLedger()
+        // A native resolution can make room in a full ledger. Drain a bounded
+        // batch before testing capacity, even when no review engine exists.
+        let drained = 0
+        for (const [key, birth] of pendingResolutions) {
+          ledger.resolve(key, Date.now(), birth)
+          pendingResolutions.delete(key)
+          resolutionReceipts.delete(key)
+          if (++drained === 16) break
+        }
+        ledger.checkWritableCapacity()
+        setLedgerHealthy(true)
+        recoveryDelay = 250
+        if (pendingResolutions.size) scheduleRecovery()
+      } catch (error) {
+        if (!(error instanceof DecisionLedgerBusy)) setLedgerHealthy(false)
+        recoveryDelay = Math.min(30000, recoveryDelay * 2)
+        scheduleRecovery()
+      }
+    }, recoveryDelay)
+  }
+  lifecycle.addCleanup(() => { if (recoveryTimer) clearTimeout(recoveryTimer) })
+  if (!ledger) scheduleRecovery()
+
+  const withLedger = <T>(run: (store: DecisionLedger) => T): T | undefined => {
+    if (!ledger) return
+    try { return run(ledger) }
+    catch (error) {
+      if (error instanceof DecisionLedgerUnavailable) setLedgerHealthy(false)
+      if (error instanceof DecisionLedgerUnavailable || error instanceof DecisionLedgerBusy) scheduleRecovery()
+    }
+  }
+
+  // Other processes can free and prune rows between our inventories. Only live
+  // ledger keys need space here, at most the persistent ledger capacity.
+  const compact = (store: DecisionLedger, entries: Map<string, DecisionBirth>) => {
+    if (entries.size < MAX_TRACKED_IDS) return
+    const live = new Set(store.unresolvedKeys())
+    for (const key of entries.keys()) if (!live.has(key)) entries.delete(key)
+  }
+  const recordReceipt = (key: string, commit: (store: DecisionLedger) => DecisionBirth | false | undefined) => withLedger(store => {
+    compact(store, resolutionReceipts)
+    const receipt = commit(store)
+    if (!receipt) return false
+    // Cancel can commit another runtime's tombstone. Only its owner may
+    // resolve it later from a disappearance in that owner's inventory.
+    if (receipt.owner !== nonce) return true
+    resolutionReceipts.set(key, receipt)
+    const pending = pendingResolutions.get(key)
+    if (pending && (pending.owner !== receipt.owner || pending.at !== receipt.at)) pendingResolutions.delete(key)
+    return true
+  }) === true
+  const resolveBirth = (key: string, birth: DecisionBirth) => {
+    if (withLedger(store => store.resolve(key, Date.now(), birth)) !== undefined) {
+      resolutionReceipts.delete(key)
+      pendingResolutions.delete(key)
+    } else {
+      withLedger(store => compact(store, pendingResolutions))
+      if (pendingResolutions.size < MAX_TRACKED_IDS || pendingResolutions.has(key)) pendingResolutions.set(key, birth)
+      scheduleRecovery()
+    }
+  }
+  const reconcileLedger = (requests: readonly HostPendingSnapshot[]) => {
+    if (!resolutionReceipts.size) return
+    const pending = new Set(requests.map(({ request }) => ledgerKey(request.sessionID, request.id)))
+    for (const [key, birth] of resolutionReceipts) if (!pending.has(key) && !pendingResolutions.has(key)) resolveBirth(key, birth)
+  }
 
   const createEngine = (generation: PolicyGeneration, verified: OpenCodeClient): ServerEngine => {
     const config = effectiveConfig(generation.server!.config), prompts = generation.server!.prompts
@@ -260,7 +352,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const identity = (request: HostPendingRequest) => ledgerKey(request.sessionID, request.id)
     // Fingerprints of the exact request and its bound running invocation, recorded when
     // the review validated its evidence. A request without one never dispatches.
-    const fingerprints = new Map<string, { value: string; candidates?: string[] }>()
+    const fingerprints = new Map<string, ReviewedAttribution & { value: string; candidates?: string[] }>()
     const fingerprintOf = (snapshot: HostRequestSnapshot, invocation: HostInvocation, candidates?: string[]) => decisionFingerprint({
       location, request: snapshot.request,
       invocation: { assistantID: invocation.assistantID, callID: invocation.callID, tool: invocation.tool, input: invocation.input },
@@ -277,18 +369,19 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       // Code Mode candidates enter as canonical tool and input encodings of the pre-image only.
       const candidates = evidence.kind === "tool" && evidence.codeMode ? evidence.codeMode.candidates.map(call => canonicalJSON({ tool: call.tool, input: call.input as never })) : undefined
       const value = fingerprintOf(snapshot, invocation, candidates)
-      fingerprints.set(request.id, { value, ...(candidates ? { candidates } : {}) })
+      fingerprints.set(request.id, { value, root: evidence.conversation.root, project: evidence.project, ...(candidates ? { candidates } : {}) })
       if (fingerprints.size > MAX_TRACKED_IDS) for (const id of fingerprints.keys()) { if (snapshots.has(id)) continue; fingerprints.delete(id); if (fingerprints.size <= MAX_TRACKED_IDS) break }
-      try { ledger?.fingerprint(identity(request), nonce, value) } catch { /* Dispatch rechecks the ledger. */ }
+      return withLedger(store => store.fingerprint(identity(request), nonce, value))
     }
     /** Immediately before admission: rebind the running invocation and compare its fingerprint
      * with the one the validated evidence recorded. Any difference keeps the request manual. */
     const verify = async (snapshot: HostRequestSnapshot, signal: AbortSignal) => {
       const recorded = fingerprints.get(snapshot.request.id)
       if (!recorded) return false
-      const read = await preparePendingInvocation(evaluationClient, snapshot, signal, access)
+      const read = await bindPendingInvocation(evaluationClient, snapshot, signal, access)
       signal.throwIfAborted()
       return !!read && fingerprintOf(read.snapshot, read.invocation, recorded.candidates) === recorded.value
+        && await verifyInvocationAttribution(evaluationClient, read.invocation, recorded, signal)
     }
     const transport = hostPermissionTransport(permissions, scope, access, { verify })
     /** One consistent publication of a pending inventory: snapshots, event ownership,
@@ -327,7 +420,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         loadSessionInstructions: signal => observation?.root ? instructions.read(observation.root, config.maxEvidenceBytes, signal) : Promise.resolve(""),
         ...(config.autoRejectSteering ? { steeringRecord: followUps.paired(request.id) } : {}),
         observeEvidence: (evidence, invocation) => {
-          try { recordFingerprint(request, evidence, invocation) } catch {}
+          let recorded: boolean | undefined
+          try { recorded = recordFingerprint(request, evidence, invocation) } catch {}
+          if (recorded === undefined && observation && (config.autoApprove || config.autoRejectSteering))
+            controller.failApprovalPreparation(request.id, observation.review)
           if (observation && config.autoRejectSteering) try { followUps.observe(observation.review, evidence) } catch {}
           return observation ? accounting.observation?.(request, evidence.kind, config, observation) : undefined
         },
@@ -338,19 +434,22 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.
       // The ledger needs this owner's observed birth and the recorded fingerprint.
       approvalReady: (request, root) => {
-        if (!root || !current() || !eventsHealthy || !ledger) return false
-        const value = fingerprints.get(request.id)?.value
-        try { return !!value && ledger.dispatchable(identity(request), nonce, value) } catch { return false }
+        if (!root || !current() || !eventsHealthy || !ledgerHealthy) return false
+        const recorded = fingerprints.get(request.id), key = identity(request)
+        return recorded?.root.id === root && !pendingResolutions.has(key) && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
       },
       sessionHead: sessionID => heads.get(sessionID),
-      reserve: request => { if (!ledger || !current() || !eventsHealthy) return false; ledger.reserve(identity(request), nonce, fingerprint(request)); return true },
-      cancelled: request => { if (!ledger) return false; ledger.cancel(identity(request), nonce, fingerprints.get(request.id)?.value ?? ""); return true },
+      reserve: request => ledgerHealthy && current() && eventsHealthy && withLedger(store => {
+        store.reserve(identity(request), nonce, fingerprint(request))
+        return true
+      }) === true,
+      cancelled: request => {
+        const key = identity(request)
+        return recordReceipt(key, store => store.cancel(key, nonce, fingerprints.get(request.id)?.value ?? ""))
+      },
       onLifecycle: fact => {
         if (fact.type === "removed" && fact.reason !== "disposed") {
           rememberResolved(fact.request.id)
-          // Only a request gone from the latest inventory is resolved. A re-created view
-          // of a still pending request keeps its cancel or reservation row.
-          if (!snapshots.has(fact.request.id)) try { ledger?.resolve(identity(fact.request)) } catch {}
           fingerprints.delete(fact.request.id)
         }
         try { accounting.lifecycle?.(fact) } catch {}
@@ -358,7 +457,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       onApproval: fact => {
         if (fact.type === "confirmed" && fact.decision === "reject" && fact.message && fact.review && !("unavailable" in fact.request))
           try { followUps.steered(fact.request, fact.review, fact.message) } catch {}
-        if (fact.type === "dispatched") { try { ledger?.sent(identity(fact.request)) } catch {} }
+        if (fact.type === "dispatched") withLedger(store => store.sent(identity(fact.request)))
         // Only the engine's own automatic decisions are recent automatic confirmations. An
         // expedited dispatch is a manual decision in accounting and stays out.
         if (fact.type === "confirmed" && fact.review && fact.automatic) {
@@ -388,6 +487,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     let events = 0
     const refresh = new PendingRefresh<readonly HostPendingSnapshot[]>({ get revision() { return controller.revision + events },
       reconcile(requests) {
+        reconcileLedger(requests)
         publish(requests)
         controller.reconcile(requests.map(value => value.request), controller.revision)
         controller.refreshApprovalEligibility()
@@ -493,14 +593,22 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           if (event.type === "session.step.failed" && (event.data as { error?: { type?: string } }).error?.type !== "aborted") continue
           if (event.type === "permission.asked") {
             const data = event.data as { sessionID?: string; id?: string }
-            if (typeof data.sessionID === "string" && typeof data.id === "string") try { ledger?.observe(ledgerKey(data.sessionID, data.id), nonce) } catch {}
+            if (typeof data.sessionID === "string" && typeof data.id === "string") {
+              const key = ledgerKey(data.sessionID, data.id)
+              recordReceipt(key, store => store.admitBirth(key, nonce))
+            }
           } else if (event.type === "permission.replied") {
             const data = event.data as { sessionID?: string; requestID?: string }
-            if (typeof data.sessionID === "string" && typeof data.requestID === "string") {
-              try {
-                const row = ledger?.read(ledgerKey(data.sessionID, data.requestID))
-                if (row && (row.state === "reserved" || row.state === "sent")) ledger!.resolve(row.key)
-              } catch {}
+            if (typeof data.sessionID === "string" && typeof data.requestID === "string"
+              && (event.data.reply === "once" || event.data.reply === "always" || event.data.reply === "reject")) {
+              const key = ledgerKey(data.sessionID, data.requestID)
+              const local = resolutionReceipts.get(key)
+              // A locationless event needs a local witness. A located native reply
+              // can resolve a previous owner's row, but a later retry must still
+              // match the exact incarnation witnessed by this reply.
+              const row = event.location ? withLedger(store => store.read(key)) : undefined
+              const birth = row ?? local
+              if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) resolveBirth(key, birth)
             }
           }
           if (engine) engine.event(event as never)

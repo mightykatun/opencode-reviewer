@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { createRequire } from "node:module"
 import path from "node:path"
 import { privateDatabase } from "./history-private-path.js"
-import { initializeHistoryPragmas } from "./history-sqlite-init.js"
+import { sqliteBusy } from "./history-sqlite-init.js"
 import type { HistoryDatabase } from "./history-schema.js"
 import type { JSONObject, JSONValue } from "./host-types.js"
 
@@ -14,6 +14,13 @@ export type DecisionState = "observed" | "cancelled" | "reserved" | "sent" | "re
  * owner may ever dispatch it. `fingerprint` is empty until evidence validated. */
 export interface DecisionRow { key: string; owner: string; fingerprint: string; state: DecisionState; at: number }
 export class DecisionLedgerUnavailable extends Error {}
+export class DecisionLedgerBusy extends Error {}
+export type DecisionBirth = Pick<DecisionRow, "owner" | "at">
+
+function ledgerError(error: unknown) {
+  if (sqliteBusy(error)) return new DecisionLedgerBusy("Decision ledger busy")
+  return error instanceof DecisionLedgerUnavailable ? error : new DecisionLedgerUnavailable("Decision ledger unavailable")
+}
 
 /** Deterministic encoding: sorted object keys, arrays in order, no undefined. */
 export function canonicalJSON(value: JSONValue): string {
@@ -72,8 +79,10 @@ const STATES = ["observed", "cancelled", "reserved", "sent", "resolved"] as cons
 export class DecisionLedger {
   private statements = new Map<string, ReturnType<HistoryDatabase["prepare"]>>()
   private closed = false
+  private lastBirth = 0
   constructor(private db: HistoryDatabase) {
-    initializeHistoryPragmas(db)
+    // The final reservation runs on the server thread. Never wait for another writer.
+    db.exec("PRAGMA busy_timeout=0; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=256")
     db.exec(`CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
       CHECK(state IN ('observed','cancelled','reserved','sent','resolved')), at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS decisions_state_at ON decisions(state,at)`)
@@ -92,7 +101,7 @@ export class DecisionLedger {
     try { privateDatabase(file, true, [DECISION_LEDGER_FILE]) }
     catch (error) { throw new DecisionLedgerUnavailable(error instanceof Error ? error.message : "Decision ledger path unavailable") }
     const db = construct(file)
-    try { return new DecisionLedger(db) } catch (error) { db.close(); throw error }
+    try { return new DecisionLedger(db) } catch (error) { db.close(); throw ledgerError(error) }
   }
 
   private statement(sql: string) {
@@ -109,19 +118,32 @@ export class DecisionLedger {
     return { key, owner: row.owner, fingerprint: row.fingerprint, state: row.state, at: row.at }
   }
 
-  read(key: string): DecisionRow | undefined { return this.row(key) }
+  read(key: string): DecisionRow | undefined {
+    try { return this.row(key) } catch (error) { throw ledgerError(error) }
+  }
+
+  unresolvedKeys(): string[] {
+    try { return this.statement("SELECT key FROM decisions WHERE state!='resolved'").all().map(row => row.key) }
+    catch (error) { throw ledgerError(error) }
+  }
 
   /** Whether this owner may still dispatch the request automatically: its birth
    * was observed by this owner and the recorded fingerprint equals the current one. */
   dispatchable(key: string, owner: string, fingerprint: string): boolean {
-    const row = this.row(key)
+    const row = this.read(key)
     return !!row && row.state === "observed" && row.owner === owner && fingerprint.length > 0 && row.fingerprint === fingerprint
   }
 
-  /** One conditional transition. `allowed` decides from the current row (undefined when absent)
-   * whether the write may happen. Returns false when it may not. */
-  private transition(key: string, allowed: (row: DecisionRow | undefined) => boolean, next: (row: DecisionRow | undefined) => Omit<DecisionRow, "key">): boolean {
-    this.db.exec("BEGIN IMMEDIATE")
+  /** Exercise the real capacity and insert checks with a non-permission key.
+   * The entire transaction, including any pruning, always rolls back. */
+  checkWritableCapacity() {
+    const writable = this.transition(randomUUID(), row => !row, () => ({ owner: "", fingerprint: "", state: "observed", at: 0 }), false)
+    if (!writable) throw new DecisionLedgerUnavailable("Decision ledger probe unavailable")
+  }
+
+  private transition(key: string, allowed: (row: DecisionRow | undefined) => boolean,
+    next: (row: DecisionRow | undefined) => Omit<DecisionRow, "key">, commit = true): Omit<DecisionRow, "key"> | false {
+    try { this.db.exec("BEGIN IMMEDIATE") } catch (error) { throw ledgerError(error) }
     try {
       const current = this.row(key)
       if (!allowed(current)) { this.db.exec("ROLLBACK"); return false }
@@ -136,50 +158,68 @@ export class DecisionLedger {
       const value = next(current)
       this.statement(`INSERT INTO decisions VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,fingerprint=excluded.fingerprint,state=excluded.state,at=excluded.at`)
         .run(key, value.owner, value.fingerprint, value.state, value.at)
-      this.db.exec("COMMIT")
-      return true
+      this.db.exec(commit ? "COMMIT" : "ROLLBACK")
+      return value
     } catch (error) {
       try { this.db.exec("ROLLBACK") } catch { /* Already rolled back. */ }
-      throw error instanceof DecisionLedgerUnavailable ? error : new DecisionLedgerUnavailable("Decision ledger write failed")
+      throw ledgerError(error)
     }
   }
 
   /** The request's birth was observed by `owner`. A row of any other state is kept:
    * an earlier cancel, reservation or write for this key stays authoritative. */
   observe(key: string, owner: string, at = Date.now()): boolean {
-    return this.transition(key, row => !row || row.state === "resolved", () => ({ owner, fingerprint: "", state: "observed", at }))
+    return !!this.admitBirth(key, owner, at)
+  }
+
+  private birthStamp(at: number, previous = 0) {
+    const stamp = Math.max(at, this.lastBirth + 1, previous + 1)
+    if (!Number.isSafeInteger(stamp)) throw new DecisionLedgerUnavailable("Decision birth stamp unavailable")
+    this.lastBirth = stamp
+    return stamp
+  }
+
+  /** A live row retains its birth stamp across every transition. The owner's clock
+   * advances even for a same-millisecond rebirth after pruning or a wall clock jump. */
+  admitBirth(key: string, owner: string, at = Date.now()): DecisionBirth | undefined {
+    const admitted = this.transition(key, row => !row || row.state === "resolved",
+      row => ({ owner, fingerprint: "", state: "observed", at: this.birthStamp(at, row?.at) }))
+    if (admitted) return { owner: admitted.owner, at: admitted.at }
   }
 
   /** The evidence of an observed request validated. Recorded once per owner. */
-  fingerprint(key: string, owner: string, fingerprint: string, at = Date.now()): boolean {
+  fingerprint(key: string, owner: string, fingerprint: string): boolean {
     if (!fingerprint) return false
-    return this.transition(key, row => !!row && row.state === "observed" && row.owner === owner && (row.fingerprint === "" || row.fingerprint === fingerprint),
-      () => ({ owner, fingerprint, state: "observed", at }))
+    return !!this.transition(key, row => !!row && row.state === "observed" && row.owner === owner && (row.fingerprint === "" || row.fingerprint === fingerprint),
+      row => ({ ...row!, fingerprint }))
   }
 
   /** Durable before acknowledgement. A cancelled request is never dispatched later. */
-  cancel(key: string, owner: string, fingerprint: string, at = Date.now()) {
-    this.transition(key, row => !row || row.state === "observed" || row.state === "cancelled",
-      row => ({ owner, fingerprint: fingerprint || row?.fingerprint || "", state: "cancelled", at }))
+  cancel(key: string, owner: string, fingerprint: string, at = Date.now()): DecisionBirth | false {
+    const cancelled = this.transition(key, row => !row || row.state === "observed" || row.state === "cancelled",
+      row => ({ owner: row?.owner ?? owner, fingerprint: fingerprint || row?.fingerprint || "", state: "cancelled",
+        at: row?.at ?? this.birthStamp(at) }))
+    return cancelled && { owner: cancelled.owner, at: cancelled.at }
   }
 
   /** Immediately before the native call. Fails unless this owner observed the request
    * and the fingerprint still matches. */
-  reserve(key: string, owner: string, fingerprint: string, at = Date.now()) {
+  reserve(key: string, owner: string, fingerprint: string) {
     const ok = this.transition(key, row => !!row && row.state === "observed" && row.owner === owner && fingerprint.length > 0 && row.fingerprint === fingerprint,
-      () => ({ owner, fingerprint, state: "reserved", at }))
-    if (!ok) throw new DecisionLedgerUnavailable("Decision not dispatchable")
+      row => ({ ...row!, state: "reserved" }))
+    if (!ok) throw new Error("Decision not dispatchable")
   }
 
   /** The native call was invoked. Uncertain outcomes keep this state forever. */
-  sent(key: string, at = Date.now()) {
-    const ok = this.transition(key, row => !!row && row.state === "reserved", row => ({ ...row!, state: "sent", at }))
-    if (!ok) throw new DecisionLedgerUnavailable("Decision was not reserved")
+  sent(key: string) {
+    const ok = this.transition(key, row => !!row && row.state === "reserved", row => ({ ...row!, state: "sent" }))
+    if (!ok) throw new Error("Decision was not reserved")
   }
 
   /** Native resolution observed: the permission no longer exists. Only this state frees the key. */
-  resolve(key: string, at = Date.now()) {
-    this.transition(key, row => !!row, row => ({ ...row!, state: "resolved", at }))
+  resolve(key: string, at = Date.now(), birth?: DecisionBirth) {
+    return !!this.transition(key, row => !!row && row.state !== "resolved" && (!birth || row.owner === birth.owner && row.at === birth.at),
+      row => ({ ...row!, state: "resolved", at }))
   }
 
   close() { if (this.closed) return; this.closed = true; this.db.close() }

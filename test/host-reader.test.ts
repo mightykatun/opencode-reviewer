@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
-import { preparePendingInvocation, finalizePendingInvocation, readPendingInvocation } from "../src/host-reader.js"
+import { bindPendingInvocation, preparePendingInvocation, finalizePendingInvocation, readPendingInvocation, verifyInvocationAttribution } from "../src/host-reader.js"
 import { snapshotRequest } from "../src/host-request.js"
 import { TransportOwnership, bindTransportOwnership } from "../src/transport-ownership.js"
 import { withDeadline } from "../src/deadline.js"
@@ -67,6 +67,44 @@ test("preparation owns capture binding and conversation, while explicit finaliza
   assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions"])
   assert.equal(await finalizePendingInvocation(f.client, prepared, abort.signal, f.access), prepared)
   assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "handshake"])
+})
+
+test("invocation rebinding reads only capture and source message, never conversation history", async () => {
+  const f = fixture(), abort = new AbortController(), snapshot = snapshotRequest(request(), scope)!
+  f.rawClient.message.list = async () => { throw new Error("history unavailable") }
+  f.rawClient.session.get = async () => { throw new Error("session unavailable") }
+  const bound = await bindPendingInvocation(f.client, snapshot, abort.signal, f.access)
+  assert.equal(bound?.snapshot, snapshot)
+  assert.equal(bound?.invocation.input.command, "python3 task.py")
+  assert.deepEqual(f.calls, ["capture", "message"])
+  await assert.rejects(preparePendingInvocation(f.client, snapshot, abort.signal, f.access))
+  f.calls.length = 0
+  f.state.input = { command: "python3 other.py", workdir: "subdir" }
+  assert.equal(await bindPendingInvocation(f.client, snapshot, abort.signal, f.access), undefined)
+  f.state.input = invocation().input
+  f.state.response.request.resources = ["different"]
+  assert.equal(await bindPendingInvocation(f.client, snapshot, abort.signal, f.access), undefined)
+  assert.deepEqual(f.calls, ["capture", "message", "capture"])
+})
+
+test("dispatch ancestry keeps the physical session read until it settles after cancellation", async () => {
+  const f = fixture(), abort = new AbortController(), captured = invocation()
+  const session = { id: captured.sessionID, projectID: captured.project.id, location: scope.location }
+  let start!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  f.rawClient.session.get = async () => { start(); await held; return session }
+  let finished = false
+  const check = verifyInvocationAttribution(f.client, captured, { root: session, project: captured.project }, abort.signal)
+    .finally(() => { finished = true })
+  const rejected = assert.rejects(check, /stopped/)
+  await started
+  abort.abort(Error("stopped"))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  release()
+  await rejected
+  assert.deepEqual(f.calls, [])
 })
 
 test("missing source and changed capture request cannot dispatch message/context lookups", async () => {

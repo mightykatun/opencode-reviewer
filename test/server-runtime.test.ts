@@ -4,11 +4,13 @@ import { chmodSync } from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { setTimeout as sleep } from "node:timers/promises"
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises"
+import { DatabaseSync } from "node:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { createServer } from "node:http"
-import { DecisionLedger, decisionKey } from "../src/decision-ledger.js"
+import { DECISION_LEDGER_CAPACITY, DecisionLedger, DecisionLedgerBusy, decisionKey } from "../src/decision-ledger.js"
+import type { View } from "../src/controller.js"
 import { setupServerRuntime, type ServerRuntime, type ServerRuntimeDependencies } from "../src/server-runtime.js"
 
 const location = { directory: "/server/project" }
@@ -16,7 +18,7 @@ const project = { id: "project", directory: "/server/project", canonical: "/serv
 const serverPolicy = { baseURL: "http://127.0.0.1:1/v1", model: "judge", autoApprove: true, autoApproveDelaySeconds: 0 }
 
 /** A fake hosting server and plugin context around one location. */
-function fakeHost() {
+function fakeHost(echoReplies = false) {
   const handlers: Record<string, any> = {}
   const pending: any[] = []
   const hooks = new Map<string, (event: any) => void>()
@@ -38,7 +40,15 @@ function fakeHost() {
     permission: {
       get: async ({ requestID }: { requestID: string }) => { const found = pending.find(item => item.id === requestID); if (!found) throw new Error("Permission request not found"); return found },
       list: async ({ sessionID }: { sessionID: string }) => pending.filter(item => item.sessionID === sessionID),
-      reply: async (input: any) => { replies.push(input); const index = pending.findIndex(item => item.id === input.requestID); if (index < 0) throw new Error("Permission request not found"); pending.splice(index, 1) },
+      reply: async (input: any) => {
+        replies.push(input)
+        const index = pending.findIndex(item => item.id === input.requestID)
+        if (index < 0) throw new Error("Permission request not found")
+        if (echoReplies) {
+          pending.splice(index, 1)
+          push({ type: "permission.replied", location, data: { ...input, reply: input.decision } })
+        }
+      },
     },
     session: { get: async ({ sessionID }: { sessionID: string }) => { const found = sessions.get(sessionID); if (!found) throw new Error("Session not found"); return found } },
     event: { subscribe: (options: { signal: AbortSignal }) => ({ async *[Symbol.asyncIterator]() {
@@ -50,23 +60,25 @@ function fakeHost() {
     } }) },
   } as unknown as Plugin.Context
   const call = { signal: new AbortController().signal, error: (type: string, message: string, data: unknown) => { throw Object.assign(new Error(message), { type, data }) } }
+  const inventory = { read: async () => ({ location, data: pending.map(item => ({ ...item })) }) }
   const client = {
     server: { info: async () => ({ version: "2.4.1", pid: process.pid, urls: ["http://fake"], paths: { tmp: "/tmp" } }) },
     rpc: (definition: { id: string }) => ({ identity: async () => handlers[definition.id].identity({}, call) }),
-    permission: { request: { list: async () => ({ location, data: pending.map(item => ({ ...item })) }) } },
+    permission: { request: { list: () => inventory.read() } },
     session: { get: ctx.session.get, message: { get: async ({ messageID }: { messageID: string }) => { const found = messages.get(messageID); if (!found) throw new Error("no message"); return found } } },
     message: { list: async () => ({ data: [], cursor: {} }) },
+    project: { list: async () => [{ id: "registered", canonical: project.canonical }] },
+    worktree: { list: async () => [{ directory: project.directory }] },
   }
-  return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages }
+  return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory }
 }
 
-async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { policy?: object; hosting?: boolean; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}) {
+async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { policy?: object; hosting?: boolean; echoReplies?: boolean; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
   const dir = await mkdtemp(path.join(tmpdir(), "reviewer-server-runtime-"))
   chmodSync(dir, 0o700)
   t.after(() => rm(dir, { recursive: true, force: true }))
   const policy = path.join(dir, "opencode-reviewer.json")
   if (options.policy) await writeFile(policy, JSON.stringify(options.policy), { mode: 0o600 })
-  const host = fakeHost()
   const life = new PluginLifecycle()
   t.after(() => life.stop())
   let runtime!: ServerRuntime
@@ -81,6 +93,216 @@ const until = async (what: string, check: () => boolean, ms = 5000) => {
   const end = Date.now() + ms
   while (!check()) { if (Date.now() > end) throw new Error("Timeout: " + what); await sleep(20) }
 }
+
+function holdNextInventory(fixture: ReturnType<typeof fakeHost>) {
+  let start!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const released = new Promise<void>(resolve => { release = resolve })
+  const read = fixture.inventory.read
+  fixture.inventory.read = async () => {
+    fixture.inventory.read = read
+    const value = await read()
+    start()
+    await released
+    return value
+  }
+  return { started, release }
+}
+
+const manualRequest = (id: string) => ({ id, sessionID: "ses_root", action: "shell", resources: ["echo hi"] })
+const birth = (id: string) => ({ type: "permission.asked", location, data: manualRequest(id) })
+const answer = (id: string, reply = "once") => ({ type: "permission.replied", location, data: { sessionID: "ses_root", requestID: id, reply } })
+const key = (id: string) => decisionKey(location, "ses_root", id)
+
+for (const phase of ["an active engine", "no engine", "an engine being replaced"]) {
+  test(`exact manual replies resolve ledger rows with ${phase}`, async t => {
+    const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+    const fixture = await runtimeFixture(t, { policy: phase === "no engine" ? undefined : { server: serverPolicy }, ledger: () => ledger })
+    const requests = ["once", "always", "reject", "cancelled"].map(manualRequest)
+    fixture.pending.push(...requests)
+    for (const request of requests) fixture.push(birth(request.id))
+    await nextTurn()
+    assert.ok(requests.every(request => ledger.read(key(request.id))?.state === "observed"))
+    ledger.cancel(key("cancelled"), fixture.runtime.nonce, "")
+    const first = fixture.runtime.engine()
+    if (first) await until("published pending requests", () => first.snapshots.size === requests.length)
+    const hold = first ? holdNextInventory(fixture) : undefined
+    if (hold && first) {
+      void first.refresh.refresh()
+      await hold.started
+    }
+    try {
+      if (phase === "an engine being replaced") {
+        await writeFile(fixture.policy, JSON.stringify({ server: { ...serverPolicy, model: "second" } }))
+        await until("old engine draining", () => !fixture.runtime.engine())
+      }
+      fixture.push({ ...answer("once"), location: { directory: "/other" } })
+      fixture.push({ ...answer("once"), data: { ...answer("once").data, sessionID: "other" } })
+      fixture.push(answer("absent"))
+      await nextTurn()
+      assert.equal(ledger.read(key("once"))?.state, "observed")
+      assert.equal(ledger.read(key("absent")), undefined)
+      for (const request of requests) fixture.push(answer(request.id, request.id === "cancelled" ? "once" : request.id))
+      await nextTurn()
+      const rows = requests.map(request => ledger.read(key(request.id)))
+      assert.deepEqual(rows.map(row => row?.state), requests.map(() => "resolved"))
+      fixture.pending.length = 0
+      hold?.release()
+      if (first) {
+        await until("accepted empty inventory", () => fixture.runtime.engine()?.snapshots.size === 0)
+        await fixture.runtime.engine()!.refresh.refresh()
+      }
+      assert.deepEqual(requests.map(request => ledger.read(key(request.id))), rows, "inventory and replay leave the original resolution intact")
+      assert.deepEqual(fixture.runtime.snapshot().recent, [])
+      assert.deepEqual(fixture.replies, [])
+    } finally { hold?.release() }
+  })
+}
+
+test("only a fresh accepted inventory resolves a runtime birth that outlives its controller entry", async t => {
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const fixture = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: () => ledger })
+  const engine = fixture.runtime.engine()!
+  const hold = holdNextInventory(fixture)
+  void engine.refresh.refresh()
+  await hold.started
+  try {
+    fixture.pending.push(manualRequest("later"))
+    fixture.push(birth("later"))
+    await nextTurn()
+    assert.equal(ledger.read(key("later"))?.state, "observed")
+  } finally { hold.release() }
+  await until("newer inventory", () => engine.snapshots.has("later"))
+  assert.equal(ledger.read(key("later"))?.state, "observed", "an older empty inventory cannot resolve the later birth")
+  engine.controller.deleted("ses_root")
+  assert.equal(engine.controller.views.length, 0)
+  assert.equal(ledger.read(key("later"))?.state, "observed")
+  fixture.pending.length = 0
+  await engine.refresh.refresh()
+  assert.equal(ledger.read(key("later"))?.state, "resolved")
+})
+
+test("more manual replies than ledger capacity leave room for a fresh birth without an engine", async t => {
+  const db = new DatabaseSync(":memory:")
+  const ledger = new DecisionLedger(db)
+  const fixture = await runtimeFixture(t, { ledger: () => ledger })
+  for (let i = 0; i <= DECISION_LEDGER_CAPACITY; i++) {
+    fixture.push(birth(`per_${i}`))
+    fixture.push(answer(`per_${i}`))
+  }
+  fixture.push(birth("fresh"))
+  await nextTurn()
+  assert.equal(ledger.read(key("fresh"))?.state, "observed")
+  assert.equal(db.prepare("SELECT count(*) AS n FROM decisions").get()!.n, DECISION_LEDGER_CAPACITY)
+})
+
+for (const failure of ["capacity", "write"]) {
+  test(`a ledger ${failure} failure makes configured automation unavailable`, async t => {
+    const db = new DatabaseSync(":memory:")
+    const ledger = new DecisionLedger(db)
+    if (failure === "capacity") {
+      for (let i = 0; i < DECISION_LEDGER_CAPACITY; i++) ledger.cancel(`unknown-${i}`, "previous", "")
+    } else db.exec("PRAGMA query_only=ON")
+    const fixture = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: () => ledger })
+    fixture.push(birth("blocked"))
+    await nextTurn()
+    assert.equal(ledger.read(key("blocked")), undefined)
+    assert.deepEqual(fixture.runtime.snapshot().automation, { autoApprove: false, autoRejectSteering: false, fastMode: false, unavailable: "ledger" })
+    if (failure === "capacity") ledger.resolve("unknown-0")
+    else db.exec("PRAGMA query_only=OFF")
+    await until("ledger writable without a new birth", () => fixture.runtime.snapshot().automation?.autoApprove === true)
+    fixture.pending.push(manualRequest("fresh"))
+    fixture.push(birth("fresh"))
+    await nextTurn()
+    assert.equal(ledger.read(key("fresh"))?.state, "observed")
+    assert.equal(ledger.read(key("blocked")), undefined, "a failed birth is never retried")
+    assert.deepEqual(fixture.runtime.snapshot().automation, { autoApprove: true, autoRejectSteering: false, fastMode: false })
+  })
+}
+
+test("inventory disappearance and locationless replies cannot resolve another owner's unproven rows", async t => {
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: () => ledger })
+  for (const id of ["baseline", "refused", "unknown"]) ledger.observe(key(id), "other")
+  f.pending.push(...["baseline", "refused", "reused"].map(manualRequest))
+  f.push(birth("refused"))
+  f.push(birth("reused"))
+  await until("local inventory", () => f.runtime.engine()?.snapshots.size === 3)
+  ledger.resolve(key("reused"))
+  ledger.observe(key("reused"), "other")
+  f.pending.length = 0
+  await f.runtime.engine()!.refresh.refresh()
+  f.push({ ...answer("unknown"), location: undefined })
+  await nextTurn()
+  for (const id of ["baseline", "refused", "reused", "unknown"]) assert.equal(ledger.read(key(id))?.state, "observed", id)
+  f.push(answer("unknown"))
+  await nextTurn()
+  assert.equal(ledger.read(key("unknown"))?.state, "resolved")
+})
+
+test("a live snapshot cannot bind a locationless reply to a replacement ledger row", async t => {
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: () => ledger })
+  for (const id of ["reused", "original"]) {
+    f.pending.push(manualRequest(id))
+    f.push(birth(id))
+  }
+  await until("both requests in the live snapshot", () => f.runtime.engine()?.snapshots.size === 2)
+  ledger.resolve(key("reused"))
+  ledger.observe(key("reused"), "foreign")
+  ledger.cancel(key("reused"), "foreign", "")
+  const foreign = ledger.read(key("reused"))
+  for (const id of ["reused", "original"]) f.push({ ...answer(id), location: undefined })
+  await nextTurn()
+  assert.deepEqual(ledger.read(key("reused")), foreign)
+  assert.equal(ledger.read(key("original"))?.state, "resolved")
+})
+
+test("a competing writer refuses the birth without replacing the engine or replaying the birth", async t => {
+  let db!: DatabaseSync, lock!: DatabaseSync, ledger!: DecisionLedger
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: dir => {
+    const file = path.join(dir, "decisions.sqlite")
+    db = new DatabaseSync(file)
+    ledger = new DecisionLedger(db)
+    lock = new DatabaseSync(file)
+    return ledger
+  } })
+  t.after(() => lock.close())
+  assert.equal(db.prepare("PRAGMA busy_timeout").get()!.timeout, 0)
+  assert.equal(db.prepare("PRAGMA synchronous").get()!.synchronous, 2)
+  const first = f.runtime.engine()
+  lock.exec("BEGIN IMMEDIATE")
+  const start = performance.now()
+  assert.throws(() => ledger.observe(key("contended"), f.runtime.nonce), DecisionLedgerBusy)
+  t.diagnostic(`Contended ledger write returned in ${(performance.now() - start).toFixed(2)} ms`)
+  f.push(birth("busy"))
+  await nextTurn()
+  assert.equal(f.runtime.engine(), first)
+  lock.exec("ROLLBACK")
+  assert.equal(ledger.read(key("busy")), undefined)
+  assert.equal(ledger.read(key("contended")), undefined)
+  f.push(birth("next"))
+  await nextTurn()
+  assert.equal(ledger.read(key("busy")), undefined)
+  assert.equal(f.runtime.engine(), first)
+})
+
+test("without an engine failed native resolutions recover only for the original row incarnation", async t => {
+  const db = new DatabaseSync(":memory:"), ledger = new DecisionLedger(db)
+  const f = await runtimeFixture(t, { ledger: () => ledger })
+  for (const id of ["reused", "live"]) f.push(birth(id))
+  await nextTurn()
+  db.exec("PRAGMA query_only=ON")
+  for (const id of ["reused", "live"]) f.push(answer(id))
+  await nextTurn()
+  assert.equal(ledger.read(key("live"))?.state, "observed")
+  db.exec("PRAGMA query_only=OFF")
+  ledger.resolve(key("reused"))
+  ledger.observe(key("reused"), f.runtime.nonce)
+  ledger.fingerprint(key("live"), f.runtime.nonce, "validated")
+  await until("deferred reply committed", () => ledger.read(key("live"))?.state === "resolved")
+  assert.equal(ledger.read(key("reused"))?.state, "observed")
+})
 
 test("without a policy file the server identifies itself but reviews nothing", async t => {
   const fixture = await runtimeFixture(t)
@@ -153,9 +375,8 @@ test("pending permissions reach the controller with per-session heads, and contr
   assert.equal(fixture.runtime.snapshot().views[0]!.head, true, "the remaining request became its session's head")
 })
 
-test("ledger rows from an earlier generation keep their requests manual while fresh requests still dispatch once", async t => {
+async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] = []) {
   // A loopback judge: every verdict is Safe.
-  const posts: string[] = []
   const judge = createServer((req, res) => {
     let text = ""
     req.on("data", chunk => { text += chunk })
@@ -168,7 +389,149 @@ test("ledger rows from an earlier generation keep their requests manual while fr
   })
   await new Promise<void>(resolve => judge.listen(0, "127.0.0.1", () => resolve()))
   t.after(() => judge.close())
-  const baseURL = `http://127.0.0.1:${(judge.address() as { port: number }).port}/v1`
+  return `http://127.0.0.1:${(judge.address() as { port: number }).port}/v1`
+}
+
+const shellRequest = (id: string) => ({ ...manualRequest(id), source: { type: "tool", messageID: `msg_${id}`, id: `call_${id}` } })
+function captureShell(f: ReturnType<typeof fakeHost>, request: ReturnType<typeof shellRequest>) {
+  const { messageID, id } = request.source, input = { command: request.resources[0]! }
+  f.messages.set(messageID, { id: messageID, type: "assistant", content: [{ type: "tool", id, name: "shell", state: { status: "running", input } }] })
+  f.hooks.get("execute.before")!({ sessionID: request.sessionID, messageID, id, tool: "shell", input })
+}
+
+test("a committed Cancel for a startup inventory request resolves on disappearance without a reply", async t => {
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const host = fakeHost(), request = shellRequest("baseline")
+  host.pending.push(request)
+  const f = await runtimeFixture(t, { ledger: () => ledger }, host)
+  captureShell(f, request)
+  const baseURL = await safeJudge(t)
+  await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, baseURL, retrieval: false } }), { mode: 0o600 })
+  await until("startup request assessed", () => f.runtime.engine()?.controller.views[0]?.status === "complete")
+  const engine = f.runtime.engine()!, attempt = engine.controller.views[0]!.review
+  assert.equal(ledger.read(key(request.id)), undefined)
+  assert.deepEqual(await f.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id, attempt, action: "cancel" }),
+    { result: "accepted" })
+  assert.equal(ledger.read(key(request.id))?.state, "cancelled")
+  f.pending.length = 0
+  await engine.refresh.refresh()
+  assert.equal(ledger.read(key(request.id))?.state, "resolved")
+  assert.deepEqual(f.replies, [])
+})
+
+test("Cancel acknowledges a foreign tombstone without giving the cancelling runtime cleanup authority", async t => {
+  let file!: string, ledger!: DecisionLedger
+  const owner = await runtimeFixture(t, { policy: { server: { ...serverPolicy, autoApprove: false } }, ledger: dir => {
+    file = path.join(dir, "shared-decisions.sqlite")
+    ledger = new DecisionLedger(new DatabaseSync(file))
+    return ledger
+  } })
+  const request = shellRequest("overlapping")
+  owner.pending.push(request)
+  owner.push(birth(request.id))
+  await until("owner observed the pending birth", () => ledger.read(key(request.id))?.owner === owner.runtime.nonce && owner.runtime.engine()!.snapshots.has(request.id))
+
+  const baseURL = await safeJudge(t)
+  const local = await runtimeFixture(t, { policy: { server: { ...serverPolicy, baseURL, retrieval: false } },
+    ledger: () => new DecisionLedger(new DatabaseSync(file)) })
+  captureShell(local, request)
+  local.pending.push(request)
+  local.push(birth(request.id))
+  const engine = local.runtime.engine()!
+  await until("overlapping request assessed locally", () => engine.controller.views[0]?.assessment?.safe === true)
+  assert.deepEqual(await local.handlers["opencode-reviewer"].control({ sessionID: request.sessionID, permissionID: request.id,
+    attempt: engine.controller.views[0]!.review, action: "cancel" }), { result: "accepted" })
+  const cancelled = ledger.read(key(request.id))
+  assert.equal(cancelled?.state, "cancelled")
+  assert.equal(cancelled.owner, owner.runtime.nonce)
+
+  local.pending.length = 0
+  await engine.refresh.refresh()
+  assert.equal(engine.snapshots.size, 0)
+  assert.deepEqual(ledger.read(key(request.id)), cancelled)
+  owner.pending.length = 0
+  await owner.runtime.engine()!.refresh.refresh()
+  assert.equal(ledger.read(key(request.id))?.state, "resolved")
+})
+
+for (const autoApprove of [true, false]) test(`busy fingerprint with autoApprove ${autoApprove}: the Safe report shows failure only for a configured decision`, async t => {
+  const baseURL = await safeJudge(t)
+  let ledger!: DecisionLedger, lock!: DatabaseSync
+  const f = await runtimeFixture(t, { policy: { server: { ...serverPolicy, autoApprove, autoRejectSteering: !autoApprove, baseURL, retrieval: false } }, ledger: dir => {
+    const file = path.join(dir, "decisions.sqlite")
+    ledger = new DecisionLedger(new DatabaseSync(file))
+    lock = new DatabaseSync(file)
+    return ledger
+  } })
+  t.after(() => lock.close())
+  const write = ledger.fingerprint.bind(ledger)
+  const fingerprint = t.mock.method(ledger, "fingerprint", (...args: Parameters<typeof write>) => {
+    lock.exec("BEGIN IMMEDIATE")
+    try { return write(...args) } finally { lock.exec("ROLLBACK") }
+  })
+  const probe = t.mock.method(ledger, "checkWritableCapacity")
+  const request = shellRequest("busy-fingerprint")
+  captureShell(f, request)
+  f.pending.push(request)
+  f.push(birth(request.id))
+  const engine = f.runtime.engine()!
+  await until("Safe verdict and successful recovery probe", () => engine.controller.views[0]?.assessment?.safe === true && probe.mock.callCount() > 0)
+  await engine.refresh.refresh()
+  const view = f.runtime.snapshot().views[0]!.view as Pick<View, "autoApproval" | "approvalPendingConfirmed" | "steerable">
+  assert.equal(fingerprint.mock.callCount(), 1)
+  assert.equal(probe.mock.calls[0]!.error, undefined)
+  assert.equal(ledger.read(key(request.id))?.fingerprint, "")
+  assert.equal(f.runtime.snapshot().automation?.autoApprove, autoApprove)
+  assert.equal(engine.controller.checkpoint().manual.has(request.id), true)
+  assert.equal(view.autoApproval?.status, autoApprove ? "failed" : undefined)
+  assert.equal(view.approvalPendingConfirmed, autoApprove ? true : undefined)
+  assert.equal(view.steerable, undefined)
+  assert.deepEqual(f.replies, [])
+})
+
+for (const change of ["history", "unreadable parent", "different root", "changed session project", "unregistered project",
+  "checkout", "session location", "request", "input", "head", "reserved before cancel"]) {
+  test(`server decision after a validated verdict: ${change}`, async t => {
+    const baseURL = await safeJudge(t)
+    const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+    const f = await runtimeFixture(t, { echoReplies: true, policy: { server: { ...serverPolicy, baseURL, retrieval: false,
+      autoApproveDelaySeconds: 60 } }, ledger: () => ledger })
+    const id = "child-request", sessionID = "ses_child", messageID = "msg", callID = "call", input = { command: "echo hi" }
+    const request = { ...manualRequest(id), sessionID, source: { type: "tool", messageID, id: callID } }
+    f.sessions.set(sessionID, { id: sessionID, parentID: "ses_root", projectID: "registered", location })
+    f.messages.set(messageID, { id: messageID, type: "assistant", content: [{ type: "tool", id: callID, name: "shell", state: { status: "running", input } }] })
+    f.hooks.get("execute.before")!({ sessionID, messageID, id: callID, tool: "shell", input })
+    f.pending.push(request)
+    f.push({ type: "permission.asked", location, data: request })
+    const controller = f.runtime.engine()!.controller
+    await until("validated verdict armed", () => controller.expeditable(id))
+    let historyReads = 0
+    f.client.message.list = async () => { historyReads++; throw Error("History unavailable") }
+    if (change === "unreadable parent") f.sessions.delete("ses_root")
+    if (change === "different root") f.sessions.get(sessionID).parentID = undefined
+    if (change === "changed session project") f.sessions.get(sessionID).projectID = project.id
+    if (change === "unregistered project") f.client.project.list = async () => []
+    if (change === "checkout") f.client.worktree.list = async () => [{ directory: "/elsewhere" }]
+    if (change === "session location") f.sessions.get(sessionID).location = { directory: "/other" }
+    if (change === "request") request.resources = ["changed request"]
+    if (change === "input") f.messages.get(messageID).content[0].state.input = { command: "echo different" }
+    if (change === "head") f.pending.unshift({ ...manualRequest("other"), sessionID })
+    if (change === "reserved before cancel") {
+      const row = ledger.read(decisionKey(location, sessionID, id))!
+      ledger.reserve(row.key, f.runtime.nonce, row.fingerprint)
+      const attempt = f.runtime.snapshot().views[0]!.attempt
+      const result = await f.handlers["opencode-reviewer"].control({ sessionID, permissionID: id, attempt, action: "cancel" })
+      assert.deepEqual(result, { result: "unavailable" })
+      assert.equal(ledger.read(row.key)?.state, "reserved")
+    } else await controller.approveNow(id, true)
+    assert.equal(historyReads, 0)
+    assert.deepEqual(f.replies.map(value => [value.requestID, value.decision]), change === "history" ? [[id, "once"]] : [])
+  })
+}
+
+test("ledger rows from an earlier generation keep their requests manual while fresh requests still dispatch once", async t => {
+  const posts: string[] = []
+  const baseURL = await safeJudge(t, posts)
   let ledger!: DecisionLedger
   const fixture = await runtimeFixture(t, {
     policy: { server: { ...serverPolicy, baseURL, stream: false, retrieval: false } },
@@ -211,6 +574,7 @@ test("ledger rows from an earlier generation keep their requests manual while fr
   assert.equal(fresh.state, "sent", "dispatched and awaiting the native resolution event")
   assert.equal(fresh.owner, fixture.runtime.nonce, "the dispatching owner is this runtime")
   assert.ok(fresh.fingerprint.length === 64, "the fingerprint of the bound invocation was recorded before dispatch")
+  fixture.pending.splice(fixture.pending.findIndex(request => request.id === "per_fresh"), 1)
   fixture.push({ type: "permission.replied", location, data: { sessionID: "ses_fresh", requestID: "per_fresh", reply: "once" } })
   await until("resolved", () => ledger.read(decisionKey(location, "ses_fresh", "per_fresh"))!.state === "resolved")
   assert.equal(posts.length, 3, "one verdict per pending request")
