@@ -7,6 +7,9 @@ import { absoluteRetrievalPath, retrievalArguments, runRetrievalTool, type Retri
 import { globMatcher } from "../src/retrieval-glob.js"
 import { execFileSync } from "node:child_process"
 import type { Dirent } from "node:fs"
+import type { Worker } from "node:worker_threads"
+import type { FileIO } from "../src/file-access.js"
+import { getEventListeners } from "node:events"
 
 async function fixture(t: TestContext) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "review-retrieval-")))
@@ -30,6 +33,12 @@ function context(base: string, home = "/home/fixture", maxBytes = 131072, softMs
     softEnd: performance.now() + softMs }
 }
 const run = (call: RetrievalCall, ctx: ReturnType<typeof context>) => runRetrievalTool(call, ctx)
+
+function deferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
 
 test("arguments are strict per tool and paths resolve absolute, relative-to-base and home forms", () => {
   assert.deepEqual(retrievalArguments("read", { path: "a", offset: 2 }), { ok: true, args: { path: "a", offset: 2 } })
@@ -248,6 +257,26 @@ test("glob counts only matching entries and detects overflow in later directorie
   }
 })
 
+test("broad traversal preserves sorted breadth-first order across queue compaction", async () => {
+  const names = Array.from({ length: 2200 }, (_, index) => String(index).padStart(4, "0"))
+  const visited: string[] = []
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "**/*.txt" } }, {
+    ...context("/fixture"),
+    io: {
+      open, realpath: async value => value,
+      readdir: async directory => {
+        visited.push(directory)
+        const entries = directory === "/fixture" ? [...names].reverse() : directory.endsWith("/nested") ? ["hit.txt"] : ["nested"]
+        return entries.map(name => ({ name, isDirectory: () => name !== "hit.txt" }) as Dirent)
+      },
+    },
+  })
+  assert.deepEqual(visited.slice(0, 2201), ["/fixture", ...names.map(name => `/fixture/${name}`)])
+  assert.deepEqual(result.matches, names.slice(0, 500).map(name => `/fixture/${name}/nested/hit.txt`))
+  assert.equal(result.truncated, true)
+  assert.equal(result.timedOut, undefined)
+})
+
 test("grep searches UTF-8 text with include filters, skips binary and invalid files, and caps result size", async t => {
   const dir = await fixture(t), ctx = context(`${dir}/project`, dir)
   const result = await run({ tool: "grep", arguments: { pattern: "token", ignoreCase: true, include: "*.ts" } }, ctx)
@@ -333,6 +362,101 @@ test("a pathological expression is stopped at the soft deadline without blocking
     assert.ok(performance.now() - started < 3000)
     assert.ok(ticks >= 10, "the server event loop kept running")
   } finally { clearInterval(timer) }
+})
+
+test("aborting pathological grep waits for worker exit and propagates cancellation promptly", async t => {
+  const controller = new AbortController(), reason = new Error("review canceled")
+  const bytes = Buffer.from(`${"a".repeat(40)}!\n`)
+  let worker: Worker | undefined, exited = false, closed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const observe = (created: Worker) => {
+    worker = created
+    created.once("exit", () => { exited = true })
+    created.once("online", () => { timer = setTimeout(() => controller.abort(reason), 100) })
+  }
+  process.on("worker", observe)
+  t.after(() => { process.off("worker", observe); clearTimeout(timer) })
+  const io: FileIO = {
+    realpath: async value => value,
+    lstat: async () => ({ isFile: () => true }) as Awaited<ReturnType<NonNullable<FileIO["lstat"]>>>,
+    open: async () => ({
+      stat: async () => ({ isFile: () => true, size: bytes.length }),
+      read: async (buffer: Buffer, offset: number, length: number, position: number) =>
+        ({ bytesRead: bytes.copy(buffer, offset, position, position + length), buffer }),
+      close: async () => { closed = true },
+    }) as unknown as Awaited<ReturnType<FileIO["open"]>>,
+  }
+  const started = performance.now()
+  const result = await runRetrievalTool({ tool: "grep", arguments: { pattern: "(a+)+$", path: "redos.txt" } },
+    { ...context("/fixture"), io, signal: controller.signal, softEnd: started + 5000 })
+    .then(value => ({ value, failure: undefined }), failure => ({ value: undefined, failure }))
+  assert.ok(performance.now() - started < 1000, "cancellation settles well before the five-second soft deadline")
+  assert.equal(result.failure, reason, "cancellation must not become an ordinary tool result")
+  assert.equal(result.value, undefined)
+  assert.equal(closed, true, "the input file is closed before settlement")
+  assert.ok(worker, "the pathological expression ran in a real worker")
+  assert.equal(exited, true, "the worker exit event precedes physical settlement")
+  assert.equal(worker.threadId, -1, "the worker has actually stopped")
+  for (const event of ["message", "error", "exit"]) assert.equal(worker.listenerCount(event), 0, `${event} listeners are removed`)
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+})
+
+test("grep owns file I/O after abort while its idle worker exits immediately", { timeout: 1000 }, async t => {
+  const controller = new AbortController(), reason = new Error("review canceled")
+  const entered = deferred(), release = deferred()
+  const exited = deferred()
+  let worker: Worker | undefined, settled = false
+  const observe = (created: Worker) => { worker = created; created.once("exit", () => exited.resolve()) }
+  process.on("worker", observe)
+  t.after(() => { process.off("worker", observe); release.resolve() })
+  const operation = runRetrievalTool({ tool: "grep", arguments: { pattern: "hit" } }, {
+    ...context("/fixture"), signal: controller.signal,
+    io: {
+      open, realpath: async value => value,
+      lstat: async () => {
+        entered.resolve()
+        await release.promise
+        throw new Error("file lookup finished after cancellation")
+      },
+    },
+  })
+  const rejection = assert.rejects(operation, failure => failure === reason)
+  void operation.finally(() => { settled = true }).catch(() => {})
+  await entered.promise
+  controller.abort(reason)
+  await exited.promise
+  assert.equal(worker?.threadId, -1)
+  assert.equal(settled, false, "the outstanding file lookup still owns physical settlement")
+  release.resolve()
+  await rejection
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+})
+
+test("grep observes worker failure and exit before any search is waiting", { timeout: 1000 }, async t => {
+  const exited = deferred()
+  let worker: Worker | undefined
+  const observe = (created: Worker) => {
+    worker = created
+    created.once("exit", () => exited.resolve())
+    created.once("online", () => {
+      created.emit("error", new Error("synthetic worker failure"))
+      void created.terminate()
+    })
+  }
+  process.on("worker", observe)
+  t.after(() => process.off("worker", observe))
+  const dir = await fixture(t), ctx = context(`${dir}/project`)
+  const result = await runRetrievalTool({ tool: "grep", arguments: { pattern: "source", path: "run.sh" } }, {
+    ...ctx,
+    io: { ...ctx.io, lstat: async () => {
+      await exited.promise
+      return { isFile: () => true } as Awaited<ReturnType<NonNullable<FileIO["lstat"]>>>
+    } },
+  })
+  assert.equal(result.status, "error")
+  assert.equal(worker?.threadId, -1)
+  for (const event of ["message", "error", "exit"]) assert.equal(worker?.listenerCount(event), 0)
+  assert.equal(getEventListeners(ctx.signal, "abort").length, 0)
 })
 
 test("unreadable entries are factual failures, and abort propagates rather than becoming a result", async t => {

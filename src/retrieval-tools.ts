@@ -50,11 +50,13 @@ function withinBudget(context: RetrievalContext) {
 async function walk(root: string, context: RetrievalContext,
   visit: (relative: string, entry: Dirent) => Promise<boolean> | boolean): Promise<{ timedOut: boolean; unreadable: number }> {
   const queue = [""], list = context.io.readdir ?? ((directory: string) => readdir(directory, { withFileTypes: true }))
-  let unreadable = 0
-  while (queue.length) {
+  let unreadable = 0, head = 0
+  while (head < queue.length) {
     context.signal.throwIfAborted()
     if (performance.now() >= context.softEnd) return { timedOut: true, unreadable }
-    const directory = queue.shift()!
+    const directory = queue[head]!
+    queue[head++] = ""
+    if (head >= 1024 && head * 2 >= queue.length) { queue.splice(0, head); head = 0 }
     let entries: Dirent[]
     try { entries = await list(directory ? `${root}/${directory}` : root) }
     catch { context.signal.throwIfAborted(); unreadable++; continue }
@@ -216,7 +218,7 @@ async function globTool(args: JSONObject, context: RetrievalContext): Promise<Re
 }
 
 /** Matching runs in a disposable worker so a pathological expression cannot
- * block the server's event loop; the worker is terminated at the soft deadline. */
+ * block the server's event loop. Abort and the soft deadline terminate it. */
 const matcherSource = `
 const { parentPort, workerData } = require("node:worker_threads")
 const expression = new RegExp(workerData.pattern, workerData.flags)
@@ -251,7 +253,21 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
   const limit = (args.limit as number | undefined) ?? maxEntries
   let truncated = false, timedOut = false
   const worker = new Worker(matcherSource, { eval: true, env: {}, workerData: { pattern, flags } })
-  const exited = new Promise<void>(resolve => worker.once("exit", () => resolve()))
+  let workerFailure: Error | undefined, rejectSearch: ((failure: unknown) => void) | undefined
+  let termination: Promise<number> | undefined
+  const terminate = () => termination ??= worker.terminate()
+  const failed = (failure: Error) => { workerFailure = failure; rejectSearch?.(failure) }
+  worker.on("error", failed)
+  const exited = new Promise<void>(resolve => worker.once("exit", () => {
+    failed(workerFailure ?? new Error("Grep worker exited"))
+    resolve()
+  }))
+  const aborted = () => {
+    void terminate().catch(() => {})
+    rejectSearch?.(context.signal.reason)
+  }
+  context.signal.addEventListener("abort", aborted, { once: true })
+  if (context.signal.aborted) aborted()
   const search = async (file: string): Promise<boolean> => {
     let handle
     try { handle = await context.io.open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW) }
@@ -273,16 +289,23 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
       catch { skipped.invalidUtf8++; return true }
     } catch { context.signal.throwIfAborted(); skipped.unreadable++; return true }
     finally { await handle.close() }
+    context.signal.throwIfAborted()
+    if (workerFailure) throw workerFailure
     if (text.includes("\0")) { skipped.binary++; return true }
     const wait = context.softEnd - performance.now()
     if (wait <= 0) { timedOut = true; return false }
     const found = await new Promise<[number, string][] | undefined>((resolve, reject) => {
       const timer = setTimeout(() => { cleanup(); resolve(undefined) }, wait)
       const message = (value: [number, string][]) => { cleanup(); resolve(value) }
-      const failed = (failure: unknown) => { cleanup(); reject(failure) }
-      const cleanup = () => { clearTimeout(timer); worker.off("message", message); worker.off("error", failed) }
-      worker.on("message", message); worker.on("error", failed)
-      worker.postMessage({ text, limit: limit - matches.length + 1, width: maxMatchText })
+      const rejected = (failure: unknown) => { cleanup(); reject(failure) }
+      const cleanup = () => { clearTimeout(timer); worker.off("message", message); rejectSearch = undefined }
+      rejectSearch = rejected
+      worker.on("message", message)
+      try {
+        context.signal.throwIfAborted()
+        if (workerFailure) throw workerFailure
+        worker.postMessage({ text, limit: limit - matches.length + 1, width: maxMatchText })
+      } catch (failure) { rejected(failure) }
     })
     if (!found) { timedOut = true; return false }
     for (const [line, value] of found) {
@@ -292,6 +315,7 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
     return true
   }
   try {
+    context.signal.throwIfAborted()
     const info = await (context.io.lstat ?? lstat)(canonical)
     let walked = { timedOut: false, unreadable: 0 }
     if (info.isFile()) await search(canonical)
@@ -304,8 +328,13 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
     context.signal.throwIfAborted()
     return error("grep", fileFailure(failure), paths)
   } finally {
-    await worker.terminate()
-    await exited
+    try { await terminate() }
+    finally {
+      await exited
+      context.signal.removeEventListener("abort", aborted)
+      worker.off("error", failed)
+    }
+    context.signal.throwIfAborted()
   }
 }
 
