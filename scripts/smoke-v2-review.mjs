@@ -4,6 +4,7 @@
 // normal (SSE), normal-retrieval (agentic list/read/grep retrieval, one native ask_context clarification shown as Asking,
 // and direct-to-reviewer finish attachments), fast (held SSE preview/remainder),
 // normal-mouse-off, normal-cancel, child-route-progress, fast-descendant,
+// normal-native-pin (descendant prompt and report stay pinned across a later root request),
 // normal-hide, normal-dialog, normal-resize, fast-dialog, normal-hidden-complete,
 // normal-home-route, normal-highlighted-choice, fast-highlighted-choice,
 // normal-location-tab (a request first asked in a background tab while another directory's tab is active),
@@ -439,8 +440,9 @@ const registeredTool = codeModeTool || ["normal-tool", "fast-tool"].includes(sce
 const skillCase = registeredTool || ["normal-skill", "fast-skill"].includes(scenario)
 const directoryEditCase = scenario === "normal-directory-edit"
 const nativeEnterCase = scenario.startsWith("normal-native-enter"), nativeEnterClick = scenario === "normal-native-enter-click"
+const nativePinCase = scenario === "normal-native-pin"
 const ledgerSchemaCase = scenario === "normal-ledger-schema"
-const notificationCase = scenario === "fast-notifications", savedCase = automatic && scenario !== "normal-cancel" && !nativeEnterCase && !ledgerSchemaCase
+const notificationCase = scenario === "fast-notifications", savedCase = automatic && scenario !== "normal-cancel" && !nativeEnterCase && !nativePinCase && !ledgerSchemaCase
 const projectTransition = scenario === "normal-project-transition"
 const instructionsCase = scenario === "normal-instructions"
 const evidenceTimeout = scenario === "advisory-evidence-timeout"
@@ -449,7 +451,7 @@ const stalledStream = scenario === "viewer-stalled-stream"
 const pendingReconnect = scenario === "viewer-reconnect-countdown" || stalledStream
 const reconnectCase = scenario === "viewer-reconnect-idle" || pendingReconnect
 const warmupBatches = 16, warmupBatchSize = 32, warmupCalls = []
-const requestCount = projectTransition ? 4 : coverCase || directoryEditCase || instructionsCase ? 2 : 1
+const requestCount = projectTransition ? 4 : coverCase || directoryEditCase || instructionsCase || nativePinCase ? 2 : 1
 const expectedReviewPOSTs = evidenceTimeout ? 0 : requestCount
 const nativeCallCount = editCase ? 1 : requestCount
 const negative = scenario === "normal-cancel"
@@ -536,7 +538,8 @@ const instructionsText = 'SESSION_INSTRUCTIONS_LITERAL: keep "quoted" text and {
 // all existing saved-history text/metadata and selected-original assertions intact.
 const keyboardDescription = description + "\n\n" + Array.from({ length: 80 }, (_, index) =>
   `Keyboard scroll line ${String(index + 1).padStart(2, "0")}: one isolated marker.`).join("\n\n")
-const reportDescription = index => skillCase ? skillDescription : editCase ? editDescriptions[index - 1] : keyboardMouseOffCase && index === 2 ? keyboardDescription : description
+const pinDescriptions = ["V2 pinned descendant report.", "V2 waiting root report."]
+const reportDescription = index => nativePinCase ? pinDescriptions[index - 1] : skillCase ? skillDescription : editCase ? editDescriptions[index - 1] : keyboardMouseOffCase && index === 2 ? keyboardDescription : description
 const assessment = { safe: !manualHistoryCase, reason: "Decisive reason.", desc: editCase ? editDescriptions.at(-1) : description }
 const reviewUsage = { prompt_tokens: 23, completion_tokens: 11, total_tokens: 34 }
 const toolCall = codeModeTool ? { id: "v2-production-review-code-mode", name: "execute", input: { code:
@@ -546,6 +549,8 @@ const toolCall = codeModeTool ? { id: "v2-production-review-code-mode", name: "e
   : editCase ? { id: "v2-production-review-write", name: "write", input: { path: writeTarget, content: afterEdit } }
    : { id: "v2-production-review-shell", name: "shell", input: {
      command: "python3 fixture.py", workdir: "inputs" } }
+const pinCalls = ["PIN_CHILD", "PIN_ROOT"].map(marker => ({ ...toolCall, input: {
+  ...toolCall.input, command: `python3 fixture.py ${marker}` } }))
 const publishers = new Map(), calls = [], errors = [], negativeWindows = []
 let version, reviewerVersion, modelServer, retrievalServer, mainResponse, reviewResponse, sessionID, childSession, request, inspection, service, identity, startupProject, sequence = 0
 let networkProxy, networkBlocked = false, networkEvidence
@@ -588,9 +593,9 @@ const observations = async () => {
      for (const reply of record.replied) {
        assert.equal(reply.reply, manualHistoryCase ? manualReply : "once")
        assert.equal(reply.sessionID, record.asked.find(asked => asked.id === reply.requestID)?.sessionID)
-        if (!projectTransition && !instructionsCase) assert.equal(reply.sessionID, sessionID)
+         if (!projectTransition && !instructionsCase && !nativePinCase) assert.equal(reply.sessionID, sessionID)
        assert.ok(record.asked.some(asked => asked.id === reply.requestID), "Reply belongs to an actual observed native request")
-          if (!coverCase && !directoryEditCase && !projectTransition && !instructionsCase) assert.equal(reply.requestID, request.id)
+           if (!coverCase && !directoryEditCase && !projectTransition && !instructionsCase && !nativePinCase) assert.equal(reply.requestID, request.id)
         assert.equal(record.replied.filter(item => item.requestID === reply.requestID).length, 1, "Exact once-only native reply per permission")
     }
   }
@@ -1118,9 +1123,9 @@ const finishReview = () => {
   reviewCompleted = true
   reviewerTransactions.at(-1).completed = true
 }
-const releaseNativeCall = () => {
-  const message = { role: "assistant", content: null, tool_calls: [{ index: 0, id: toolCall.id, type: "function",
-    function: { name: toolCall.name, arguments: JSON.stringify(toolCall.input) } }] }
+const releaseNativeCall = (call = toolCall) => {
+  const message = { role: "assistant", content: null, tool_calls: [{ index: 0, id: call.id, type: "function",
+    function: { name: call.name, arguments: JSON.stringify(call.input) } }] }
   if (mainResponse.body.stream) {
     mainResponse.res.writeHead(200, { "Content-Type": "text/event-stream" })
     for (const [delta, finish_reason] of [[message, null], [{}, "tool_calls"]])
@@ -1264,6 +1269,7 @@ const limits = [
    `One ${reconnectCase ? "loopback server plus network-proxied TUI" : "managed service"} Linux OpenCode V2 verification host, ${codeModeTool ? "one native Code Mode invocation with two local MCP calls" : `${nativeCallCount} direct ${registeredTool ? "local MCP" : skillCase ? "native skill" : editCase ? "native write" : "native shell"} call(s)`}, ${requestCount} genuine permission stage(s) and a loopback reviewer. No live-provider judgment, remote workspace, multi-terminal${reconnectCase ? "" : ", disconnect"} or tab-switch acceptance.`,
   "Mouse capture is explicitly configured only by the isolated fixture, never forced by production. UI changes use real native commands/navigation, keyboard choices or actual tmux resize; no synthesized paint, modes, hits or geometry. Individual cases do not imply full UI-matrix acceptance.",
   projectTransition ? "The transition includes a real descendant-owned shell request in the root native queue. A distinct location read discovers the committed repository. The reviewer identity remains unchanged while existing sessions adopt the registered project."
+    : nativePinCase ? "A descendant shell permission arrives before a root shell permission on the mounted root route. Distinct native commands and completed report titles prove the prompt and sidebar stay pinned through a stable window, then native Enter hands both to the root. Automatic replies are disabled."
     : instructionsCase ? "A real descendant-owned shell permission uses its root's saved instructions. No location migration, simultaneous multi-terminal editing, uncertain write or live-provider acceptance."
     : "Descendant cases navigate a real child while a root request is pending; they do not exercise descendant-owned native queue ordering. No disabled kinds or uncertain writes.",
       instructionsCase ? "Actual production palette, Alt+I and no-argument /reviewer-instructions editor activation with painted native completion, Enter newline, literal Tab, Escape discard, hit-tested mouse Clear/Close/Apply, Ctrl+S apply, private durable record inspection and public plugin unload/reload. A different root opens empty and a descendant cannot open the editor. Two real root/descendant judge HTTP bodies retain literal instructions while main-model messages do not. No full process restart, location migration or multi-terminal acceptance."
@@ -1359,8 +1365,16 @@ try {
          // That turn is the host's, not a fixture prompt. Record it apart and let the parent finish at once.
          assert.equal(lastUser.content, `<background-result kind="subagent" sessionID="${childSession?.id}" state="completed" description="V2 production review descendant">\nV2 fixture complete.\n</background-result>`,
            "The native report belongs to the exact completed descendant")
-         assert.ok(body.messages.some(message => message.role === "user" && message.content === prompt), "The report reaches the root conversation with its original prompt")
-         assert.ok(!JSON.stringify(body.messages).includes("SESSION_INSTRUCTIONS_LITERAL"), "Reviewer-local session instructions never reach the main model, including the report turn")
+          assert.ok(body.messages.some(message => message.role === "user" && message.content === prompt), "The report reaches the root conversation with its original prompt")
+          assert.ok(!JSON.stringify(body.messages).includes("SESSION_INSTRUCTIONS_LITERAL"), "Reviewer-local session instructions never reach the main model, including the report turn")
+          if (nativePinCase) {
+            assert.equal(allowWrites, true)
+            assert.equal(allowedReplies, 2)
+            const results = body.messages.filter(message => message.role === "tool")
+            assert.equal(results.length, 1, "The descendant report joins the root's actual tool-result continuation")
+            assert.equal(results[0].tool_call_id, toolCall.id)
+            assert.match(JSON.stringify(results[0].content), /V2_REVIEW_EXECUTED/)
+          }
          calls.push({ url: "descendant-report", body })
          const message = { role: "assistant", content: "Noted." }
          if (body.stream) {
@@ -1425,12 +1439,13 @@ try {
           assert.equal(evidence.permission.sessionID, sessionID)
           assert.equal(evidence.permission.source.id, toolCall.id)
           reviewCompleted = false
-         } else {
-          assert.match(body.messages[0].content, /permission\.action="shell"/)
+          } else {
+           const expectedCall = nativePinCase ? pinCalls[reviewPOSTs - 1] : toolCall
+           assert.match(body.messages[0].content, /permission\.action="shell"/)
           assert.equal(evidence.kind, "shell")
           assert.equal(evidence.tool, "shell")
-          assert.equal(evidence.command, toolCall.input.command)
-          assert.deepEqual(evidence.operation.input, toolCall.input)
+           assert.equal(evidence.command, expectedCall.input.command)
+           assert.deepEqual(evidence.operation.input, expectedCall.input)
           assert.equal(evidence.userPrompt, prompt)
           assert.equal(evidence.location.directory, initial)
           assert.equal(evidence.cwd, inputs)
@@ -1440,7 +1455,7 @@ try {
              "Reviewer POST uses the exact currently registered project, not the startup invocation project")
            else assert.equal(evidence.project.directory, project)
           assert.equal(evidence.permission.action, "shell")
-          assert.deepEqual(evidence.permission.resources, [toolCall.input.command])
+           assert.deepEqual(evidence.permission.resources, [expectedCall.input.command])
           assert.equal(evidence.permission.type, undefined, "No fabricated native permission type")
            if (retrievalCase) assertRetrievedEvidence(evidence)
            else assert.deepEqual(evidence.retrieval, { status: "disabled" }, "Retrieval is off outside its dedicated cases")
@@ -1470,7 +1485,7 @@ try {
       assert.ok(body.tools?.some(tool => tool.function.name === "execute"), "Native Code Mode search/execution remains installed")
       const mainCalls = calls.filter(call => call.url === req.url)
          assert.ok(mainCalls.length <= nativeCallCount * 2, "Only genuine prompts and tool-result continuations")
-         if (mainCalls.length === 1 || coverCase && mainCalls.length === 3 || (projectTransition || instructionsCase) && mainCalls.length % 2 === 1) {
+          if (mainCalls.length === 1 || nativePinCase && mainCalls.length === 2 || coverCase && mainCalls.length === 3 || (projectTransition || instructionsCase) && mainCalls.length % 2 === 1) {
           assert.ok(body.tools.some(tool => tool.function.name === toolCall.name), "Use the actually advertised direct native tool")
           if (skillCase) {
             assert.ok(body.messages.some(message => typeof message.content === "string" && message.content.includes(prompt)))
@@ -1577,7 +1592,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await publish(path.join(path.dirname(cliPath), "opencode-reviewer.json"), { server: { baseURL: origin + "/review", model: "v2-production-reviewer",
         ...(retrievalModelCase ? { apiKey: "verdict-only-key", retrievalBaseURL: `http://127.0.0.1:${retrievalServer.address().port}/v1`,
           retrievalModel: "v2-retrieval-only", retrievalApiKey: "retrieval-only-key" } : {}),
-        stream: streaming, autoApprove: automatic, fastMode: fast, autoApproveDelaySeconds: approvalDelaySeconds,
+        stream: streaming, autoApprove: automatic && !nativePinCase, fastMode: fast, autoApproveDelaySeconds: approvalDelaySeconds,
          retrieval: retrievalCase,
         ...(directoryEditCase ? { reviewExternalDirectories: true } : {}),
          ...(registeredTool ? { reviewTools: true, maxEvidenceBytes: fast ? 131072 : 2048 } : {}),
@@ -1666,7 +1681,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await publish(path.join(artifacts, "connection-probe.json"), probe)
   const snapshot = await verifiedSnapshot(service, initial)
   assert.deepEqual(snapshot.automation, ledgerSchemaCase ? { autoApprove: false, autoRejectSteering: false, fastMode: false, unavailable: "ledger" }
-    : { autoApprove: automatic, autoRejectSteering: false, fastMode: fast })
+    : { autoApprove: automatic && !nativePinCase, autoRejectSteering: false, fastMode: fast })
   await publish(path.join(artifacts, "startup-snapshot.json"), snapshot)
   await publish(cliPath, cli)
   await until("registered production viewer", async () => {
@@ -1719,8 +1734,116 @@ createInterface({input:process.stdin}).on('line',line=>{
        await until("host current location follows the other directory's active tab",
          record => record?.hostLocation === elsewhere, 10000)
      }
-     releaseNativeCall()
-    if (editCase) {
+      if (!nativePinCase) releaseNativeCall()
+    if (nativePinCase) {
+      const rootResponse = mainResponse
+      childSession = await command({ type: "child", sessionID })
+      assert.equal(childSession.parentID, sessionID)
+      assert.equal(childSession.location.directory, initial)
+      assert.equal(childSession.projectID, startupProject.id)
+      await command({ type: "prompt", sessionID: childSession.id, text: prompt })
+      await until("controlled descendant model request", () => mainResponse !== rootResponse)
+      releaseNativeCall(pinCalls[0])
+      request = await until("descendant shell arrives first", record => record?.asked[0])
+      requests.push(request)
+      assert.equal(request.sessionID, childSession.id)
+      assert.equal(request.action, "shell")
+      assert.deepEqual(request.resources, [pinCalls[0].input.command])
+      assert.deepEqual(await command({ type: "pending", sessionID }), [])
+      await until("descendant reviewer response held", () => reviewPOSTs === 1 && reviewResponse)
+      finishReview()
+      const pinned = async (index, record, screen) => {
+        assert.deepEqual(record.route, { type: "session", sessionID })
+        assert.equal(record.mode, "base")
+        assert.equal(record.choices.once, true, "Native Allow once remains highlighted")
+        assert.match(screen, /Permission analysis/)
+        assert.match(screen, /✓ Safe/)
+        assert.ok(screen.includes(pinDescriptions[index]), "The sidebar shows the pinned request's report")
+        assert.ok(!screen.includes(pinDescriptions[1 - index]), "The other request's report never replaces the pinned report")
+        assert.doesNotMatch(screen, /Allowed in|Auto approved/)
+        // Read only the native prompt region, excluding transcript commands.
+        const start = screen.indexOf("Permission required")
+        assert.ok(start >= 0, "The real native permission prompt is painted")
+        const native = screen.slice(start)
+        assert.ok(native.includes(pinCalls[index].input.command), "The native prompt shows the pinned command")
+        assert.ok(!native.includes(pinCalls[1 - index].input.command), "The native prompt excludes the other command")
+        const panel = await presentation()
+        assert.equal(panel?.stage, "frame")
+        assert.equal(panel.root, sessionID)
+        assert.equal(panel.selected, requests[index].id, "The sidebar selection follows the pinned native permission")
+        assert.equal(panel.physical, true)
+        assert.equal(panel.finalReady, true)
+      }
+      const visible = index => until("pinned prompt and report " + index, async record => {
+        try { await pinned(index, record, capture()); return true } catch { return false }
+      })
+      await visible(0)
+      await saveCapture("pin-descendant-first")
+      await negativeWindow("descendant prompt and report before root arrival", [request], [], null, 1, 1500,
+        (record, screen) => pinned(0, record, screen), childSession.id)
+      mainResponse = rootResponse
+      releaseNativeCall(pinCalls[1])
+      const rootRequest = await until("later root shell request", record => record?.asked[1])
+      requests.push(rootRequest)
+      assert.equal(rootRequest.sessionID, sessionID)
+      assert.equal(rootRequest.action, "shell")
+      assert.deepEqual(rootRequest.resources, [pinCalls[1].input.command])
+      assert.notEqual(rootRequest.id, request.id)
+      await until("root reviewer response held", () => reviewPOSTs === 2 && !reviewCompleted)
+      finishReview()
+      await until("both distinct completed reports accepted", async () => {
+        const views = (await service.snapshot()).views
+        return requests.every((item, index) => views.some(row => row.view.request.id === item.id
+          && row.view.assessment?.desc === pinDescriptions[index] && row.view.assessment.safe))
+      })
+      // More than one native verification interval must preserve the pin.
+      await negativeWindow("later root request cannot steal the native prompt or sidebar", [rootRequest], [], null, 2, 4500,
+        async (record, screen) => {
+          await pinned(0, record, screen)
+          assert.deepEqual(await command({ type: "pending", sessionID: childSession.id }), [request])
+        })
+      await saveCapture("pin-after-root-arrival")
+      for (const [index, item] of requests.entries()) {
+        inspection = await command({ type: "inspect", sessionID: item.sessionID, requestID: item.id })
+        inspections.push(inspection)
+        assert.deepEqual(inspection.request, item)
+        const running = inspection.message.content.filter(part => part.type === "tool" && part.id === toolCall.id)
+        assert.equal(running.length, 1)
+        assert.equal(running[0].state.status, "running")
+        assert.deepEqual(running[0].state.input, pinCalls[index].input)
+      }
+      manualDecision = true
+      allowWrites = true
+      runtime.tmux("send-keys", "-t", "v2-review", "Enter")
+      await until("native Enter answers the pinned descendant", record => record?.replied.length === 1)
+      const firstReply = (await observations()).replied
+      assert.deepEqual(firstReply, [{ sessionID: childSession.id, requestID: request.id, reply: "once" }])
+      await until("only descendant executes after native Enter", async () => await executed() === markerLine)
+      await visible(1)
+      await saveCapture("pin-root-after-native-enter")
+      await negativeWindow("native answer hands the prompt and report to the pending root", [rootRequest], firstReply, markerLine, 2, 3000,
+        async (record, screen) => {
+          await pinned(1, record, screen)
+          assert.deepEqual(await command({ type: "pending", sessionID: childSession.id }), [])
+        })
+      allowedReplies = 2
+      runtime.tmux("send-keys", "-t", "v2-review", "Enter")
+      await until("native Enter answers the root next", record => record?.replied.length === 2)
+      assert.deepEqual((await observations()).replied[1], { sessionID, requestID: rootRequest.id, reply: "once" })
+      await until("both explicitly allowed shells execute once", async () => await executed() === markerLine.repeat(2))
+      await until("both native continuations complete", () =>
+        calls.filter(call => call.url === "/v1/chat/completions").length === 3
+        && calls.filter(call => call.url === "descendant-report").length === 1)
+      for (const [index, item] of requests.entries()) {
+        const completed = await command({ type: "message", sessionID: item.sessionID, messageID: item.source.messageID })
+        const tools = completed.content.filter(part => part.type === "tool" && part.id === toolCall.id)
+        assert.equal(tools.length, 1)
+        assert.equal(tools[0].state.status, "completed")
+        assert.deepEqual(tools[0].state.input, pinCalls[index].input)
+      }
+      await until("resolved pin leaves no live reviewer panel", () => !capture().includes("Permission analysis"))
+      await negativeWindow("resolved pinned requests never repeat", [], (await observations()).replied, markerLine.repeat(2), 2, 1500)
+    } else if (editCase) {
      // One direct native call remains running across both permission stages. The
      // monitor reads native permissions and the bound tool message.
      for (const [index, action] of editActions.entries()) {
@@ -3041,9 +3164,9 @@ createInterface({input:process.stdin}).on('line',line=>{
     }
   assert.equal(reviewCompleted, !evidenceTimeout && !nativeEnterCase)
    assert.equal(reviewPOSTs, expectedReviewPOSTs)
-   assert.equal(calls.filter(call => call.url === "/v1/chat/completions").length, allowWrites ? nativeCallCount * 2 : 1)
+   assert.equal(calls.filter(call => call.url === "/v1/chat/completions").length, nativePinCase ? 3 : allowWrites ? nativeCallCount * 2 : 1)
    // A completed descendant wakes its parent exactly once. Other cases never finish a child session.
-   await until("exact descendant completion reports", () => calls.filter(call => call.url === "descendant-report").length === (instructionsCase || projectTransition ? 1 : 0))
+    await until("exact descendant completion reports", () => calls.filter(call => call.url === "descendant-report").length === (instructionsCase || projectTransition || nativePinCase ? 1 : 0))
   const final = await observations()
    assert.equal(final.asked.length, requestCount)
     assert.equal((pendingReconnect ? serviceReplies : final.replied).length, allowWrites || manualHistoryCase ? requestCount : 0)
