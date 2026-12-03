@@ -84,6 +84,8 @@ export class HostNotifications {
   private healthy: boolean | ReadonlySet<string> = false
   private healthyUntil = Infinity
   private cancelHealth?: () => void
+  private formHealth = new Map<string, number>()
+  private cancelFormHealth?: () => void
   private clickOwner?: ClickOwner
   private clickWait?: () => void
   private onAbort = () => { void this.dispose() }
@@ -233,6 +235,7 @@ export class HostNotifications {
     const queue = this.options.nativeQueue(root)
     if (queue.state === "unknown") return
     if (queue.state === "front") return { kind: "permission", id: queue.request.id }
+    if (!this.formsHealthy(root)) return
     return this.formFront(queue.family)
   }
   private formFront(family: readonly string[]): NotificationInteraction | undefined {
@@ -253,7 +256,7 @@ export class HostNotifications {
     return blockers
   }
   private clearQueue(root: string) {
-    if (!this.isHealthy(root)) return false
+    if (!this.isHealthy(root) || !this.formsHealthy(root)) return false
     const queue = this.options.nativeQueue(root)
     return queue.state === "empty" && !this.formFront(queue.family)
   }
@@ -346,9 +349,11 @@ export class HostNotifications {
   private isHealthy(root: string) {
     return this.clock.now() < this.healthyUntil && (this.healthy === true || (this.healthy !== false && this.healthy.has(root)))
   }
-  /** Seeds that need fresh native family health now: live roots, unresolved
-   * visits and births. Idle visited roots are refreshed by the optional form
-   * observer, never on the approval-critical permission refresh. */
+  private formsHealthy(root: string) {
+    return this.clock.now() < (this.formHealth.get(root) ?? -Infinity)
+  }
+  /** Live roots, unresolved visits and births. The runtime refreshes all tracked
+   * sessions, including idle visits, with independent permission and form health. */
   activeSessions(): ReadonlySet<string> {
     return new Set([...[...this.roots.keys()].filter(root => { try { return this.live(root) } catch { return true } }),
       ...this.visits.keys(), ...[...this.permissions.values(), ...this.forms.values()].map(birth => birth.sessionID)])
@@ -357,9 +362,22 @@ export class HostNotifications {
     return new Set([...this.roots.keys(), ...this.visits.keys(),
       ...[...this.permissions.values(), ...this.forms.values()].map(birth => birth.sessionID)])
   }
-  snapshot(views: readonly View<RequestIdentity>[], healthy?: boolean | ReadonlySet<string>, validUntil = Infinity) {
+  snapshot(views: readonly View<RequestIdentity>[], healthy?: boolean | ReadonlySet<string>, validUntil = Infinity,
+    formHealth?: ReadonlyMap<string, number>) {
     this.guard(() => {
       this.routeChanged()
+      if (formHealth !== undefined || healthy !== undefined) {
+        const next = formHealth ?? new Map([...this.roots.keys()]
+          .filter(root => healthy === true || (healthy && healthy.has(root))).map(root => [root, validUntil]))
+        for (const root of this.formHealth.keys()) if (!next.has(root)) this.changed(root)
+        this.formHealth = new Map(next)
+        this.cancelFormHealth?.()
+        this.cancelFormHealth = undefined
+        const expires = Math.min(...[...next.values()].filter(until => until > this.clock.now()))
+        if (Number.isFinite(expires)) this.cancelFormHealth = this.clock.after(expires - this.clock.now(), () => {
+          this.snapshot(this.views, undefined, Infinity, new Map([...this.formHealth].filter(([, until]) => until > this.clock.now())))
+        })
+      }
       if (healthy !== undefined) {
         if (healthy === false) this.changed()
         else if (healthy !== true) for (const root of this.roots.keys()) {
@@ -387,7 +405,7 @@ export class HostNotifications {
         }
         for (const [id, birth] of this.forms) {
           const root = birth.target?.root ?? birth.root ?? this.rootOf(birth.sessionID)
-          if (!root || !this.isHealthy(root)) continue
+          if (!root || !this.isHealthy(root) || !this.formsHealthy(root)) continue
           const forms = hostPermissionIdentities(birth.sessionID, this.context.data.session.form.list(birth.sessionID))
           if (forms && !forms.some(form => form.id === id)) this.resolve("question", id, birth.sessionID)
         }
@@ -535,6 +553,8 @@ export class HostNotifications {
     this.clearClick(); this.abort.abort()
     this.options.signal.removeEventListener("abort", this.onAbort)
     this.cancelHealth?.()
+    this.cancelFormHealth?.()
+    this.formHealth.clear()
     this.roots.clear(); this.permissions.clear(); this.forms.clear(); this.births.clear(); this.executions.clear()
     this.rootRevisions.clear()
     this.visits.clear(); this.ancestry.clear(); this.retryAt.clear(); this.closed.clear(); this.deletedSessions.clear(); this.views = []

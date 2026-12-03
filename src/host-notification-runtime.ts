@@ -5,7 +5,7 @@ import type { View, RequestIdentity } from "./controller.js"
 import type { HostRequest } from "./host-types.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { atLocation, type ReviewLocation } from "./host-locations.js"
-import { hostQueueSnapshot, hostPermissionIdentities } from "./host-queue.js"
+import { hostQueueSnapshot, hostPermissionIdentities, nativeObservationLimit } from "./host-queue.js"
 import { refreshNativeFamilies } from "./host-native-observations.js"
 import { setupHostNotifications, type HostNotificationOptions, type ViewerNotifications } from "./host-notifications.js"
 import { PendingRefresh } from "./pending-refresh.js"
@@ -39,6 +39,10 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   let native: HostRequest[] = []
   let healthyRoots: ReadonlySet<string> = new Set()
   let healthAt = 0
+  const formHealth = new Map<string, number>()
+  const formRefreshes = new Map<string, { refresh: PendingRefresh<boolean>; busy: boolean }>()
+  let formRoots: ReadonlySet<string> = new Set()
+  let globalFormsUntil = 0
   const owned = <T>(work: Promise<T>) => reads.track(work)
   const settled = () => reads.settled()
   // A family can span locations, for example a subagent moved into a worktree.
@@ -71,9 +75,14 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     if (performance.now() - healthAt >= 5000) healthy = false
     if (healthy === false) healthyRoots = new Set()
     else if (healthy !== true) healthyRoots = healthy
-    notifications.snapshot(views, healthy, healthAt + 5000)
+    notifications.snapshot(views, healthy, healthAt + 5000,
+      new Map([...formHealth].map(([root, until]) => [root, Math.min(until, globalFormsUntil)])))
   }
-  const invalidate = (root?: string) => publish(root ? new Set([...healthyRoots].filter(id => id !== root)) : false)
+  const invalidate = (root?: string) => {
+    if (root) formHealth.delete(root)
+    else { formHealth.clear(); globalFormsUntil = 0 }
+    publish(root ? new Set([...healthyRoots].filter(id => id !== root)) : false)
+  }
   const remember = (set: Set<string>, id: string) => {
     if (!id || set.has(id) || set.size >= 16384) return false
     set.add(id); return true
@@ -85,6 +94,62 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     if (read.settled) owned(read.settled)
     return owned(read)
   }
+  const familyReader = {
+    resolveRoot: root, session, family: (id: string) => ctx.data.session.family(id),
+    sync: (id: string) => ctx.data.session.sync(id), owned,
+  }
+  const syncForms = async (id: string, parent: AbortSignal) => {
+    parent.throwIfAborted()
+    const scope = id === "global" ? location : undefined
+    await owned(ctx.data.session.form.sync(id, scope))
+    parent.throwIfAborted()
+    if (!hostPermissionIdentities(id, ctx.data.session.form.list(id, scope))) throw Error("Native forms unavailable")
+  }
+  const setFormHealth = (id: string, healthy: boolean) => {
+    const until = healthy ? performance.now() + 5000 : 0
+    if (id === "global") globalFormsUntil = until
+    else if (healthy) formHealth.set(id, until)
+    else formHealth.delete(id)
+    publish(healthyRoots)
+  }
+  const retireForms = (id: string) => {
+    const entry = formRefreshes.get(id)
+    if (!entry || id === "global" || formRoots.has(id)) return
+    formHealth.delete(id)
+    if (!entry.busy) { entry.refresh.dispose(); formRefreshes.delete(id) }
+  }
+  // Each form transaction has its own budget and retains its physical read slot.
+  // A stalled global or family read cannot hold permission admission or another family.
+  const refreshForms = (roots: ReadonlySet<string>) => {
+    formRoots = roots
+    for (const id of formRefreshes.keys()) retireForms(id)
+    for (const id of ["global", ...roots]) {
+      let entry = formRefreshes.get(id)
+      if (!entry) {
+        // Match the permission observer's root bound, plus global forms.
+        // Retired physical reads can fill it only while still draining.
+        if (formRefreshes.size >= nativeObservationLimit + 1) {
+          setFormHealth(id, false)
+          continue
+        }
+        const owner = { busy: false, refresh: undefined! as PendingRefresh<boolean> }
+        owner.refresh = new PendingRefresh<boolean>({
+          get revision() { return revision },
+          reconcile(healthy) { setFormHealth(id, healthy) },
+        }, parent => owned((async () => {
+          owner.busy = true
+          try {
+            if (id === "global") { await syncForms(id, parent); return true }
+            const healthy = await refreshNativeFamilies([id], familyReader, parent, member => syncForms(member, parent))
+            return healthy.has(id)
+          } finally { owner.busy = false; retireForms(id) }
+        })()), signal, (healthy, stale) => { if (!healthy && !stale) setFormHealth(id, false) })
+        entry = owner
+        formRefreshes.set(id, entry)
+      }
+      void entry.refresh.refresh()
+    }
+  }
   const refresh = new PendingRefresh<{ values: HostRequest[]; roots: ReadonlySet<string> }>({
     get revision() { return revision },
     reconcile({ values, roots }, at) {
@@ -93,29 +158,21 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
       views = values.map(records.project)
       healthAt = performance.now()
       publish(roots)
+      refreshForms(roots)
     },
   }, parent => owned((async () => {
     parent.throwIfAborted()
-    await owned(ctx.data.session.form.sync("global", location))
-    parent.throwIfAborted()
-    if (!ctx.data.session.form.list("global", location)) throw Error("Native global forms unavailable")
     const values: HostRequest[] = [], identities = new Set<string>()
     let duplicate = false
     // The bridge already bounds visited roots and live births. Refresh each
     // complete native family without a second lifetime inventory of old visits.
-    const roots = await refreshNativeFamilies(notifications.trackedSessions(), {
-      resolveRoot: root, session, family: id => ctx.data.session.family(id),
-      sync: id => ctx.data.session.sync(id), owned,
-    }, parent, async id => {
+    const roots = await refreshNativeFamilies(notifications.trackedSessions(), familyReader, parent, async id => {
       parent.throwIfAborted()
       ctx.data.session.permission.invalidate(id)
       await owned(ctx.data.session.permission.sync(id))
       parent.throwIfAborted()
-      await owned(ctx.data.session.form.sync(id))
-      parent.throwIfAborted()
       const pending = permissions(id)
-      const forms = ctx.data.session.form.list(id)
-      if (!pending || !forms || forms.some(value => value.sessionID !== id)) throw Error("Native queues unavailable")
+      if (!pending) throw Error("Native queues unavailable")
       for (const value of pending) {
         if (identities.has(value.id) || identities.size >= 16384) {
           duplicate = true
@@ -139,7 +196,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
       const cached = session(id)
       if (cached && !here(id, cached.location)) return
       notifications.visit(id)
-      if (visited !== id) { visited = id; revision++; publish(false); void refresh.refresh() }
+      if (visited !== id) { visited = id; revision++; invalidate(); void refresh.refresh() }
     } catch { publish(false) }
   }
   const observeRoute = () => {
@@ -159,6 +216,8 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   const dispose = () => {
     if (disposal) return disposal
     stopped = true; abort.abort(); refresh.dispose()
+    for (const entry of formRefreshes.values()) entry.refresh.dispose()
+    formRefreshes.clear(); formHealth.clear()
     clearInterval(timer); off(); removeEffect()
     life.signal.removeEventListener("abort", onAbort)
     views = []; visited = undefined; deleted.clear()

@@ -9,6 +9,7 @@ import type { NotificationMessage } from "../src/notification-types.js"
 import type { AncestryReader } from "../src/session-ancestry.js"
 import { setupHostNotificationOnly } from "../src/host-notification-runtime.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
+import { PendingRefresh } from "../src/pending-refresh.js"
 import { parseNotificationConfig } from "../src/notification-config.js"
 
 const location = { directory: "/server/project", workspaceID: "workspace" }
@@ -26,7 +27,7 @@ function deferred<T>() {
 }
 
 function contextFixture(unavailable: "configuration" | "companion" = "configuration", initial: PermissionRequest[] = [],
-  connectionID?: string, notificationOptions: Record<string, unknown> = {}) {
+  notificationOptions: Record<string, unknown> = {}) {
   const life = new PluginLifecycle(), banners: NotificationMessage[] = [], signals: AbortSignal[] = []
   const sessions = new Map<string, Pick<SessionInfo, "id" | "parentID" | "title" | "location">>([
     ["root", { id: "root", title: "Root title", location }],
@@ -44,7 +45,7 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
   let listener: ((event: { details: OpenCodeEvent }) => void) | undefined
   let native: ((event: OpenCodeEvent) => void) | undefined
   let current = "root", serial = 0, backendDisposed = 0
-  const hooks = { sync: async (_id: string) => {}, ancestry: (async (id: string) => {
+  const hooks = { sync: async (_id: string) => {}, form: async (_id: string) => {}, ancestry: (async (id: string) => {
     const value = sessions.get(id)
     if (!value) throw Error("Ancestry unavailable")
     return value.parentID ? "root" : id
@@ -77,6 +78,7 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
           sync: async (id: string, scope?: typeof location) => {
             if (id === "global") assert.deepEqual(scope, location)
             syncs.push(`form:${id}`)
+            await hooks.form(id)
           },
         },
       },
@@ -122,10 +124,164 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
 }
 
 function fixture(unavailable: "configuration" | "companion" = "configuration", initial: PermissionRequest[] = [],
-  connectionID?: string, notificationOptions: Record<string, unknown> = {}) {
-  const f = contextFixture(unavailable, initial, connectionID, notificationOptions)
+  notificationOptions: Record<string, unknown> = {}) {
+  const f = contextFixture(unavailable, initial, notificationOptions)
   return { ...f, runtime: f.compose(f.state) }
 }
+
+for (const scope of ["global", "child"]) {
+  for (const failure of ["failed", "stalled", "malformed"]) {
+    test(`${failure} ${scope} forms preserve permission attention without fabricating question or ended alerts`, async t => {
+      const f = fixture()
+      const late = deferred<void>()
+      t.after(async () => { late.resolve(); await f.life.stop() })
+      await f.flush()
+      t.mock.timers.enable({ apis: ["setTimeout"] })
+      let now = performance.now()
+      t.mock.method(performance, "now", () => now)
+      let reads = 0
+      f.hooks.form = async id => {
+        if (id !== scope) return
+        reads++
+        if (failure === "failed") throw Error("Forms unavailable")
+        if (failure === "stalled") await late.promise
+      }
+      if (failure === "malformed") f.forms.set(scope, [form("wrong-scope", "foreign")])
+      const fresh = permission("fresh", "deep")
+      f.permissions.set("deep", [fresh])
+      f.ask(fresh)
+      await tick()
+      assert.ok(reads > 0, "the optional form transaction started")
+      if (failure === "stalled") {
+        now += 5001
+        t.mock.timers.tick(5001)
+        await tick()
+      }
+      await f.flush()
+      assert.deepEqual(f.banners.map(value => value.kind), ["attention"])
+      assert.equal(f.runtime.views().length, 1)
+      const question = form("question")
+      f.forms.set("root", [question])
+      f.emit("form.created", { form: question })
+      f.reply(fresh)
+      await f.flush()
+      assert.deepEqual(f.banners.map(value => value.kind), ["attention"], "stale forms cannot admit a question")
+      f.formReply(question)
+      f.emit("session.execution.started", { sessionID: "root" })
+      f.emit("session.execution.succeeded", { sessionID: "root" })
+      await f.flush()
+      now += 5001
+      t.mock.timers.tick(5001)
+      await tick()
+      assert.deepEqual(f.banners.map(value => value.kind), ["attention"], "unavailable forms cannot prove an empty queue")
+      if (failure === "stalled") {
+        assert.equal(reads, 1, "deadline expiry cannot release the physical form read")
+        let disposed = false
+        const disposal = f.runtime.dispose().then(() => { disposed = true })
+        await tick()
+        assert.equal(disposed, false)
+        late.resolve()
+        await disposal
+      }
+    })
+  }
+}
+
+for (const failure of ["failed", "stalled", "malformed"]) {
+  test(`${failure} family forms leave another conversation's question and completion healthy`, async t => {
+    const f = fixture(), late = deferred<void>()
+    t.after(async () => { late.resolve(); await f.life.stop() })
+    await f.flush()
+    f.route("unvisited")
+    await f.flush()
+    let reads = 0
+    f.hooks.form = async id => {
+      if (id !== "child") return
+      reads++
+      if (failure === "failed") throw Error("Forms unavailable")
+      if (failure === "stalled") await late.promise
+    }
+    if (failure === "malformed") f.forms.set("child", [form("wrong-session", "foreign")])
+    const blocked = form("blocked")
+    f.forms.set("root", [blocked])
+    f.emit("form.created", { form: blocked })
+    const question = form("independent", "unvisited")
+    f.forms.set("unvisited", [question])
+    f.emit("form.created", { form: question })
+    await f.flush()
+    assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["question", "unvisited"]])
+    f.formReply(question)
+    f.emit("session.execution.started", { sessionID: "unvisited" })
+    f.emit("session.execution.succeeded", { sessionID: "unvisited" })
+    await f.flush()
+    assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["question", "unvisited"], ["ended", "unvisited"]])
+    if (failure === "stalled") {
+      f.permissions.set("child", undefined)
+      await f.flush()
+      f.permissions.set("child", [])
+      await f.flush()
+      assert.equal(reads, 1, "temporarily unhealthy permissions cannot replace an owned form transaction")
+    }
+  })
+}
+
+test("retired stalled form owners cannot exhaust question delivery for newly tracked roots", async t => {
+  const f = fixture()
+  let late = deferred<void>()
+  t.after(async () => { late.resolve(); await f.life.stop() })
+  await f.flush()
+  const entered = new Set<string>()
+  f.hooks.form = async id => {
+    if (!id.startsWith("retired-")) return
+    entered.add(id)
+    await late.promise
+  }
+  for (let index = 0; index < 16800; index++) {
+    const id = `retired-${index}`
+    f.sessions.set(id, { id, title: "Retiring", location })
+    f.route(id)
+    await f.flush()
+    f.emit("session.deleted", { sessionID: id })
+    await f.flush()
+    if (index % 300 === 299 && index < 16500) {
+      late.resolve()
+      await tick()
+      late = deferred<void>()
+    }
+  }
+  assert.equal(entered.size, 16800, "lifetime churn past the physical capacity never skips a tracked root")
+  f.route("unvisited")
+  await f.flush()
+  const question = form("latest-question", "unvisited")
+  f.forms.set("unvisited", [question])
+  f.emit("form.created", { form: question })
+  await f.flush()
+  assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["question", "unvisited"]])
+})
+
+test("a busy retired form refresher is disposed at physical settlement without restarting its queued refresh", async t => {
+  const f = fixture(), late = deferred<void>()
+  t.after(async () => { late.resolve(); await f.life.stop() })
+  await f.flush()
+  const dispose = PendingRefresh.prototype.dispose
+  let disposed = 0
+  t.mock.method(PendingRefresh.prototype, "dispose", function(this: PendingRefresh) {
+    disposed++
+    return dispose.call(this)
+  })
+  f.hooks.form = async id => { if (id === "child") await late.promise }
+  await f.flush()
+  await f.flush()
+  f.route("unvisited")
+  f.emit("session.deleted", { sessionID: "root" })
+  await f.flush()
+  assert.equal(disposed, 0, "physical ownership survives pruning")
+  const syncs = f.syncs.filter(value => value === "session:root").length
+  late.resolve()
+  await tick()
+  assert.equal(disposed, 1, "settlement retires the owner without another permission refresh")
+  assert.equal(f.syncs.filter(value => value === "session:root").length, syncs, "a queued refresh cannot restart the retired root")
+})
 
 test("fallback completion reads shells at fresh family locations without companion membership", async t => {
   const f = fixture(); t.after(() => f.life.stop())
@@ -211,7 +367,7 @@ test("notification-only fallback retires inactive visits without losing a live r
 
 for (const soundOnly of [false, true]) {
   test(`delivered ${soundOnly ? "sound-only" : "banner"} question stays silent after unrelated shell activity with reminders disabled`, async t => {
-    const f = fixture("configuration", [], undefined, { notifySound: soundOnly,
+    const f = fixture("configuration", [], { notifySound: soundOnly,
       notifications: { question: { banner: !soundOnly, sound: soundOnly } } })
     t.after(() => f.life.stop())
     await f.flush()
