@@ -352,12 +352,8 @@ export class HostNotifications {
   private formsHealthy(root: string) {
     return this.clock.now() < (this.formHealth.get(root) ?? -Infinity)
   }
-  /** Live roots, unresolved visits and births. The runtime refreshes all tracked
-   * sessions, including idle visits, with independent permission and form health. */
-  activeSessions(): ReadonlySet<string> {
-    return new Set([...[...this.roots.keys()].filter(root => { try { return this.live(root) } catch { return true } }),
-      ...this.visits.keys(), ...[...this.permissions.values(), ...this.forms.values()].map(birth => birth.sessionID)])
-  }
+  /** Roots, unresolved visits and births. The runtime refreshes all of them, including
+   * idle visits, with independent permission and form health. */
   trackedSessions(): ReadonlySet<string> {
     return new Set([...this.roots.keys(), ...this.visits.keys(),
       ...[...this.permissions.values(), ...this.forms.values()].map(birth => birth.sessionID)])
