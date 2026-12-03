@@ -64,7 +64,7 @@ async function fixture(stage: "invocation" | "evidence", synchronize = false) {
       }
     },
   })
-  const client = (id: number) => ({
+  const client = (_id: number) => ({
     permission: { get: async ({ requestID }: { requestID: string }) => requests.find(request => request.id === requestID) },
     session: { get: async () => ({ id: "session", projectID: project.id, location }), message: { get: async ({ messageID }: { messageID: string }) => {
       if (synchronize) { messages++; if (messages === 4) releaseMessages(); await messageBarrier }

@@ -9,7 +9,7 @@ import { withDeadline } from "./deadline.js"
 import { readPrivateRecord } from "./private-record.js"
 
 /** Keys that belong to the viewer section. The server section rejects them. */
-export const tuiPolicyKeys = ["notify", "notifySound", "notificationSoundDirectory", "staleReminderSeconds", "notifications"] as const
+const tuiPolicyKeys = ["notify", "notifySound", "notificationSoundDirectory", "staleReminderSeconds", "notifications"] as const
 const MAX_POLICY_BYTES = 1024 * 1024
 const PROMPT_LOAD_MS = 5000
 

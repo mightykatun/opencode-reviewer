@@ -1,5 +1,5 @@
 /** The one endpoint with OpenRouter request and accounting conventions. Exact match only. */
-export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 /** Reasoning effort levels accepted by the configuration. Providers decide which they support. */
 export const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const

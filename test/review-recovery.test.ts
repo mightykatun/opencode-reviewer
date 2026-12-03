@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setImmediate as tick } from "node:timers/promises"
 import type { OpenCodeClient } from "@opencode/client"
-import { Controller, visibleReview } from "../src/controller.js"
+import { Controller } from "../src/controller.js"
 import { evaluateHostReview } from "../src/host-evaluate.js"
 import { collectHostOperation } from "../src/host-evidence.js"
 import { FileAccess } from "../src/file-access.js"
@@ -150,7 +150,7 @@ test("an operational evidence error is visible without review or approval, inclu
     await tick(); await tick()
     assert.equal(controller.views[0]?.status, "unidentified")
     assert.match(controller.views[0]!.error!, /Registered invocation project metadata unavailable or ambiguous/)
-    assert.equal(visibleReview(controller.views, "root", id => ({ id }), () => "permission")?.request.id, "permission")
+    assert.deepEqual(controller.pendingViews.map(view => view.request.id), ["permission"])
     assert.equal(f.posts.length, 0)
     controller.modeChanged("root")
     f.state.registry = true

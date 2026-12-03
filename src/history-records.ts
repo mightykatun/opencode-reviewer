@@ -92,7 +92,7 @@ function text(v: unknown, max = HISTORY_TEXT_BYTES): asserts v is string {
   requireValue(typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v) <= max && !v.includes("\0"))
 }
 function timestamp(v: unknown) { requireValue(count(v) && v <= 8.64e15) }
-export function validateScope(c: HistoryScope): void {
+function validateScope(c: HistoryScope): void {
   text(c.root); text(c.session)
 }
 export function validateReview(c: HistoryReview): void {
@@ -128,7 +128,7 @@ export function validatePayload(v: HistoryPayload): HistoryPayload {
   return v
 }
 /** Fixed shallow shapes bound decoding work and reject accidental evidence/credential fields. */
-export function validateEvent(e: HistoryEvent): HistoryEvent {
+function validateEvent(e: HistoryEvent): HistoryEvent {
   const extra: Record<HistoryEvent["type"], string[]> = {
     attemptDispatched: ["attempt", "retry"], attemptFinalized: ["attempt", "usage", "reportedModel"],
     toolDispatched: ["call", "tool"],

@@ -70,7 +70,6 @@ export class HistoryStore {
   private closing = false
   private stopped = false
   private blocked = false
-  private writeFailed = false
   private preferRead = false
   private cleanupEnabled = false
   private cleanupDue = 0
@@ -177,7 +176,7 @@ export class HistoryStore {
         await worker.call({ type: "apply", writer: this.writer, sequence: item.sequence, event: item.event })
         if (this.stopped) return
         if (this.cleanupEnabled) this.cleanupNeeded = true
-        this.queue.shift(); this.bytes -= item.bytes; this.retryAt = 0; this.writeFailed = false; this.preferRead = true; this.notify(this.commits)
+        this.queue.shift(); this.bytes -= item.bytes; this.retryAt = 0; this.preferRead = true; this.notify(this.commits)
       }
     } catch (error) {
       // Another connection's commit or checkpoint briefly held the lock while
@@ -187,7 +186,6 @@ export class HistoryStore {
       else if (cleanup) this.cleanupNeeded = true // Cleanup failure cannot poison event replay/accounting.
       else if (read) read.reject(error as Error)
       else {
-        this.writeFailed = true
         // Invalid transactions retain their admitted FIFO. They cannot be skipped without
         // changing replay semantics; reject further admissions and expose the failure.
         // Opening has not attempted an admitted transaction, even if path/schema

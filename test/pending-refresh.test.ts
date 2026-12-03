@@ -4,7 +4,7 @@ import { monotonicTimers } from "./reviewer-clock.js"
 import { setImmediate as settle } from "node:timers/promises"
 import type { HostRequest } from "../src/host-types.js"
 import { PendingRefresh } from "../src/pending-refresh.js"
-import { Controller, visibleReview } from "../src/controller.js"
+import { Controller } from "../src/controller.js"
 import { SessionModes } from "../src/session-mode.js"
 import { SessionAncestry } from "../src/session-ancestry.js"
 
@@ -132,7 +132,8 @@ for (const event of ["ask", "reply", "delete", "mode"] as const) test(`${event} 
   await operation
   assert.deepEqual(controller.views, current)
   assert.equal(evaluations, 1)
-  if (event === "ask" || event === "mode") assert.equal(visibleReview(controller.views, "root", (id) => ({ id })), undefined)
+  if (event === "ask") assert.deepEqual(controller.views.map(view => [view.request.id, view.status]), [["b", "complete"], ["a", "unrelated"]])
+  if (event === "mode") assert.deepEqual(controller.views.map(view => [view.request.id, view.status]), [["b", "suspended"]])
 })
 
 test("queued mode refresh takes a post-switch revision and recovers only the fresh pending request", async (t) => {

@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as settle } from "node:timers/promises"
-import { Controller, displayText, visibleReview, type ControllerOptions, type ReviewLifecycleFact } from "../src/controller.js"
+import { Controller, displayText, type ControllerOptions, type ReviewLifecycleFact } from "../src/controller.js"
 import type { HostRequest } from "../src/host-types.js"
 import type { ReviewProgress, ReviewResult, ReviewTiming } from "../src/types.js"
 import { SessionModes } from "../src/session-mode.js"
@@ -12,7 +12,6 @@ const request = (id: string, sessionID = "root", action = "shell"): HostRequest 
   resources: [id], source: { assistantID: "assistant", id: "shared-call" } })
 const safe: ReviewResult = { safe: true, desc: "Counts fruit." }
 const options: ControllerOptions = { candidate: () => true, nativeFront: (_root, pending) => pending[0]?.id }
-const session = (id: string) => ({ id })
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
@@ -158,8 +157,9 @@ for (const identified of [false, true]) test(`${identified ? "identified" : "uni
   assert.equal(controller.views[0]?.status, identified ? "unavailable" : "unidentified")
   assert.equal(controller.views[0]?.assessment, undefined)
   const before = controller.views[0]; identify(); assert.equal(controller.views[0], before)
-  assert.equal(visibleReview(controller.views, "root", session, options.nativeFront)?.request.id, "first")
-  controller.replied("first"); assert.equal(visibleReview(controller.views, "root", session, options.nativeFront)?.request.id, "later")
+  assert.deepEqual(controller.pendingViews.map(view => view.request.id), ["first", "later"])
+  controller.replied("first")
+  assert.deepEqual(controller.views.map(view => [view.request.id, view.status]), [["later", "complete"]])
 })
 
 test("disabled kinds never evaluate but remain native blockers", async t => {
@@ -167,8 +167,10 @@ test("disabled kinds never evaluate but remain native blockers", async t => {
   const controller = new Controller(async req => { evaluated.push(req.id); return safe }, () => {}, {
     ...options, candidate: req => req.action === "shell" })
   t.after(() => controller.dispose()); controller.asked(request("read", "root", "read")); controller.asked(request("shell")); await settle()
-  assert.deepEqual(evaluated, ["shell"]); assert.equal(visibleReview(controller.views, "root", session, options.nativeFront), undefined)
-  controller.replied("read"); assert.equal(visibleReview(controller.views, "root", session, options.nativeFront)?.request.id, "shell")
+  assert.deepEqual(evaluated, ["shell"])
+  assert.deepEqual(controller.pendingViews.map(view => [view.request.id, view.status]), [["read", "unrelated"], ["shell", "complete"]])
+  controller.replied("read")
+  assert.deepEqual(controller.views.map(view => [view.request.id, view.status]), [["shell", "complete"]])
 })
 
 test("terminal controls and bidi text cannot manipulate displayed ratings", () => {

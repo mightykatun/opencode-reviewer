@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test, type TestContext } from "node:test"
 import { setImmediate as settle } from "node:timers/promises"
 import type { HostRequest } from "../src/host-types.js"
-import { Controller, visibleReview, type ControllerOptions } from "../src/controller.js"
+import { Controller, type ControllerOptions } from "../src/controller.js"
 import type { ReviewProgress, ReviewResult } from "../src/types.js"
 import { ownedReview } from "../src/review-admission.js"
 
@@ -224,7 +224,8 @@ test("disabled kinds remain native blockers after all admitted reviews complete"
   for (let i = 0; i < 8; i++) { f.finish(i); await settle() }
   assert.equal(f.workers.length, 8)
   assert.equal(f.controller.views[0]?.status, "unrelated")
-  assert.equal(visibleReview(f.controller.views, "root", id => ({ id })), undefined)
+  assert.deepEqual(f.controller.pendingViews.map(view => [view.request.id, view.status]),
+    requests.map((req, index) => [req.id, index === 0 ? "unrelated" : "complete"]))
   f.controller.refreshApprovalEligibility(); await f.controller.approveNow(id(0))
   assert.equal(writes, 0)
   requests.shift(); f.controller.replied("0-blocker")

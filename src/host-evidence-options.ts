@@ -2,13 +2,6 @@ import { boundedHostJSON } from "./host-request.js"
 import type { HostEvidenceOptions } from "./host-evidence.js"
 
 const switches = ["reviewBash", "reviewEdits", "reviewExternalDirectories", "reviewSkills", "reviewTools"] as const
-export const evidenceOptionsSchema = {
-  type: "object", properties: {
-    ...Object.fromEntries(switches.map(key => [key, { type: "boolean" }])),
-    maxFiles: { type: "integer", minimum: 1, maximum: 1000 },
-    maxEvidenceBytes: { type: "integer", minimum: 1, maximum: 16 * 1024 * 1024 },
-  }, required: [...switches, "maxFiles", "maxEvidenceBytes"], additionalProperties: false,
-} as const
 
 /** This boundary accepts collection limits, never paths or caller-supplied tool arguments. */
 export function readHostEvidenceOptions(raw: unknown): HostEvidenceOptions | undefined {

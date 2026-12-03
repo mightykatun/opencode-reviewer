@@ -1016,22 +1016,3 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     this.steered.clear()
   }
 }
-
-/** Select the conversation queue using actual native family ownership. */
-export function visibleReview<R extends RequestIdentity = HostRequest>(
-  views: readonly View<R>[],
-  sessionID: string | undefined,
-  getSession: (id: string) => { id: string; parentID?: string } | undefined,
-  priority?: NativeFront<R>,
-): View<R> | undefined {
-  sessionID = conversationRoot(sessionID, getSession)
-  if (!sessionID) return
-  if (priority) {
-    const pending = views.filter(view => !view.resolved)
-    let id: string | undefined
-    try { id = priority(sessionID, pending.map(view => view.request)) } catch { return }
-    const retained = views.find(view => view.retained && conversationRoot(view.request.sessionID, getSession) === sessionID)
-    const first = pending.find(view => view.request.id === id)
-    return retained ?? (first && first.status !== "unrelated" && first.status !== "identifying" && first.status !== "suspended" ? first : undefined)
-  }
-}

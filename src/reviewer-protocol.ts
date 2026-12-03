@@ -1,7 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
 /** Proof that an HTTP endpoint dispatches to this exact plugin instance. */
-export const identitySchema = {
+const identitySchema = {
   type: "object",
   properties: { nonce: { type: "string", format: "uuid" }, pid: { type: "integer", minimum: 1 } },
   required: ["nonce", "pid"], additionalProperties: false,

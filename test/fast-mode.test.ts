@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test, type TestContext } from "node:test"
 import { setImmediate as settle } from "node:timers/promises"
 import { DatabaseSync } from "node:sqlite"
-import { Controller, visibleReview, type ApprovalFact, type View } from "../src/controller.js"
+import { Controller, type ApprovalFact, type View } from "../src/controller.js"
 import type { HostRequest } from "../src/host-types.js"
 import { parseConfig } from "../src/config.js"
 import { HistoryCoordinator } from "../src/history-coordinator.js"
@@ -99,7 +99,10 @@ test("fast Safe dispatches without countdown, retains across resolution, and sav
 test("retained report stays displayed but never gates next native approval or notification order", async t => {
   const f = await fixture(t); f.rate(); await settle(); f.resolved(); f.writes[0]!.ack.resolve(); await settle()
   await f.ask(request("b")); f.rate(true, "b"); await settle(); assert.equal(f.writes.length, 2)
-  assert.equal(visibleReview(f.controller.views, "root", id => ({ id }), () => "b")?.request.id, "a")
+  const retained = f.controller.retained("root", { session: "root", permission: "a" })
+  assert.equal(retained?.request.id, "a")
+  assert.equal(retained?.retained, true)
+  assert.equal(retained?.resolved, true)
   assert.deepEqual(f.controller.pendingViews.map(v => v.request.id), ["b"])
   f.resolved("b"); f.writes[1]!.ack.resolve(); f.workers.get("b")!.finish(); f.workers.get("a")!.finish(); await settle()
   assert.equal(f.saved().total, 2)

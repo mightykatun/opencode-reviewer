@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setImmediate as settle } from "node:timers/promises"
 import type { OpenCodeClient } from "@opencode/client"
-import { Controller, visibleReview } from "../src/controller.js"
+import { Controller } from "../src/controller.js"
 import { evaluateHostReview } from "../src/host-evaluate.js"
 import { readPendingInventory, snapshotRequest } from "../src/host-request.js"
 import { hostPermissionTransport } from "../src/host-permissions.js"
@@ -33,7 +33,7 @@ test("missing mandatory evidence remains visible and manual while its native per
   for (let turn = 0; turn < 5; turn++) { controller.reconcile([snapshot.request], controller.revision); await settle() }
   assert.equal(reads, 1, "Unknown linkage must not cause speculative evidence retries")
   assert.equal(posts, 0)
-  assert.equal(visibleReview(controller.views, "root", id => ({ id }), () => "root")?.status, "unidentified")
+  assert.deepEqual(controller.pendingViews.map(view => [view.request.id, view.status]), [["root", "unidentified"]])
   assert.equal(controller.views[0]?.assessment, undefined)
 })
 

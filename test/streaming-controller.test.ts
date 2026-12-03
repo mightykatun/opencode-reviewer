@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as settle } from "node:timers/promises"
 import type { HostRequest } from "../src/host-types.js"
-import { Controller, displayText, visibleReview, type ApprovalClock } from "../src/controller.js"
+import { Controller, displayText, type ApprovalClock } from "../src/controller.js"
 import type { ReviewProgress, ReviewResult } from "../src/types.js"
 import { SessionModes } from "../src/session-mode.js"
 import { SessionAncestry } from "../src/session-ancestry.js"
@@ -159,7 +159,8 @@ for (const action of ["reply", "delete", "dispose", "disable"] as const) test(`$
   await settle()
   assert.equal(f.counts().publications, before)
   assert.equal(f.clock.jobs.size, 0)
-  assert.equal(visibleReview(f.controller.views, "root", (id) => ({ id })), undefined)
+  if (action === "disable") assert.deepEqual(f.controller.views, [{ request, status: "suspended" }])
+  else assert.deepEqual(f.controller.views, [])
   await f.dispose()
 })
 
