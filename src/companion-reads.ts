@@ -9,25 +9,24 @@ import { readHostInvocation, sameRequest, serverRequestJSON, snapshotRequest } f
 import { bindTransportOwnership, TransportOwnership } from "./transport-ownership.js"
 import { withDeadline } from "./deadline.js"
 import { FileAccess, fileFailure, type FileIO } from "./file-access.js"
-import { collectHostOperation } from "./host-evidence.js"
-import { readHostEvidenceOptions } from "./host-evidence-options.js"
+import { collectHostOperation, type HostEvidenceOptions, type HostOperationResult } from "./host-evidence.js"
+import type { HostRequestSnapshot, HostInvocation } from "./host-types.js"
 import { codeModeToolAction } from "./host-tool-kind.js"
 import { runRetrievalTool, type RetrievalCall } from "./retrieval-tools.js"
 
 export interface CompanionQuery { sessionID: string; requestID: string }
 export interface CompanionRetrieveQuery extends CompanionQuery { base: string; call: RetrievalCall; timeoutMs: number; maxBytes: number }
-export interface CompanionCollection { options: unknown; timeoutMs: number }
+export interface CompanionCollection { options: HostEvidenceOptions; timeoutMs: number }
+export interface CompanionRead { snapshot: HostRequestSnapshot; invocation: HostInvocation; result?: HostOperationResult }
 /** Explicit pre-admission refusal: no physical work started. */
 export class CompanionBusyError extends Error {}
 
-/** The location's exact evidence source: live invocation captures plus scoped
- * server reads. One instance per plugin generation. The RPC companion and the
- * in-process server engine both call these functions. */
+/** The server engine's live invocation captures and scoped host reads. */
 export interface CompanionServer {
   readonly handshake: CompanionHandshake
   readonly captures: InvocationCapture
   /** Pending permission bound to its captured invocation, optionally with collected operation evidence. */
-  read(query: CompanionQuery, signal: AbortSignal, collection?: CompanionCollection): Promise<unknown>
+  read(query: CompanionQuery, signal: AbortSignal, collection?: CompanionCollection): Promise<CompanionRead | null>
   /** Model-chosen read-only filesystem operation within the scope. */
   retrieve(query: CompanionRetrieveQuery, signal: AbortSignal): Promise<unknown>
 }
@@ -51,10 +50,9 @@ export async function createCompanionServer(context: Plugin.Context, lifecycle: 
   const after = await context.tool.hook("execute.after", event => { captures.after(event) })
   lifecycle.addCleanup(() => after.dispose())
   lifecycle.signal.throwIfAborted()
-  const read = async (query: CompanionQuery, callSignal: AbortSignal, collection?: CompanionCollection): Promise<unknown> => {
+  const read: CompanionServer["read"] = async ({ sessionID, requestID }, callSignal, collection) => {
     if (lifecycle.signal.aborted || callSignal.aborted) return null
-    const collectOptions = collection && readHostEvidenceOptions(collection.options)
-    if (collection && (!collectOptions || !Number.isFinite(collection.timeoutMs) || collection.timeoutMs <= 0 || collection.timeoutMs > 5000)) return null
+    if (collection && (!Number.isFinite(collection.timeoutMs) || collection.timeoutMs <= 0 || collection.timeoutMs > 5000)) return null
     if (activeReads >= 2) throw new CompanionBusyError("Reviewer companion read capacity occupied")
     activeReads++
     const ownership = new TransportOwnership(reads)
@@ -62,11 +60,11 @@ export async function createCompanionServer(context: Plugin.Context, lifecycle: 
     bindTransportOwnership(signal, ownership)
     try {
       return await withDeadline(signal, collection?.timeoutMs ?? 5000, async signal => {
-        const options = { signal }, ids = { sessionID: query.sessionID, requestID: query.requestID }
+        const options = { signal }, ids = { sessionID, requestID }
         const scope = { location, epoch: handshake.epoch }
-        const first = serverRequestJSON(await ownership.track(context.permission.get(ids, options)))
+        const raw = await ownership.track(context.permission.get(ids, options))
         signal.throwIfAborted()
-        const snapshot = snapshotRequest(first, scope)
+        const snapshot = snapshotRequest(serverRequestJSON(raw), scope)
         const source = snapshot?.request.source
         if (!snapshot || !source || snapshot.request.id !== ids.requestID || snapshot.request.sessionID !== ids.sessionID) return null
         const nested = codeModeToolAction(snapshot.request.action) ? captures.readCodeMode(ids.sessionID, source.assistantID, source.id) : undefined
@@ -78,7 +76,7 @@ export async function createCompanionServer(context: Plugin.Context, lifecycle: 
         const session = await ownership.track(context.session.get({ sessionID: ids.sessionID }, options))
         signal.throwIfAborted()
         if (session.id !== ids.sessionID || session.location.directory !== location.directory) return null
-        const result = collectOptions ? await collectHostOperation({ snapshot, invocation }, collectOptions, signal, files,
+        const result = collection ? await collectHostOperation({ snapshot, invocation }, collection.options, signal, files,
           signal => ownership.track(context.skill.list({ location }, { signal })),
           async signal => {
             signal.throwIfAborted()
@@ -98,7 +96,7 @@ export async function createCompanionServer(context: Plugin.Context, lifecycle: 
         }
         // The consumer binds the exact durable direct/outer item and inputs. Code Mode
         // candidates remain observations, never a selected inner-call identity.
-        return { request: first, invocation, ...(result ? { result } : {}) }
+        return { snapshot, invocation, result }
       }, "Invocation evidence lookup")
     } catch { return null }
     finally {

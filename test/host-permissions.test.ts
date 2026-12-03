@@ -54,7 +54,7 @@ function fixture() {
     },
   }
   return {
-    state, transport: hostPermissionTransport(client as unknown as OpenCodeClient, scope, rpcTestAccess(client, scope)),
+    state, transport: hostPermissionTransport(client as unknown as OpenCodeClient, scope, rpcTestAccess(client, scope, () => state.epoch)),
     add(request: ReturnType<typeof raw>) {
       state.request = request
       state.pending.set(key(request.sessionID, request.id), request)

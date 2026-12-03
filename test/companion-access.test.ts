@@ -30,14 +30,15 @@ for (const outcome of ["released", "aborted", "expired"] as const) test(`a third
   const server = await createCompanionServer(context, life)
   server.captures.before({ sessionID: "session", messageID: "assistant", id: "call", tool: "shell", input: { command: "pwd" } })
   const access = directCompanionAccess(server)
-  const first = access.invocation("session", "first", life.signal)
-  const second = access.invocation("session", "second", life.signal)
+  const query = (requestID: string) => ({ sessionID: "session", requestID })
+  const first = access.read(query("first"), life.signal)
+  const second = access.read(query("second"), life.signal)
   try {
     await settle()
     assert.deepEqual(reads, ["first", "second"])
     const parent = new AbortController()
-    const third = outcome === "released" ? access.invocation("session", "third", parent.signal)
-      : access.evidence("session", "third", collection, outcome === "expired" ? 75 : 5000, parent.signal)
+    const third = access.read(query("third"), parent.signal, outcome === "released" ? undefined
+      : { options: collection, timeoutMs: outcome === "expired" ? 75 : 5000 })
     if (outcome === "released") {
       await settle()
       assert.deepEqual(reads, ["first", "second"])

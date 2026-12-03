@@ -2,7 +2,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { boundedCopy } from "../src/tool-evidence.js"
 import type { PermissionRequest } from "@opencode/client"
-import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, readHostEnvelope, readHostInvocation, readHostRequest, readHostScope, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON, hostRequestWire } from "../src/host-request.js"
+import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, readHostInvocation, readHostRequest, readHostScope, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON, hostRequestWire } from "../src/host-request.js"
+import { readHostEnvelope } from "./companion-rpc-access.js"
 
 const at = () => ({ location: { directory: "/project/A", workspaceID: "workspace-A" }, epoch: "connection-A" })
 

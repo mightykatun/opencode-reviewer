@@ -2,11 +2,13 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
-import { CompanionBusyError, createCompanionServer } from "../src/companion-reads.js"
+import { CompanionBusyError, createCompanionServer, type CompanionCollection, type CompanionRead } from "../src/companion-reads.js"
 import { directCompanionAccess, type CompanionAccess } from "../src/companion-access.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { readHostEvidence } from "../src/host-evidence-reader.js"
-import { readHostEvidenceOptions } from "../src/host-evidence-options.js"
+import { hostOperationJSONBytes, hostRequestWire, snapshotRequest } from "../src/host-request.js"
+import { readFixtureCapture } from "./companion-rpc-access.js"
+import { parseConfig } from "../src/config.js"
 import type { HostEvidenceOptions } from "../src/host-evidence.js"
 import type { FileIO } from "../src/file-access.js"
 import { TransportOwnership, bindTransportOwnership } from "../src/transport-ownership.js"
@@ -24,7 +26,7 @@ async function fixture(pending = request, proposed: Record<string, string> = inp
   const lifecycle = new PluginLifecycle(), hooks = new Map<string, (event: any) => void>()
   const reads: string[] = [], queries: any[] = [], calls: string[] = []
   const state = { current: structuredClone(pending), directory: location.directory, changeAfterCollection: false,
-    epoch: "", durable: { id: "assistant", type: "assistant", content: [
+    durable: { id: "assistant", type: "assistant", content: [
       { id: "call", type: "tool", name: tool, state: { status: "running", input: proposed } },
     ] } }
   const server = {
@@ -40,21 +42,15 @@ async function fixture(pending = request, proposed: Record<string, string> = inp
   }, open: async (path: string) => { reads.push(path); throw Error("Targets unavailable") } } as unknown as FileIO
   const companion = await createCompanionServer(server, lifecycle, io)
   const { handshake } = companion
-  state.epoch = handshake.epoch
   hooks.get("execute.before")!({ sessionID: "session", messageID: "assistant", id: "call", tool, input: proposed })
   const direct = directCompanionAccess(companion)
   const access: CompanionAccess = { ...direct,
-    epoch: async () => { calls.push("epoch"); return state.epoch },
-    invocation: async (...args) => {
-      calls.push("capture")
-      return direct.invocation(...args)
-    },
-    evidence: async (...args) => {
-      calls.push("evidence")
-      const [sessionID, requestID, options, timeoutMs] = args
-      queries.push({ sessionID, requestID, options, timeoutMs })
-      const value = await direct.evidence(...args)
-      if (state.changeAfterCollection) state.current.resources = ["other.txt"]
+    get epoch() { calls.push("epoch"); return direct.epoch },
+    read: async (ids, signal, collection) => {
+      calls.push(collection ? "evidence" : "capture")
+      if (collection) queries.push({ ...ids, ...collection })
+      const value = await direct.read(ids, signal, collection)
+      if (collection && state.changeAfterCollection) state.current.resources = ["other.txt"]
       return value
     },
   }
@@ -67,13 +63,24 @@ async function fixture(pending = request, proposed: Record<string, string> = inp
     } },
     permission: { get: async () => { calls.push("permission"); return state.current } },
   }
-  return { lifecycle, companion, access, client: client as unknown as OpenCodeClient, raw: client, queries, state, reads, calls, scope: { epoch: handshake.epoch, location } }
+  const snapshot = snapshotRequest(pending, { epoch: handshake.epoch, location })!
+  return { lifecycle, companion, access, client: client as unknown as OpenCodeClient, raw: client, queries, state, reads, calls, snapshot }
+}
+
+function afterCollection(access: CompanionAccess,
+  transform: (value: CompanionRead, collection: CompanionCollection, signal: AbortSignal) => CompanionRead | null) {
+  const read = access.read
+  access.read = async (ids, signal, collection) => {
+    const value = await read(ids, signal, collection)
+    return value && collection ? transform(value, collection, signal) : value
+  }
 }
 
 test("in-process evidence receives only owned identity and collection options, then evaluation attaches root intent", async () => {
   const f = await fixture()
   try {
-    const value = await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access)
+    const config = parseConfig({ baseURL: "http://fixture.invalid", model: "judge", apiKey: "server-only", ...options })
+    const value = await readHostEvidence(f.client, f.snapshot, config, new AbortController().signal, f.access)
     assert.equal(value?.result.status, "ready")
     assert.ok(value?.result.status === "ready" && value.result.evidence.kind === "edit")
     assert.equal(value.result.evidence.changes[0]?.patch, request.metadata.files[0]!.patch)
@@ -82,6 +89,7 @@ test("in-process evidence receives only owned identity and collection options, t
     assert.deepEqual(Object.keys(f.queries[0]).sort(), ["options", "requestID", "sessionID", "timeoutMs"])
     assert.ok(f.queries[0].timeoutMs > 0 && f.queries[0].timeoutMs <= 5000)
     assert.deepEqual(f.queries[0].options, options)
+    assert.ok(Object.isFrozen(f.queries[0].options))
     assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission", "epoch"])
   } finally { await f.lifecycle.stop() }
 })
@@ -91,7 +99,7 @@ test("unbound or ambiguous durable calls dispatch no evidence collection or file
   // Prove this fixture really performs server filesystem work when binding succeeds.
   const bound = await fixture(shell, proposed, "shell")
   try {
-    assert.equal((await readHostEvidence(bound.client, bound.scope, shell, options, new AbortController().signal, bound.access))?.result.status, "ready")
+    assert.equal((await readHostEvidence(bound.client, bound.snapshot, options, new AbortController().signal, bound.access))?.result.status, "ready")
     assert.ok(bound.reads.length > 0)
     assert.deepEqual(bound.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission", "epoch"])
   } finally { await bound.lifecycle.stop() }
@@ -109,34 +117,36 @@ test("unbound or ambiguous durable calls dispatch no evidence collection or file
       if (change === "name") entry.name = "custom_shell"
       if (change === "status") entry.state.status = "completed"
       if (change === "message") f.state.durable.id = "other-assistant"
-      assert.equal(await readHostEvidence(f.client, f.scope, shell, options, new AbortController().signal, f.access), undefined, change)
+      assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined, change)
       assert.deepEqual(f.calls, ["capture", "message"], change)
       assert.deepEqual(f.queries, [], change)
       assert.deepEqual(f.reads, [], change)
     } finally { await f.lifecycle.stop() }
   }
+  const differentSession = await fixture(shell, proposed, "shell")
+  try {
+    const get = differentSession.raw.session.get
+    differentSession.raw.session.get = async (...args) => ({ ...await get(...args), id: "other" })
+    await assert.rejects(readHostEvidence(differentSession.client, differentSession.snapshot, options,
+      differentSession.lifecycle.signal, differentSession.access), /session unavailable or mismatched/)
+    assert.deepEqual(differentSession.queries, [])
+    assert.deepEqual(differentSession.reads, [])
+  } finally { await differentSession.lifecycle.stop() }
 })
 
 test("full evidence transaction shares one outer signal and budget across capture, collection and finalization", async () => {
   const f = await fixture(), signals: AbortSignal[] = []
   try {
-    const methods = { ...f.access }, permission = f.raw.permission.get
-    Object.assign(f.access, {
-      invocation: async (...args: Parameters<typeof methods.invocation>) => {
-        signals.push(args[2])
-        return methods.invocation(...args)
-      },
-      evidence: async (...args: Parameters<typeof methods.evidence>) => {
-        signals.push(args[4])
-        return methods.evidence(...args)
-      },
-      epoch: async (signal: AbortSignal) => { signals.push(signal); return methods.epoch(signal) },
-    })
+    const read = f.access.read, permission = f.raw.permission.get
+    f.access.read = (...args) => {
+      signals.push(args[1])
+      return read(...args)
+    }
     f.raw.permission.get = async (...args: any[]) => { signals.push(args[1].signal); return permission() }
     await withDeadline(new AbortController().signal, 1000, async signal => {
-      assert.equal((await readHostEvidence(f.client, f.scope, request, options, signal, f.access))?.result.status, "ready")
+      assert.equal((await readHostEvidence(f.client, f.snapshot, options, signal, f.access))?.result.status, "ready")
     })
-    assert.equal(signals.length, 4)
+    assert.equal(signals.length, 3)
     assert.ok(signals.every(signal => signal === signals[0]))
     assert.ok(f.queries[0].timeoutMs > 0 && f.queries[0].timeoutMs <= 1000, "Collection must inherit the original enclosing deadline")
     assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission", "epoch"])
@@ -146,12 +156,12 @@ test("full evidence transaction shares one outer signal and budget across captur
 test("disabled edits bypass evidence work and pending mutation after collection invalidates returned evidence", async () => {
   const f = await fixture()
   try {
-    const value = await readHostEvidence(f.client, f.scope, request, { ...options, reviewEdits: false }, new AbortController().signal, f.access)
+    const value = await readHostEvidence(f.client, f.snapshot, { ...options, reviewEdits: false }, new AbortController().signal, f.access)
     assert.equal(value?.result.status, "disabled")
     assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission", "epoch"])
     f.calls.length = 0
     f.state.changeAfterCollection = true
-    assert.equal(await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access), undefined)
+    assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined)
     assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission"])
     assert.deepEqual(f.reads, [])
   } finally { await f.lifecycle.stop() }
@@ -161,35 +171,36 @@ test("returned evidence cannot change mandatory source/targets or substitute a r
   for (const change of ["input", "request", "source", "project", "epoch", "location", "scope", "context", "patch-target"] as const) {
     const f = await fixture()
     try {
-      const evidence = f.access.evidence
-      f.access.evidence = async (...args) => {
-        const result = structuredClone(await evidence(...args)) as any
-        assert.equal(result.result.status, "ready")
-        if (change === "input") result.invocation.input.path = "other.txt"
-        if (change === "request") result.request.resources = ["other.txt"]
-        if (change === "source") result.request.source.id = "other-call"
-        if (change === "project") result.invocation.project.id = "other-project"
-        if (change === "epoch") result.invocation.epoch = "20000000-1000-4000-8000-100000000000"
-        if (change === "location") result.invocation.location.directory = "/other-project"
-        if (change === "scope") result.result.evidence.location.directory = "/terminal-local"
-        if (change === "context") result.result.evidence.userPrompt = "Fabricated root intent"
-        if (change === "patch-target") result.result.evidence.changes[0].file = "other.txt"
-        return result
-      }
-      assert.equal(await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access), undefined, change)
+      afterCollection(f.access, collected => {
+        const { snapshot } = collected, result = structuredClone(collected.result) as any, invocation = structuredClone(collected.invocation) as any
+        assert.equal(result.status, "ready")
+        if (change === "input") invocation.input.path = "other.txt"
+        if (change === "request" || change === "source") {
+          const changed = change === "request" ? { ...request, resources: ["other.txt"] } : { ...request, source: { ...source, id: "other-call" } }
+          return { ...collected, snapshot: snapshotRequest(changed, snapshot.scope)! }
+        }
+        if (change === "project") invocation.project.id = "other-project"
+        if (change === "epoch") invocation.epoch = "20000000-1000-4000-8000-100000000000"
+        if (change === "location") invocation.location.directory = "/other-project"
+        if (change === "scope") result.evidence.location.directory = "/terminal-local"
+        if (change === "context") result.evidence.userPrompt = "Fabricated root intent"
+        if (change === "patch-target") result.evidence.changes[0].file = "other.txt"
+        return { snapshot, result, invocation }
+      })
+      assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined, change)
       assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence"], change)
     } finally { await f.lifecycle.stop() }
   }
 })
 
-test("collection options reject unknown paths, overflow, missing switches and getters without invoking them", () => {
-  assert.deepEqual(readHostEvidenceOptions(options), options)
-  for (const value of [{ ...options, path: "/caller-chosen" }, { ...options, maxFiles: 1001 }, { ...options, maxEvidenceBytes: Infinity },
-    { ...options, reviewBash: undefined }, { ...options, includeShellArgumentFiles: false },
-    { ...options, reviewBash: "true" }]) assert.equal(readHostEvidenceOptions(value), undefined)
+test("collection limits and switches come from validated server configuration", () => {
+  const config = { baseURL: "http://fixture.invalid", model: "judge" }
+  for (const value of [{ path: "/caller-chosen" }, { maxFiles: 1001 }, { maxEvidenceBytes: Infinity },
+    { includeShellArgumentFiles: false }, { reviewBash: "true" }]) assert.throws(() => parseConfig({ ...config, ...value }))
+  assert.equal(parseConfig(config).reviewBash, true)
   let read = false
-  const value = Object.defineProperty({ ...options }, "maxFiles", { get() { read = true; return 1 } })
-  assert.equal(readHostEvidenceOptions(value), undefined)
+  const value = Object.defineProperty(config, "path", { enumerable: true, get() { read = true; return "/caller-chosen" } })
+  assert.throws(() => parseConfig(value))
   assert.equal(read, false)
 })
 
@@ -198,7 +209,7 @@ test("large write content and optional preview cross both reads without a shared
   const pending = { ...request, metadata: { files: [{ ...request.metadata.files[0]!, patch }] } }
   const f = await fixture(pending, { ...input, content })
   try {
-    const value = await readHostEvidence(f.client, f.scope, pending, options, new AbortController().signal, f.access)
+    const value = await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access)
     assert.ok(value?.result.status === "ready" && value.result.evidence.kind === "edit")
     assert.equal(value.invocation.input.content, content)
     assert.deepEqual(value.snapshot.request.metadata, pending.metadata)
@@ -214,20 +225,25 @@ test("large write content and optional preview cross both reads without a shared
 test("evidence access admits a separately bounded result larger than 16 MiB without weakening fresh proof", async () => {
   const f = await fixture(), reason = "r".repeat(18 * 1024 * 1024)
   try {
-    const evidence = f.access.evidence
-    f.access.evidence = async (...args) => {
-      const value = await evidence(...args) as any
-      return { ...value, result: { status: "unsupported", reason } }
-    }
-    const value = await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access)
+    afterCollection(f.access, value => ({ ...value, result: { status: "unsupported", reason } }))
+    const value = await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access)
     assert.deepEqual(value?.result, { status: "unsupported", reason })
     assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", "permission", "epoch"])
     f.state.changeAfterCollection = true
-    assert.equal(await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access), undefined)
+    assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined)
   } finally { await f.lifecycle.stop() }
 })
 
-test("evidence access rejects extra fields, accessors, proxies, over-cap components and invalid result framing", async () => {
+test("the production validator rejects an operation result over the operation byte cap before the final permission read", async () => {
+  const f = await fixture()
+  try {
+    afterCollection(f.access, value => ({ ...value, result: { status: "unsupported", reason: "x".repeat(hostOperationJSONBytes) } }))
+    assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined)
+    assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence"])
+  } finally { await f.lifecycle.stop() }
+})
+
+test("the fixture wire adapter rejects extra fields, accessors, proxies, over-cap components and invalid result framing", async () => {
   let accessed = 0
   for (const change of [
     (value: any) => ({ ...value, extra: true }),
@@ -241,9 +257,9 @@ test("evidence access rejects extra fields, accessors, proxies, over-cap compone
   ]) {
     const f = await fixture()
     try {
-      const evidence = f.access.evidence
-      f.access.evidence = async (...args) => change(await evidence(...args))
-      assert.equal(await readHostEvidence(f.client, f.scope, request, options, new AbortController().signal, f.access), undefined)
+      afterCollection(f.access, ({ snapshot, invocation, result }, collection, signal) =>
+        readFixtureCapture(change({ request: hostRequestWire(snapshot), invocation, result }), snapshot.scope, signal, collection))
+      assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined)
       assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence"])
     } finally { await f.lifecycle.stop() }
   }
@@ -254,15 +270,13 @@ test("companion replacement or cancellation after collection prevents final evid
   for (const change of ["epoch", "abort"] as const) {
     const f = await fixture(), abort = new AbortController()
     try {
-      const evidence = f.access.evidence
-      f.access.evidence = async (...args) => {
-        const result = await evidence(...args) as any
-        assert.equal(result.result.status, "ready")
-        if (change === "epoch") f.state.epoch = "20000000-1000-4000-8000-100000000000"
+      afterCollection(f.access, result => {
+        assert.equal(result.result?.status, "ready")
+        if (change === "epoch") f.companion.handshake.epoch = "20000000-1000-4000-8000-100000000000"
         else abort.abort(Error("Stop collected evidence"))
         return result
-      }
-      const reading = readHostEvidence(f.client, f.scope, request, options, abort.signal, f.access)
+      })
+      const reading = readHostEvidence(f.client, f.snapshot, options, abort.signal, f.access)
       if (change === "epoch") assert.equal(await reading, undefined)
       else await assert.rejects(reading, /Stop collected evidence/)
       assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence", ...(change === "epoch" ? ["permission", "epoch"] : [])])
@@ -278,13 +292,13 @@ test("evidence contention regenerates its budget and retains invalid-data and co
         if (!args[2]) return read(...args)
         timeouts.push(args[2].timeoutMs)
         if (timeouts.length === 1) throw new CompanionBusyError("Read capacity occupied")
-        const value = await read(...args) as any
-        if (change === "invalid") return { ...value, request: { ...value.request, resources: ["other.txt"] } }
-        if (change === "epoch") f.state.epoch = "20000000-1000-4000-8000-100000000000"
+        const value = await read(...args)
+        if (change === "invalid" && value) return { ...value, snapshot: snapshotRequest({ ...request, resources: ["other.txt"] }, f.snapshot.scope)! }
+        if (change === "epoch") f.companion.handshake.epoch = "20000000-1000-4000-8000-100000000000"
         return value
       }
       const value = await withDeadline(new AbortController().signal, 1000,
-        signal => readHostEvidence(f.client, f.scope, request, options, signal, f.access))
+        signal => readHostEvidence(f.client, f.snapshot, options, signal, f.access))
       assert.equal(value?.result.status, change === "none" ? "ready" : undefined)
       assert.equal(timeouts.length, 2, "Invalid data and replaced companions are not retried")
       assert.ok(timeouts[0]! <= 1000 && timeouts[1]! > 0 && timeouts[1]! < timeouts[0]!)
@@ -295,7 +309,7 @@ test("evidence contention regenerates its budget and retains invalid-data and co
 })
 
 test("cancellation during evidence or final reads retains physical ownership and prevents subsequent reads", async () => {
-  for (const stage of ["evidence", "permission", "epoch"] as const) {
+  for (const stage of ["evidence", "permission"] as const) {
     const f = await fixture(), abort = new AbortController(), ownership = new TransportOwnership()
     bindTransportOwnership(abort.signal, ownership)
     let started!: () => void, resolve!: () => void
@@ -314,14 +328,7 @@ test("cancellation during evidence or final reads retains physical ownership and
         const get = f.raw.permission.get
         f.raw.permission.get = async () => { const value = await get(); started(); await pending; return value }
       }
-      const epoch = f.access.epoch
-      if (stage === "epoch") f.access.epoch = async signal => {
-        const value = await epoch(signal)
-        started()
-        await pending
-        return value
-      }
-      const reading = readHostEvidence(f.client, f.scope, request, options, abort.signal, f.access)
+      const reading = readHostEvidence(f.client, f.snapshot, options, abort.signal, f.access)
       await dispatched
       abort.abort(Error("Stop owned evidence read"))
       await assert.rejects(reading, /Stop owned evidence read/)
@@ -332,7 +339,7 @@ test("cancellation during evidence or final reads retains physical ownership and
       resolve()
       await actual
       assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence",
-        ...(stage !== "evidence" ? ["permission"] : []), ...(stage === "epoch" ? ["epoch"] : [])])
+        ...(stage === "permission" ? ["permission"] : [])])
     } finally { resolve(); await ownership.settled(); await f.lifecycle.stop() }
   }
 })

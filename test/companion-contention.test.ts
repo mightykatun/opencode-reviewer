@@ -161,7 +161,7 @@ test("timed-out noncooperative server reads retain both slots across invocation/
   assert.equal(f.queries.filter(query => query.client === 3).length, canceledCalls, "Cancellation settles waiting without any detached retry")
   assert.equal(f.physical(), 2)
   assert.equal(f.posts.length, 0)
-  const waiting = withDeadline(abort.signal, 120, signal => readHostEvidence(f.client(1), f.scope, f.requests[2], f.config, signal, f.access(1)))
+  const waiting = withDeadline(abort.signal, 120, signal => readHostEvidence(f.client(1), snapshotRequest(f.requests[2], f.scope)!, f.config, signal, f.access(1)))
   const rejectedWait = assert.rejects(waiting, /timed out/)
   await tick()
   const waitingCalls = () => f.queries.filter(query => query.client === 1).length
@@ -185,7 +185,7 @@ test("timed-out noncooperative server reads retain both slots across invocation/
   assert.equal(f.held.length, 2, "Timeouts and retries cannot add physical reads")
   f.unhold(); f.held[0]!(); await tick(); await tick()
   assert.equal(f.physical(), 1)
-  assert.equal((await readHostEvidence(f.client(2), f.scope, f.requests[3], f.config, new AbortController().signal, f.access(2)))?.result.status, "ready")
+  assert.equal((await readHostEvidence(f.client(2), snapshotRequest(f.requests[3], f.scope)!, f.config, new AbortController().signal, f.access(2)))?.result.status, "ready")
   assert.equal(f.maximum(), 2)
   let stopped = false
   const stopping = f.lifecycle.stop().then(() => { stopped = true })

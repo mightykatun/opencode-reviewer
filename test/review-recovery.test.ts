@@ -61,7 +61,7 @@ function fixture(child = false) {
   }
   const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", retrieval: false })
   const evaluate = (identify = () => {}, signal = new AbortController().signal) => evaluateHostReview(client as unknown as OpenCodeClient, snapshot, config,
-    BUILTIN_PROMPTS, signal, identify, { access: rpcTestAccess(client, scope), fetcher: async (_url, init) => {
+    BUILTIN_PROMPTS, signal, identify, { access: rpcTestAccess(client, scope, () => state.epoch), fetcher: async (_url, init) => {
       posts.push(JSON.parse(String(init?.body)))
       return Response.json({ choices: [{ message: { content: '{"safe":false,"reason":"Decisive reason.","desc":"Synthetic assessment."}' } }] })
     } })

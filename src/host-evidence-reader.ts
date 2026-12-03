@@ -1,10 +1,9 @@
 import { preparePendingInvocation, finalizePendingInvocation, type HostInvocationRead, type HostReaderClient } from "./host-reader.js"
-import { attachHostConversation, readHostOperationEvidence, type HostEvidenceOptions, type HostEvidenceResult } from "./host-evidence.js"
-import { hostEvidenceOptions, readHostEvidenceOptions } from "./host-evidence-options.js"
-import { hostJSONBytes, hostOperationJSONBytes, readHostEnvelope, readHostInvocation, sameHostJSON, sameRequest, snapshotRequest } from "./host-request.js"
+import { attachHostConversation, readHostOperationResult, type HostEvidenceOptions, type HostEvidenceResult } from "./host-evidence.js"
+import { sameHostJSON, sameRequest } from "./host-request.js"
 import { withDeadline, remainingTime } from "./deadline.js"
 import type { CompanionAccess } from "./companion-access.js"
-import type { HostScope, JSONObject } from "./host-types.js"
+import type { HostRequestSnapshot } from "./host-types.js"
 
 export interface HostEvidenceRead extends HostInvocationRead { result: HostEvidenceResult }
 
@@ -12,32 +11,22 @@ export interface HostEvidenceRead extends HostInvocationRead { result: HostEvide
  * caller supplies request identity and bounded collection options, never a target
  * path, tool input or fabricated operation. One budget covers both reads and context.
  */
-export async function readHostEvidence(client: HostReaderClient, at: HostScope, pending: unknown,
+export async function readHostEvidence(client: HostReaderClient, snapshot: HostRequestSnapshot,
   options: HostEvidenceOptions, parent: AbortSignal, access: CompanionAccess): Promise<HostEvidenceRead | undefined> {
-  const collection = readHostEvidenceOptions(hostEvidenceOptions(options))
-  if (!collection) return
+  const { reviewBash, reviewEdits, reviewExternalDirectories, reviewSkills, reviewTools, maxFiles, maxEvidenceBytes } = options
+  const collection = Object.freeze({ reviewBash, reviewEdits, reviewExternalDirectories, reviewSkills, reviewTools, maxFiles, maxEvidenceBytes })
   return withDeadline(parent, 5000, async signal => {
-    const initial = snapshotRequest(pending, at)
-    if (!initial?.request.source) return
-    const current = await preparePendingInvocation(client, initial, signal, access)
+    const current = await preparePendingInvocation(client, snapshot, signal, access)
     if (!current) return
-    const { snapshot } = current, { request } = snapshot
-    const raw = await access.evidence(request.sessionID, request.id, collection, remainingTime(signal), signal)
+    const { request } = snapshot
+    const collected = await access.read({ sessionID: request.sessionID, requestID: request.id }, signal,
+      { options: collection, timeoutMs: remainingTime(signal) })
     signal.throwIfAborted()
-    const data = readHostEnvelope(raw, { request: hostJSONBytes, invocation: hostJSONBytes, result: hostOperationJSONBytes })
-    if (!data) return
-    const returned = snapshotRequest(data.request, snapshot.scope)
-    if (!returned || !sameRequest(snapshot, returned) || !sameHostJSON(readHostInvocation(data.invocation), current.invocation)) return
-    const result = data.result as JSONObject | undefined
-    if (!result || typeof result !== "object" || Array.isArray(result) || Object.keys(result).length !== 2) return
-    let reviewed: HostEvidenceResult
-    if (result.status === "ready") {
-      const evidence = readHostOperationEvidence(result.evidence, current, collection, signal)
-      if (!evidence) return
-      reviewed = { status: "ready", evidence: attachHostConversation(current, evidence) }
-    } else if ((result.status === "disabled" || result.status === "unsupported") && typeof result.reason === "string" && result.reason.length > 0) {
-      reviewed = { status: result.status, reason: result.reason }
-    } else return
+    if (!collected?.result || !sameRequest(snapshot, collected.snapshot) || !sameHostJSON(collected.invocation, current.invocation)) return
+    const result = readHostOperationResult(collected.result, current, collection, signal)
+    if (!result) return
+    const reviewed: HostEvidenceResult = result.status === "ready"
+      ? { status: "ready", evidence: attachHostConversation(current, result.evidence) } : result
     if (!await finalizePendingInvocation(client, current, signal, access)) return
     return { ...current, result: reviewed }
   }, "Host evidence lookup")

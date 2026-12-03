@@ -8,7 +8,7 @@ import { FileAccess, type FileIO } from "../src/file-access.js"
 import { withDeadline, reviewStage } from "../src/deadline.js"
 import { loadHostConversationContext, type HostContextReader } from "../src/host-context.js"
 import { evaluateHostReview } from "../src/host-evaluate.js"
-import { collectHostEvidence } from "../src/host-evidence.js"
+import { collectHostOperation } from "../src/host-evidence.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
 import { ownedReview } from "../src/review-admission.js"
 import { nativeInvocation, nativeClient } from "./review-fixtures.js"
@@ -124,7 +124,7 @@ test("native edit diffs never launch filesystem probes, even with a stalled file
     patchText: "*** Begin Patch\n*** Update File: source\n@@\n-before\n+after\n*** Update File: alias\n@@\n-before\n+after\n*** Update File: other\n@@\n-before\n+after\n*** End Patch",
   }, { files: targets.map(file => ({ file, status: "modified", patch: diff })) }, "/virtual", targets)
   const s = signal()
-  const result = await collectHostEvidence(context, { ...parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture" }), ...limits, maxFiles: 2 }, s, access)
+  const result = await collectHostOperation(context, { ...parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture" }), ...limits, maxFiles: 2 }, s, access)
   assert.ok(result.status === "ready" && result.evidence.kind === "edit")
   assert.deepEqual(result.evidence.changes.map(change => change.status), ["included", "included", "included", "omitted"])
   assert.equal(result.evidence.changes[0]!.patch, diff)

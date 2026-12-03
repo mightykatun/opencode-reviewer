@@ -45,8 +45,11 @@ async function fixture(ids: "shared" | "distinct" = "shared") {
   for (const account of ["A", "B"]) hooks.get("execute.before")!({ ...outer, tool: "account_lookup", input: { account },
     ...(ids === "distinct" ? { id: `inner-${account}` } : {}) })
   const direct = directCompanionAccess(companion)
-  const access = { ...direct, epoch: async () => state.epoch,
-    evidence: async (...args: Parameters<typeof direct.evidence>) => state.transform(await direct.evidence(...args)) }
+  const access = { ...direct, get epoch() { return state.epoch },
+    read: async (...args: Parameters<typeof direct.read>) => {
+      const value = await direct.read(...args)
+      return args[2] ? state.transform(value) : value
+    } }
   const client = { session: { ...server.session, message: { get: async () => state.message } },
     message: { list: async () => ({ data: [{ id: "user", type: "user", text: "Look up both public accounts." }], cursor: {} }) },
     permission: { get: async () => state.request, reply: () => assert.fail("Evaluator cannot write permissions") } } as unknown as OpenCodeClient
@@ -92,7 +95,7 @@ test("distinct inner IDs reach the judge as possible candidates beside an overla
     before({ ...f.outer, id: "outer-2", input: { code: "return await tools.account.lookup({account:\"C\"})" } })
     before({ ...f.outer, id: "inner-C", tool: "account_lookup", input: { account: "C" } })
     before({ ...f.outer, messageID: "other-assistant", id: "inner-D", tool: "account_lookup", input: { account: "D" } })
-    const value = await readHostEvidence(f.client, f.scope, pending, config, f.life.signal, f.access)
+    const value = await readHostEvidence(f.client, f.snapshot, config, f.life.signal, f.access)
     assert.ok(value?.result.status === "ready" && value.result.evidence.kind === "tool")
     const evidence = value.result.evidence
     assert.deepEqual(evidence.operation.input, input, "The outer program stays the exact mandatory evidence")
@@ -111,7 +114,7 @@ test("later and completed sibling candidates stay observations; absent definitio
     f.state.registry = false
     f.hooks.get("execute.after")!({ ...f.outer, tool: "account_lookup" })
     f.hooks.get("execute.before")!({ ...f.outer, tool: "account_lookup", input: { account: "x".repeat(10000) } })
-    const value = await readHostEvidence(f.client, f.scope, pending, { ...config, maxEvidenceBytes: 2048 }, f.life.signal, f.access)
+    const value = await readHostEvidence(f.client, f.snapshot, { ...config, maxEvidenceBytes: 2048 }, f.life.signal, f.access)
     assert.ok(value?.result.status === "ready" && value.result.evidence.kind === "tool")
     const evidence = value.result.evidence
     assert.equal(evidence.codeMode?.observedCalls, 3)
@@ -140,7 +143,7 @@ for (const change of ["outer-input", "duplicate-outer", "permission", "epoch", "
         return value
       }
       if (change === "native") f.state.request = { ...pending, action: "shell" }
-      const value = await readHostEvidence(f.client, f.scope, f.state.request, config, f.life.signal, f.access)
+      const value = await readHostEvidence(f.client, snapshotRequest(f.state.request, f.scope)!, config, f.life.signal, f.access)
       assert.equal(value, undefined)
     } finally { await f.life.stop() }
   })
@@ -148,7 +151,7 @@ for (const change of ["outer-input", "duplicate-outer", "permission", "epoch", "
 test("disabled registered-tool review skips candidate registry work", async () => {
   const f = await fixture()
   try {
-    const value = await readHostEvidence(f.client, f.scope, pending, { ...config, reviewTools: false }, f.life.signal, f.access)
+    const value = await readHostEvidence(f.client, f.snapshot, { ...config, reviewTools: false }, f.life.signal, f.access)
     assert.equal(value?.result.status, "disabled")
     assert.equal(f.state.catalogReads, 0)
   } finally { await f.life.stop() }

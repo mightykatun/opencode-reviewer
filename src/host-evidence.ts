@@ -16,8 +16,8 @@ import { readRegisteredTool, type RegisteredTool, type ToolCatalogRead } from ".
 import { codeModeToolAction, directoryTools, editTools, nativeTools } from "./host-tool-kind.js"
 import { collectCodeModeCandidates, validCodeModeEvidence, type CodeModeEvidence } from "./host-code-mode.js"
 
-export type HostEvidenceOptions = Pick<Config, "reviewBash" | "reviewEdits" | "reviewExternalDirectories"
-  | "reviewSkills" | "reviewTools"> & Limits
+export type HostEvidenceOptions = Readonly<Pick<Config, "reviewBash" | "reviewEdits" | "reviewExternalDirectories"
+  | "reviewSkills" | "reviewTools"> & Limits>
 
 type Permission = Omit<HostRequest, "metadata"> & { metadata?: JSONObject; metadataStatus: string }
 type Operation = { input: JSONObject; inputStatus: string; patchOperations?: PatchOperation[] }
@@ -144,7 +144,7 @@ function matchingOperationScope(owned: OperationRead, evidence: HostOperationEvi
     && evidence.kind === operationKind(owned)
 }
 
-/** Attach only independently owned CLI conversation context after the RPC boundary. */
+/** Attach the independently read conversation to the validated operation. */
 export function attachHostConversation(owned: HostInvocationRead, evidence: HostOperationEvidence): HostReviewEvidence {
   assertConversationScope(owned)
   if (!matchingOperationScope(owned, evidence)) throw new Error("Evidence operation or conversation scope mismatch")
@@ -330,13 +330,8 @@ function editChanges(request: HostRequest, proposed: Operation, limits: Limits, 
   return changes
 }
 
-/** Server-only collector. The caller supplies owned, validated readPendingInvocation
- * snapshots and FileAccess for that server filesystem, never terminal-local I/O.
- * Native names rely on the accepted installation assumption: no native executor
- * replacement/aliasing or post-capture rewrites. This is not a host provenance
- * guarantee. Only the scoped server supplies a read-only skill catalog callback;
- * no context, model, catalog mutation or permission-write calls occur here.
- */
+/** Collect from the companion's own snapshots, filesystem and scoped catalogs.
+ * Native names assume no executor replacement or post-capture rewrites. */
 export async function collectHostOperation(owned: OperationRead, options: HostEvidenceOptions,
   signal: AbortSignal, files: FileAccess, catalog?: SkillCatalogRead, tools?: ToolCatalogRead,
   candidates?: CodeModeCandidates): Promise<HostOperationResult> {
@@ -437,15 +432,6 @@ export async function collectHostOperation(owned: OperationRead, options: HostEv
     command, cwd, execution: { tool: "shell", ...execution, canonicalCwd: canonical.path } } }
 }
 
-/** Collector for callers already holding both server and CLI reads. */
-export async function collectHostEvidence(owned: HostInvocationRead, options: HostEvidenceOptions,
-  signal: AbortSignal, files: FileAccess, catalog?: SkillCatalogRead, tools?: ToolCatalogRead): Promise<HostEvidenceResult> {
-  reviewStage(signal, "Evidence collection")
-  assertConversationScope(owned)
-  const result = await collectHostOperation(owned, options, signal, files, catalog, tools)
-  return result.status === "ready" ? { status: "ready", evidence: attachHostConversation(owned, result.evidence) } : result
-}
-
 function shape(value: unknown, required: readonly string[], optional: readonly string[] = []): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     && required.every(key => Object.hasOwn(value, key))
@@ -460,8 +446,17 @@ function absolute(value: unknown): value is string {
   return typeof value === "string" && !value.includes("\0") && path.isAbsolute(value)
 }
 
-/** Independently copy and validate a server operation response before CLI context
- * attachment. The caller still owns fresh request/epoch checks around this read. */
+export function readHostOperationResult(value: unknown, owned: OperationRead, options: HostEvidenceOptions,
+  signal: AbortSignal): HostOperationResult | undefined {
+  const copy = boundedHostJSON(value, hostOperationJSONBytes)
+  if (shape(copy, ["status", "reason"]) && (copy.status === "disabled" || copy.status === "unsupported")
+    && typeof copy.reason === "string" && copy.reason) return { status: copy.status, reason: copy.reason }
+  if (!shape(copy, ["status", "evidence"]) || copy.status !== "ready") return
+  const evidence = readHostOperationEvidence(copy.evidence, owned, options, signal)
+  return evidence && { status: "ready", evidence }
+}
+
+/** Independently copy and validate the operation against the engine's bound invocation. */
 export function readHostOperationEvidence(value: unknown, owned: OperationRead, options: HostEvidenceOptions,
   signal: AbortSignal): HostOperationEvidence | undefined {
   reviewStage(signal, "Evidence validation")

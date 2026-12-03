@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { readRegisteredSkill, requestedSkill } from "../src/host-skill.js"
-import { collectHostEvidence, readHostOperationEvidence, type HostEvidenceOptions } from "../src/host-evidence.js"
+import { collectHostOperation, readHostOperationEvidence, type HostEvidenceOptions } from "../src/host-evidence.js"
 import { nativeInvocation } from "./review-fixtures.js"
 import { FileAccess } from "../src/file-access.js"
 import { snapshotRequest } from "../src/host-request.js"
@@ -42,10 +42,10 @@ test("skill catalog selection rejects missing, duplicate, malformed and accessor
   assert.equal(readRegisteredSkill(new Proxy(catalog(), { get() { assert.fail("Proxy must not execute") } }), location, entry.id), undefined)
 })
 
-test("skill collector retains whole main instructions as mandatory evidence and validates the CLI response independently", async () => {
+test("skill collector retains whole main instructions as mandatory evidence and validates the result independently", async () => {
   const current = owned()
   let calls = 0
-  const result = await collectHostEvidence(current, options, signal(), noFiles(), async () => { calls++; return catalog() })
+  const result = await collectHostOperation(current, options, signal(), noFiles(), async () => { calls++; return catalog() })
   assert.equal(calls, 1); assert.equal(result.status, "ready")
   if (result.status !== "ready") assert.fail("Expected skill evidence")
   const evidence = result.evidence
@@ -54,11 +54,10 @@ test("skill collector retains whole main instructions as mandatory evidence and 
   assert.deepEqual(evidence.skill, entry)
   assert.deepEqual(evidence.operation.input, { id: entry.id })
   assert.match(evidence.limitations.join("\n"), /current scoped host registry, not an invocation-time snapshot/)
-  const { conversation: _, userPrompt: __, userHistory: ____, delegation: ___, ...operation } = evidence
-  assert.ok(readHostOperationEvidence(operation, current, options, signal()))
-  for (const changed of [{ ...operation, skill: { ...entry, id: "other" } },
-    { ...operation, skill: { ...entry, content: "" } }, { ...operation, skill: { ...entry, content: "x".repeat(131073) } },
-    { ...operation, operation: { ...operation.operation, input: { id: "other" } } }]) {
+  assert.ok(readHostOperationEvidence(evidence, current, options, signal()))
+  for (const changed of [{ ...evidence, skill: { ...entry, id: "other" } },
+    { ...evidence, skill: { ...entry, content: "" } }, { ...evidence, skill: { ...entry, content: "x".repeat(131073) } },
+    { ...evidence, operation: { ...evidence.operation, input: { id: "other" } } }]) {
     assert.equal(readHostOperationEvidence(changed, current, options, signal()), undefined)
   }
 })
@@ -66,15 +65,15 @@ test("skill collector retains whole main instructions as mandatory evidence and 
 test("disabled skills and non-native origins skip registry reads; missing instructions never become an assessment", async () => {
   const current = owned()
   const forbidden = async () => { assert.fail("Catalog read should be gated") }
-  assert.equal((await collectHostEvidence(current, { ...options, reviewSkills: false }, signal(), noFiles(), forbidden)).status, "disabled")
+  assert.equal((await collectHostOperation(current, { ...options, reviewSkills: false }, signal(), noFiles(), forbidden)).status, "disabled")
   const request = snapshotRequest({ id: "request", sessionID: current.invocation.sessionID, action: "skill", resources: [entry.id],
     source: { type: "tool", messageID: current.invocation.assistantID, id: current.invocation.callID } }, current.snapshot.scope)!
   const custom = { ...current, snapshot: request, invocation: { ...current.invocation, tool: "custom_skill" } }
-  const generic = await collectHostEvidence(custom, options, signal(), noFiles(), forbidden)
+  const generic = await collectHostOperation(custom, options, signal(), noFiles(), forbidden)
   assert.equal(generic.status, "ready")
   if (generic.status === "ready") assert.equal(generic.evidence.kind, "tool", "Custom skill-like names do not imply native skill origin")
-  assert.equal((await collectHostEvidence(current, options, signal(), noFiles())).status, "unsupported")
-  assert.equal((await collectHostEvidence(current, options, signal(), noFiles(), async () => catalog([]))).status, "unsupported")
+  assert.equal((await collectHostOperation(current, options, signal(), noFiles())).status, "unsupported")
+  assert.equal((await collectHostOperation(current, options, signal(), noFiles(), async () => catalog([]))).status, "unsupported")
 })
 
 test("skill ID/scope mismatch and oversized whole main instructions fail before any model or filesystem work", async () => {
@@ -83,7 +82,7 @@ test("skill ID/scope mismatch and oversized whole main instructions fail before 
   for (const input of inputs) {
     assert.throws(() => requestedSkill(current.snapshot.request, { ...current.invocation, input }), /Exact native skill ID/)
   }
-  await assert.rejects(collectHostEvidence(current, { ...options, maxEvidenceBytes: 64 }, signal(), noFiles(), async () => catalog()))
+  await assert.rejects(collectHostOperation(current, { ...options, maxEvidenceBytes: 64 }, signal(), noFiles(), async () => catalog()))
   const abort = new AbortController()
-  await assert.rejects(collectHostEvidence(current, options, abort.signal, noFiles(), async () => { abort.abort(); return catalog() }), { name: "AbortError" })
+  await assert.rejects(collectHostOperation(current, options, abort.signal, noFiles(), async () => { abort.abort(); return catalog() }), { name: "AbortError" })
 })

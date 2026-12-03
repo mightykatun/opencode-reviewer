@@ -46,38 +46,6 @@ export function boundedHostJSON(value: unknown, maxBytes = hostJSONBytes): JSONV
   } catch { return undefined }
 }
 
-/** Fixed RPC framing has its own exact shape, not a shared component byte budget.
- * The aggregate is at most request + invocation (+ result) caps plus fixed framing.
- * Validate every outer descriptor before traversing or copying any component. */
-export function readHostEnvelope(value: unknown, componentBudgets: Readonly<Record<string, number>>): JSONObject | undefined {
-  try {
-    if (!componentBudgets || types.isProxy(componentBudgets)) return
-    const budgetKeys = Reflect.ownKeys(componentBudgets)
-    const expected = budgetKeys.length === 2 ? ["request", "invocation"] : ["request", "invocation", "result"]
-    if (budgetKeys.length !== expected.length || budgetKeys.some(key => typeof key !== "string" || !expected.includes(key))) return
-    const budgets = expected.map(key => {
-      const descriptor = Object.getOwnPropertyDescriptor(componentBudgets, key)
-      const cap = key === "result" ? hostOperationJSONBytes : hostJSONBytes
-      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value") || descriptor.value !== cap) throw new Error("Unsupported host envelope budget")
-      return cap
-    })
-    if (!value || typeof value !== "object" || types.isProxy(value) || Array.isArray(value)) return
-    const prototype = Object.getPrototypeOf(value)
-    if (prototype !== Object.prototype && prototype !== null) return
-    const keys = Reflect.ownKeys(value)
-    if (keys.length !== expected.length || keys.some(key => typeof key !== "string" || !expected.includes(key))) return
-    const descriptors = expected.map(key => Object.getOwnPropertyDescriptor(value, key)!)
-    if (descriptors.some(descriptor => !descriptor.enumerable || !Object.hasOwn(descriptor, "value"))) return
-    const result: JSONObject = {}
-    for (let index = 0; index < expected.length; index++) {
-      const copy = boundedHostJSON(descriptors[index]!.value, budgets[index]!)
-      if (copy === undefined) return
-      Object.defineProperty(result, expected[index]!, { value: copy, enumerable: true })
-    }
-    return Object.freeze(result)
-  } catch { return undefined }
-}
-
 function object(value: JSONValue | undefined): value is JSONObject {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }

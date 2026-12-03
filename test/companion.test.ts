@@ -154,7 +154,7 @@ test("companion read admission retains timed-out operations and unload owns thei
   assert.equal(permissions.length, 2)
   await assert.rejects(companion.read(query, signal), CompanionBusyError)
   await assert.rejects(companion.read(query, signal, { options: skillOptions, timeoutMs: 5000 }), CompanionBusyError)
-  assert.equal(await companion.read(query, signal, { options: { ...skillOptions, maxFiles: Infinity }, timeoutMs: 5000 }), null)
+  assert.equal(await companion.read(query, signal, { options: skillOptions, timeoutMs: Infinity }), null)
   assert.equal(permissions.length, 2, "Busy and invalid calls do not dispatch another public read")
   first.abort()
   assert.equal(await one, null)
@@ -228,7 +228,7 @@ test("an unfamiliar host version still requires exact readable invocation eviden
   try {
     const query = { sessionID: "session", requestID: "request" }
     assert.equal(await companion.read(query, lifecycle.signal), null)
-    assert.equal(await companion.read(query, lifecycle.signal, { options: undefined, timeoutMs: 5000 }), null)
+    assert.equal(await companion.read(query, lifecycle.signal, { options: skillOptions, timeoutMs: 0 }), null)
     assert.equal(reads, 1, "Version does not bypass or disable the actual permission read")
   } finally { await lifecycle.stop() }
 })

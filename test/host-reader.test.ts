@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
-import { bindPendingInvocation, preparePendingInvocation, finalizePendingInvocation, readPendingInvocation, verifyInvocationAttribution } from "../src/host-reader.js"
+import { bindPendingInvocation, preparePendingInvocation, finalizePendingInvocation, verifyInvocationAttribution } from "../src/host-reader.js"
+import type { CompanionAccess } from "../src/companion-access.js"
 import { snapshotRequest } from "../src/host-request.js"
 import { TransportOwnership, bindTransportOwnership } from "../src/transport-ownership.js"
 import { withDeadline } from "../src/deadline.js"
@@ -26,10 +27,6 @@ function fixture() {
         assert.ok(options.signal instanceof AbortSignal)
         return state.response
       },
-      handshake: async () => {
-        calls.push("handshake")
-        return { protocol: 2, hostVersion: "2.0.26", epoch: state.epoch, location: scope.location, project: invocation().project }
-      },
     }),
     permission: { get: async (input: unknown) => {
       assert.deepEqual(input, { sessionID: "session", requestID: "request" }); calls.push("permission"); return state.current
@@ -46,7 +43,16 @@ function fixture() {
       return { data: input.type === "assistant" ? [] : [{ id: "user", type: "user", text: "Inspect the task" }], cursor: {} }
     } },
   }
-  return { client: client as unknown as OpenCodeClient, rawClient: client, access: rpcTestAccess(client, scope), state, calls }
+  const access = rpcTestAccess(client, scope, () => { calls.push("epoch"); return state.epoch })
+  return { client: client as unknown as OpenCodeClient, rawClient: client, access, state, calls }
+}
+
+async function readPendingInvocation(client: OpenCodeClient, at: typeof scope, pending: unknown, parent: AbortSignal, access: CompanionAccess) {
+  const snapshot = snapshotRequest(pending, at)!
+  return withDeadline(parent, 5000, async signal => {
+    const current = await preparePendingInvocation(client, snapshot, signal, access)
+    return current && finalizePendingInvocation(client, current, signal, access)
+  })
 }
 
 test("reader joins actual source and root intent, then rechecks pending identity and connected epoch", async () => {
@@ -55,7 +61,7 @@ test("reader joins actual source and root intent, then rechecks pending identity
   assert.equal(result?.invocation.input.command, "python3 task.py")
   assert.equal(result?.conversation.userPrompt, "Inspect the task")
   assert.equal(result?.conversation.rootMessageID, "user")
-  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "handshake"])
+  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "epoch"])
 })
 
 test("preparation owns capture binding and conversation, while explicit finalization performs only fresh identity and epoch checks", async () => {
@@ -66,7 +72,7 @@ test("preparation owns capture binding and conversation, while explicit finaliza
   assert.equal(prepared.conversation.userPrompt, "Inspect the task")
   assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions"])
   assert.equal(await finalizePendingInvocation(f.client, prepared, abort.signal, f.access), prepared)
-  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "handshake"])
+  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "epoch"])
 })
 
 test("invocation rebinding reads only capture and source message, never conversation history", async () => {
@@ -153,7 +159,7 @@ test("captured source, session, epoch and location mismatches stop before conver
   }
 })
 
-test("request previews and invocation arguments each receive their own 16 MiB RPC allowance", async () => {
+test("request previews and invocation arguments each receive their own 16 MiB allowance", async () => {
   const f = fixture(), command = "x".repeat(9 * 1024 * 1024)
   const pending = { ...request(), metadata: { preview: "p".repeat(9 * 1024 * 1024) } }
   f.state.response.request = pending
@@ -163,7 +169,7 @@ test("request previews and invocation arguments each receive their own 16 MiB RP
   const result = await readPendingInvocation(f.client, scope, pending, new AbortController().signal, f.access)
   assert.equal(result?.invocation.input.command, command)
   assert.deepEqual(result?.snapshot.request.metadata, pending.metadata)
-  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "handshake"])
+  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "epoch"])
 })
 
 test("invalid invocation envelope framing and over-cap components stop before source/context reads", async () => {
@@ -189,9 +195,7 @@ test("deadline expiry keeps the actual capture RPC owned until late settlement a
   bindTransportOwnership(abort.signal, ownership)
   let resolve!: (value: typeof f.state.response) => void
   const pending = new Promise<typeof f.state.response>(yes => { resolve = yes })
-  f.rawClient.rpc = () => ({ invocation: async () => { f.calls.push("capture"); return pending }, handshake: async () => {
-    throw Error("Must not dispatch handshake after timeout")
-  } })
+  f.rawClient.rpc = () => ({ invocation: async () => { f.calls.push("capture"); return pending } })
   await assert.rejects(withDeadline(abort.signal, 10,
     signal => readPendingInvocation(f.client, scope, request(), signal, f.access)), /timed out/)
   let settled = false
@@ -204,28 +208,21 @@ test("deadline expiry keeps the actual capture RPC owned until late settlement a
 })
 
 test("standalone final reads remain owned through cancellation and cannot yield a late result", async () => {
-  for (const stage of ["permission", "handshake"] as const) {
-    const f = fixture(), abort = new AbortController(), ownership = new TransportOwnership()
-    bindTransportOwnership(abort.signal, ownership)
-    let started!: () => void, resolve!: (value: any) => void
-    const dispatched = new Promise<void>(yes => { started = yes })
-    const pending = new Promise<any>(yes => { resolve = yes })
-    if (stage === "permission") f.rawClient.permission.get = async () => { f.calls.push("permission"); started(); return pending }
-    else {
-      const methods = f.rawClient.rpc()
-      f.rawClient.rpc = () => ({ ...methods, handshake: async () => { f.calls.push("handshake"); started(); return pending } })
-    }
-    const reading = readPendingInvocation(f.client, scope, request(), abort.signal, f.access)
-    await dispatched
-    abort.abort(Error("Stop standalone read"))
-    await assert.rejects(reading, /Stop standalone read/)
-    let settled = false
-    const actual = ownership.settled().then(() => { settled = true })
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal(settled, false, stage)
-    resolve(stage === "permission" ? f.state.current
-      : { protocol: 2, epoch: scope.epoch, location: scope.location, project: invocation().project })
-    await actual
-    assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", ...(stage === "handshake" ? ["handshake"] : [])])
-  }
+  const f = fixture(), abort = new AbortController(), ownership = new TransportOwnership()
+  bindTransportOwnership(abort.signal, ownership)
+  let started!: () => void, resolve!: (value: typeof f.state.current) => void
+  const dispatched = new Promise<void>(yes => { started = yes })
+  const pending = new Promise<typeof f.state.current>(yes => { resolve = yes })
+  f.rawClient.permission.get = async () => { f.calls.push("permission"); started(); return pending }
+  const reading = readPendingInvocation(f.client, scope, request(), abort.signal, f.access)
+  await dispatched
+  abort.abort(Error("Stop standalone read"))
+  await assert.rejects(reading, /Stop standalone read/)
+  let settled = false
+  const actual = ownership.settled().then(() => { settled = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false)
+  resolve(f.state.current)
+  await actual
+  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission"])
 })

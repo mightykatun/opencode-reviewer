@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { collectHostEvidence, collectHostOperation, attachHostConversation, readHostOperationEvidence, type HostEvidenceOptions, type HostReviewEvidence } from "../src/host-evidence.js"
+import { collectHostOperation, attachHostConversation, readHostOperationEvidence, type HostEvidenceOptions, type HostReviewEvidence } from "../src/host-evidence.js"
 import type { HostInvocationRead } from "../src/host-reader.js"
 import { readHostInvocation, snapshotRequest } from "../src/host-request.js"
 import { FileAccess, type FileIO } from "../src/file-access.js"
@@ -29,18 +29,19 @@ test("missing tool evidence reaches the LLM, whose Safe or Unsafe decision is pr
     { noData: false, tools: async () => ({ location, data: [{ ...base, description: "Public lookup", input: { "~standard": {} } }] }) },
   ]
   for (const { tools, noData } of cases) {
-    const result = await collectHostEvidence(call, options, signal(), files.access, undefined, tools)
-    assert.equal(result.status, "ready")
-    if (result.status !== "ready") continue
-    assert.ok(result.evidence.limitations.some(note => /unavailable|omitted/.test(note)))
-    assert.ok(readHostOperationEvidence((await collectHostOperation(call, options, signal(), files.access, undefined, tools) as { evidence: unknown }).evidence, call, options, signal()))
-    if (result.evidence.kind !== "tool") assert.fail("Expected tool evidence")
-    assert.equal(result.evidence.limitations.includes(emptyDataNote), noData)
-    if (!noData && result.evidence.definition?.description === undefined && result.evidence.definition) {
-      assert.deepEqual(result.evidence.definition.input, base.input, "Oversized descriptions do not suppress usable schemas")
+    const result = await collectHostOperation(call, options, signal(), files.access, undefined, tools)
+    assert.ok(result.status === "ready")
+    const operation = readHostOperationEvidence(result.evidence, call, options, signal())
+    assert.ok(operation)
+    const collected = attachHostConversation(call, operation)
+    assert.ok(collected.limitations.some(note => /unavailable|omitted/.test(note)))
+    if (collected.kind !== "tool") assert.fail("Expected tool evidence")
+    assert.equal(collected.limitations.includes(emptyDataNote), noData)
+    if (!noData && collected.definition?.description === undefined && collected.definition) {
+      assert.deepEqual(collected.definition.input, base.input, "Oversized descriptions do not suppress usable schemas")
     }
     for (const safe of [true, false]) {
-      const response = await review(result.evidence, parseConfig({ baseURL: "http://localhost/v1", model: "reviewer" }), signal(), {
+      const response = await review(collected, parseConfig({ baseURL: "http://localhost/v1", model: "reviewer" }), signal(), {
         fetcher: async (_url, init) => {
           const body = JSON.parse(String(init?.body))
           assert.match(body.messages[0].content, /Missing descriptions or schemas do not predetermine the verdict/)
@@ -164,13 +165,13 @@ function io(contents: Record<string, string> = {}) {
 }
 
 async function ready(value: HostInvocationRead, config = options, access = io().access): Promise<HostReviewEvidence> {
-  const result = await collectHostEvidence(value, config, signal(), access)
+  const result = await collectHostOperation(value, config, signal(), access)
   assert.equal(result.status, "ready")
   assert.ok(result.status === "ready")
-  return result.evidence
+  return attachHostConversation(value, result.evidence)
 }
 
-test("operation RPC omits CLI context until validated attachment and rejects altered mandatory edit data", async () => {
+test("operation evidence omits conversation context until validated attachment and rejects altered mandatory edit data", async () => {
   const value = owned(), files = io()
   const result = await collectHostOperation(value, options, signal(), files.access)
   assert.ok(result.status === "ready")
@@ -306,8 +307,8 @@ test("large shell operation responses survive duplicated mandatory arguments wit
   assert.equal(files.calls.some(call => call.startsWith("open:")), false)
 })
 
-test("changed source, session, epoch, location and conversation identities reject before I/O", async () => {
-  for (const change of ["assistant", "call", "session", "epoch", "location", "workspace", "conversation"] as const) {
+test("changed source, session, epoch and location identities reject before I/O", async () => {
+  for (const change of ["assistant", "call", "session", "epoch", "location", "workspace"] as const) {
     const value = shell("cat file.txt"), files = io()
     if (change === "assistant") value.invocation = { ...value.invocation, assistantID: "other" }
     if (change === "call") value.invocation = { ...value.invocation, callID: "other" }
@@ -315,7 +316,6 @@ test("changed source, session, epoch, location and conversation identities rejec
     if (change === "epoch") value.invocation = { ...value.invocation, epoch: "other" }
     if (change === "location") value.invocation = { ...value.invocation, location: { directory: "/other" } }
     if (change === "workspace") value.invocation = { ...value.invocation, location: { ...location, workspaceID: "other" } }
-    if (change === "conversation") value.conversation.current = { ...value.conversation.current, id: "other" }
     await assert.rejects(ready(value, options, files.access), /scope mismatch/, change)
     assert.deepEqual(files.calls, [], change)
   }
@@ -505,11 +505,11 @@ test("category switches gate before files and remain independent; unknown source
     [owned("skill", { id: "opencode" }, { ...externalRequest, action: "skill" }), { reviewSkills: false }],
   ]
   for (const [value, disabled] of cases) {
-    assert.equal((await collectHostEvidence(value, { ...options, ...disabled }, signal(), files.access)).status, "disabled")
+    assert.equal((await collectHostOperation(value, { ...options, ...disabled }, signal(), files.access)).status, "disabled")
   }
   for (const [tool, action] of [["custom_shell", "shell"], ["mcp_server_tool", "shell"], ["execute", "shell"],
     ["bash", "shell"], ["apply_patch", "edit"], ["custom_read", "external_directory"]]) {
-    const result = await collectHostEvidence(owned(tool, {}, { ...externalRequest, action }), options, signal(), files.access)
+    const result = await collectHostOperation(owned(tool, {}, { ...externalRequest, action }), options, signal(), files.access)
     assert.equal(result.status, tool === "execute" ? "unsupported" : "ready", `${tool}/${action}`)
     if (result.status === "ready") {
       assert.equal(result.evidence.kind, "tool", "Native-looking actions never imply native tool origin")
@@ -517,7 +517,7 @@ test("category switches gate before files and remain independent; unknown source
     }
   }
   const skill = owned("skill", { id: "opencode" }, { ...externalRequest, action: "skill", resources: ["opencode"] })
-  assert.equal((await collectHostEvidence(skill, options, signal(), files.access)).status, "unsupported",
+  assert.equal((await collectHostOperation(skill, options, signal(), files.access)).status, "unsupported",
     "Missing current registry instructions remain manual")
   assert.deepEqual(files.calls, [])
   const edit = await ready(owned(), { ...options, reviewBash: false, reviewExternalDirectories: false, reviewSkills: false, reviewTools: false }, files.access)
@@ -560,7 +560,7 @@ test("parent cancellation rejects rather than becoming an optional source omissi
   const pending = new Promise<string>(resolve => { settle = resolve })
   const acquiring = new Promise<void>(resolve => { started = resolve }), parent = new AbortController()
   const access = new FileAccess({ realpath: async () => { started(); return pending }, open: (async () => { throw Error("must not open") }) as FileIO["open"] })
-  const work = withDeadline(parent.signal, 1000, s => collectHostEvidence(shell("cat source.py"), options, s, access))
+  const work = withDeadline(parent.signal, 1000, s => collectHostOperation(shell("cat source.py"), options, s, access))
   await acquiring
   // Cancel the actual parent while I/O is held. A short wall-clock race could
   // instead expire the optional file sub-budget first, which legitimately omits it.
@@ -572,6 +572,6 @@ test("parent cancellation rejects rather than becoming an optional source omissi
   assert.equal(access.outstanding, 0)
   const canceled = new AbortController(), files = io()
   canceled.abort(new Error("parent canceled"))
-  await assert.rejects(collectHostEvidence(owned(), options, canceled.signal, files.access), /parent canceled/)
+  await assert.rejects(collectHostOperation(owned(), options, canceled.signal, files.access), /parent canceled/)
   assert.deepEqual(files.calls, [])
 })

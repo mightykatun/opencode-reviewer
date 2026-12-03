@@ -1,7 +1,6 @@
 import type { OpenCodeClient } from "@opencode/client"
 import type { Config } from "./config.js"
 import type { PromptSet } from "./prompts.js"
-import { hostRequestWire } from "./host-request.js"
 import { readHostEvidence } from "./host-evidence-reader.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import { review, type ReviewerDependencies } from "./reviewer.js"
@@ -40,9 +39,7 @@ export function evaluateHostReview(client: OpenCodeClient, snapshot: HostRequest
     const sessionInstructions = loadSessionInstructions
       ? await sessionInstructionsSnapshot(loadSessionInstructions, signal) : captured.sessionInstructions
     signal.throwIfAborted()
-    const wire = hostRequestWire(snapshot)
-    if (!wire) throw new Error(uiText.review.evidenceUnavailable)
-    const owned = await readHostEvidence(client, snapshot.scope, wire, config, signal, access)
+    const owned = await readHostEvidence(client, snapshot, config, signal, access)
     signal.throwIfAborted()
     if (!owned) throw new Error(uiText.review.evidenceUnavailable)
     if (owned.result.status !== "ready") return null

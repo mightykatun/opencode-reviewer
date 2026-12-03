@@ -73,17 +73,15 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     signal.throwIfAborted()
     return value.id === sessionID && value.location.directory === scope.location.directory
   }
-  const currentEpoch = async (signal: AbortSignal) => {
+  const currentEpoch = (signal: AbortSignal) => {
     signal.throwIfAborted()
-    const epoch = await owned(signal, companion.epoch(signal))
-    signal.throwIfAborted()
-    return epoch === scope.epoch
+    return companion.epoch === scope.epoch
   }
   const get = async (sessionID: string, requestID: string, signal: AbortSignal) => {
-    if (!await session(sessionID, signal) || !await currentEpoch(signal)) return
+    if (!await session(sessionID, signal) || !currentEpoch(signal)) return
     const value = snapshotRequest(await owned(signal, client.permission.get({ sessionID, requestID }, options(signal))), scope)
     signal.throwIfAborted()
-    return value?.request.sessionID === sessionID && value.request.id === requestID && await currentEpoch(signal) ? value : undefined
+    return value?.request.sessionID === sessionID && value.request.id === requestID && currentEpoch(signal) ? value : undefined
   }
   const reply = async (snapshot: HostRequestSnapshot, signal: AbortSignal, dispatch: () => boolean,
     decision: NativeDecision, message?: string): Promise<OnceSubmission> => {
@@ -145,16 +143,16 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
       return values as readonly HostRequestSnapshot[]
     },
     async pendingScope(signal) {
-      if (!await currentEpoch(signal)) throw Error("Pending permission scope unavailable")
+      if (!currentEpoch(signal)) throw Error("Pending permission scope unavailable")
       const raw = await owned(signal, client.permission.request.list({ location: scope.location }, options(signal)))
       signal.throwIfAborted()
       const requests = readPendingInventory(raw, scope)
       if (!requests) throw Error("Pending permission location unavailable")
-      if (!await currentEpoch(signal)) throw Error("Pending permission connection replaced")
+      if (!currentEpoch(signal)) throw Error("Pending permission connection replaced")
       return requests
     },
     async list(sessionID, signal) {
-      if (!await session(sessionID, signal) || !await currentEpoch(signal)) throw Error("Pending permission scope unavailable")
+      if (!await session(sessionID, signal) || !currentEpoch(signal)) throw Error("Pending permission scope unavailable")
       const raw = await owned(signal, client.permission.list({ sessionID }, options(signal)))
       signal.throwIfAborted()
       if (!Array.isArray(raw) || raw.length > 16384) throw Error("Pending permissions unavailable")
@@ -164,7 +162,7 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
         if (!projected || projected.request.sessionID !== sessionID || ids.has(projected.request.id)) throw Error("Pending permission identity unavailable")
         ids.add(projected.request.id); requests.push(projected)
       }
-      if (!await currentEpoch(signal)) throw Error("Pending permission connection replaced")
+      if (!currentEpoch(signal)) throw Error("Pending permission connection replaced")
       return requests
     },
     once: (snapshot, signal, dispatch) => reply(snapshot, signal, dispatch, "once"),

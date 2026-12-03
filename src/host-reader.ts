@@ -1,11 +1,10 @@
 import type { OpenCodeClient } from "@opencode/client"
-import { hostJSONBytes, readHostEnvelope, readHostInvocation, sameHostJSON, sameRequest, snapshotRequest } from "./host-request.js"
+import { sameHostJSON, sameRequest, snapshotRequest } from "./host-request.js"
 import { bindHostInvocation } from "./host-invocation.js"
 import { loadHostConversationContext, type HostConversationContext } from "./host-context.js"
-import { withDeadline } from "./deadline.js"
 import { transportOwnership } from "./transport-ownership.js"
 import type { CompanionAccess } from "./companion-access.js"
-import type { HostInvocation, HostRequestSnapshot, HostScope } from "./host-types.js"
+import type { HostInvocation, HostRequestSnapshot } from "./host-types.js"
 import { registeredInvocationProject } from "./host-project.js"
 import { SessionAncestry } from "./session-ancestry.js"
 
@@ -29,18 +28,13 @@ export async function bindPendingInvocation(client: HostReaderClient, snapshot: 
   const { scope, request } = snapshot
   signal.throwIfAborted()
   const owned = <T>(work: Promise<T>) => transportOwnership(signal)?.track(work) ?? work
-  const raw = await access.invocation(request.sessionID, request.id, signal)
+  const capture = await access.read({ sessionID: request.sessionID, requestID: request.id }, signal)
   signal.throwIfAborted()
-  const result = readHostEnvelope(raw, { request: hostJSONBytes, invocation: hostJSONBytes })
-  if (!result) return
-  const fresh = snapshotRequest(result.request, scope)
-  if (!fresh || !sameRequest(snapshot, fresh)) return
-  const captured = readHostInvocation(result.invocation)
-  if (!captured) return
+  if (!capture || !sameRequest(snapshot, capture.snapshot)) return
   const options = { location: scope.location, signal }
   const message = await owned(client.session.message.get({ sessionID: request.sessionID, messageID: request.source!.assistantID }, options))
   signal.throwIfAborted()
-  const invocation = bindHostInvocation(snapshot, request.sessionID, message, captured)
+  const invocation = bindHostInvocation(snapshot, request.sessionID, message, capture.invocation)
   return invocation && { snapshot, invocation }
 }
 
@@ -112,23 +106,5 @@ export async function finalizePendingInvocation(client: HostReaderClient, curren
     signal.throwIfAborted()
     if (!sameHostJSON(registered, current.registeredProject)) return
   }
-  const epoch = await owned(access.epoch(signal))
-  signal.throwIfAborted()
-  if (epoch !== scope.epoch) return
-  return current
-}
-
-/** A read-only boundary using the connected client and companion epoch.
- * Root intent stays separate from exact invocation identity. Code Mode binds only
- * the outer call; the judge receives inner-linkage uncertainty as operation evidence.
- * Missed outer/direct captures remain unavailable instead of guessing linkage.
- */
-export async function readPendingInvocation(client: HostReaderClient, at: HostScope, pending: unknown,
-  parent: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
-  const snapshot = snapshotRequest(pending, at)
-  if (!snapshot?.request.source) return
-  return withDeadline(parent, 5000, async signal => {
-    const current = await preparePendingInvocation(client, snapshot, signal, access)
-    return current && finalizePendingInvocation(client, current, signal, access)
-  }, "Pending invocation lookup")
+  return access.epoch === scope.epoch ? current : undefined
 }

@@ -23,7 +23,7 @@ async function review(...args: Parameters<typeof reviewWithMetadata>) {
   return result
 }
 import { BUILTIN_PROMPTS, CONTRACT, CORRECTION, correctionPrompt, loadPrompts, reviewContract } from "../src/prompts.js"
-import { collectHostEvidence } from "../src/host-evidence.js"
+import { attachHostConversation, collectHostOperation } from "../src/host-evidence.js"
 import { FileAccess } from "../src/file-access.js"
 import { shellEvidence, editEvidence, directoryEvidence, nativeInvocation, verdictEvidence } from "./review-fixtures.js"
 import type { ReviewProgress } from "../src/types.js"
@@ -634,14 +634,16 @@ test("redirects are not followed and cannot forward review evidence", async (t) 
 
 test("edit evidence uses its own assessment and fixed correction, retaining partial coverage", async (t) => {
   const { config, requests } = await endpoint(t, (index, res) => res.end(envelope(index % 2 ? '{"safe":false,"reason":"Decisive reason.","desc":"Partial review: deleted file content omitted."}' : '{"safe":"yes","reason":"Decisive reason.","desc":"bad type"}')))
-  const collected = await collectHostEvidence(nativeInvocation("patch", {
+  const invocation = nativeInvocation("patch", {
     patchText: "*** Begin Patch\n*** Update File: config\n@@\n-false\n+true\n*** Delete File: data\n*** End Patch",
   }, { diff: "raw secret aggregate", files: [
     { file: "config", status: "modified", patch: "-false\n+true\n" },
     { file: "data", status: "deleted", patch: "omitted secret" },
-  ] }, "/project", ["config", "data"]), { ...config, maxFiles: 1, maxEvidenceBytes: 100 }, signal(), new FileAccess())
+  ] }, "/project", ["config", "data"])
+  const collected = await collectHostOperation(invocation, { ...config, maxFiles: 1, maxEvidenceBytes: 100 }, signal(), new FileAccess())
   assert.ok(collected.status === "ready" && collected.evidence.kind === "edit")
-  const edit = collected.evidence
+  const edit = attachHostConversation(invocation, collected.evidence)
+  assert.ok(edit.kind === "edit")
   assert.equal(edit.partial, true)
   assert.deepEqual(edit.changes.map(change => change.status), ["included", "omitted"])
   const customDir = await mkdtemp(path.join(tmpdir(), "review-prompts-"))
