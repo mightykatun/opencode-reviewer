@@ -11,4 +11,6 @@ const files = inventory.map((file) => {
   assert.ok(!["test/smoke-runtime.test.mjs", "test/release-artifact-smoke.test.mjs", "test/npm-cli-smoke.test.mjs"].includes(file), "Host, built-package and actual npm CLI fixtures run separately")
   return fileURLToPath(new URL(`../${file}`, import.meta.url))
 })
-execFileSync(process.execPath, ["--test", ...files], { cwd: root, stdio: "inherit" })
+// OpenTUI's Node backend needs node:ffi, which Node 26.4.0 still keeps behind this flag.
+// Later Node 26 releases accept the flag and expose node:ffi by default.
+execFileSync(process.execPath, ["--experimental-ffi", "--test", ...files], { cwd: root, stdio: "inherit" })
