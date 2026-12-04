@@ -24,18 +24,22 @@ test("extended host checks are explicitly manual, read-only, and use the Node fl
   const actions = [...workflow.matchAll(/uses: actions\/([\w-]+)@(\S+)/g)]
   assert.equal(actions.length, 6)
   for (const [, name, sha] of actions) assert.equal(sha, pins[name])
+  // A stalled package mirror once took 770 s of the 15 minute check budget. Bound
+  // each download attempt, retry it and cap the whole install step.
+  const apt = "sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30"
+  assert.equal([...workflow.matchAll(/ install --yes --no-install-recommends [^\n]+\n        timeout-minutes: 5\n/g)].length, 2)
   const check = workflow.split("\n  check:\n")[1].split("\n  runtime:\n")[0]
   const commands = [...check.matchAll(/^      - run: (.+)$/gm)].map((match) => match[1])
   assert.deepEqual(commands, ["npm ci --ignore-scripts", "mkdir -p /tmp/opencode", "npm run typecheck && npm test && npm run test:helpers", "npm run check:package",
     "node --test test/release-artifact-smoke.test.mjs", 'npm install --global --prefix "$RUNNER_TEMP/reviewer-npm" npm@12.2.0 --ignore-scripts --no-audit --no-fund',
     'echo "$RUNNER_TEMP/reviewer-npm/bin" >> "$GITHUB_PATH"', 'echo "NPM_CONFIG_PREFIX=$RUNNER_TEMP/reviewer-npm" >> "$GITHUB_ENV"',
     "node --test test/npm-cli-smoke.test.mjs",
-    "sudo apt-get update && sudo apt-get install --yes tmux", "npm run test:runtime-cleanup"])
+    `${apt} update && ${apt} install --yes --no-install-recommends tmux`, "npm run test:runtime-cleanup"])
   const runtime = workflow.split("\n  runtime:\n")[1]
   assert.doesNotMatch(runtime.split("    steps:\n")[0], /\$\{\{\s*runner\./,
     "runner context is unavailable in job-level configuration")
   assert.deepEqual([...runtime.matchAll(/^      - run: (.+)$/gm)].map(m => m[1]), ["npm ci --ignore-scripts",
-    "sudo apt-get update && sudo apt-get install --yes tmux git python3",
+    `${apt} update && ${apt} install --yes --no-install-recommends tmux git python3`,
     'echo "OPENCODE_BIN=$RUNNER_TEMP/reviewer-host/node_modules/@opencode/cli-linux-x64/bin/opencode" >> "$GITHUB_ENV"',
     'node scripts/ci-host.mjs resolve',
     'npm install --prefix "$RUNNER_TEMP/reviewer-host" --ignore-scripts --no-audit --no-fund "@opencode/cli-linux-x64@$OPENCODE_HOST_VERSION"',
