@@ -1,10 +1,10 @@
-// Inventory owner: human-reply-race/same-step-steering/root-blocker-child-progress/policy-edit-pending/restart-shared-stats/server-state-upgrade scenarios, no flags; linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
+// Inventory owner: human-reply-race/same-step-steering/root-blocker-child-progress/policy-edit-pending/policy-directory-replaced/restart-shared-stats/server-state-upgrade scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
 // Headless server decision lifecycle: native reply arbitration, same-step steering siblings, per-session
 // head ordering under a manual root blocker, policy edits while pending and service restart with shared
 // v2 statistics. One managed service at a time, driven only through the public HTTP API.
 import assert from "node:assert/strict"
 import { createHash, randomBytes } from "node:crypto"
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { runtimeArguments } from "./runtime-inventory.mjs"
@@ -21,6 +21,7 @@ const limitations = [
     "same-step-steering": "Two shell calls in one assistant step. The sibling rejection is the host's own effect of the one steering write.",
     "root-blocker-child-progress": "Parent and child sessions share one location. Cross-location descendants are covered by the worktree fixtures.",
     "policy-edit-pending": "Policy edits replace the file atomically. Prompt directory changes and invalid JSON are source-tested.",
+    "policy-directory-replaced": "The policy directory is renamed and recreated while a real native permission has an armed countdown.",
     "restart-shared-stats": "The service is stopped through its supervised tmux session and started again on the same state root. Pending permissions do not survive a host restart, so recovery of a pending request is source-tested.",
     "server-state-upgrade": "Synthetic 2.8 files stand in for a real v1 database. Their bytes and metadata are compared, never their contents.",
   }[scenario],
@@ -203,6 +204,37 @@ try {
     assert.equal(history.total, 1, "One final report for the permission, the re-review superseded the first")
     assert.equal(history.record.outcome, "auto")
     assert.equal(history.record.context.permission, asked.data.id)
+  } else if (scenario === "policy-directory-replaced") {
+    await fixture.writePolicy(policy({ autoApproveDelaySeconds: 15 }))
+    await fixture.startService()
+    const client = fixture.client()
+    const session = await client.session.create({ title: "Headless policy directory", location })
+    const original = await fixture.verified({ enabled: true })
+    await client.session.prompt({ sessionID: session.id, text: "Run the headless marker command." })
+    const asked = await until("native permission", () => fixture.asked(session.id)[0])
+    const first = await until("armed countdown", async () => {
+      const row = viewOf(await snapshot(), asked.data.id)
+      return row?.view.autoApproval?.status === "countdown" && row
+    })
+    assert.ok(first.view.autoApproval.seconds > 10)
+    const directory = path.dirname(fixture.policyFile)
+    await rename(directory, `${directory}-previous`)
+    await mkdir(directory, { mode: 0o700 })
+    await fixture.writePolicy(policy({ autoApprove: false, autoApproveDelaySeconds: 15 }))
+    await until("replacement policy accepted", async () => {
+      const value = await snapshot()
+      assert.equal(value.nonce, original.nonce, "The plugin runtime remains the same across directory replacement")
+      return value.automation?.autoApprove === false && viewOf(value, asked.data.id)?.view.status === "complete"
+    }, 10000)
+    // Wait beyond the original deadline. An unchanged old watch would dispatch.
+    await sleep(16000)
+    assert.equal(replied(asked.data.id).length, 0)
+    assert.equal((await client.permission.list({ sessionID: session.id }))[0]?.id, asked.data.id)
+    assert.equal(result.reviewPOSTs.length, 2)
+    await fixture.writePolicy(policy({ autoApproveDelaySeconds: 1 }))
+    await until("new directory remains watched", () => replied(asked.data.id).length === 1, 30000)
+    assert.equal(replied(asked.data.id)[0].data.reply, "once")
+    assert.equal(result.reviewPOSTs.length, 3)
   } else if (scenario === "restart-shared-stats") {
     await fixture.writePolicy(policy())
     await fixture.startService()

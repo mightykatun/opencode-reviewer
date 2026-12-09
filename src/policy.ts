@@ -1,4 +1,4 @@
-import { constants, watch, type FSWatcher } from "node:fs"
+import { constants, watch, watchFile, unwatchFile, type FSWatcher } from "node:fs"
 import { open } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -135,14 +135,13 @@ function sectionKey(value: unknown, error: string | undefined): string {
 
 export interface PolicyWatcherOptions {
   debounceMs?: number
-  /** Retry interval while the directory or watcher is unavailable. */
+  /** Policy pathname polling and unavailable-watcher retry interval. */
   retryMs?: number
   load?: (file: string, signal: AbortSignal) => Promise<PolicySnapshot>
 }
 
-/** Publishes complete validated generations. Watching the directory covers
- * atomic replacement, creation and deletion. A failed watch falls back to a
- * bounded retry so a later file still takes effect without a restart. */
+/** Fast directory events plus native policy-path polling. Path polling also
+ * recovers hosts whose directory watch remains stale after reattachment. */
 export class PolicyWatcher {
   private watcher?: FSWatcher
   private timer?: ReturnType<typeof setTimeout>
@@ -156,6 +155,12 @@ export class PolicyWatcher {
   private readonly retryMs: number
   private readonly load: NonNullable<PolicyWatcherOptions["load"]>
   private readonly controller = new AbortController()
+  private readonly policyChanged = () => {
+    if (this.controller.signal.aborted) return
+    this.closeWatcher()
+    this.observe()
+    this.schedule()
+  }
 
   constructor(readonly file: string, private onChange: (change: PolicyChange) => void, parent: AbortSignal, options: PolicyWatcherOptions = {}) {
     this.debounceMs = options.debounceMs ?? 250
@@ -170,6 +175,7 @@ export class PolicyWatcher {
   /** Watch before reading so edits during startup also invalidate the reading. */
   async start(): Promise<PolicyGeneration> {
     this.controller.signal.throwIfAborted()
+    watchFile(this.file, { persistent: false, interval: this.retryMs }, this.policyChanged)
     this.observe()
     await this.reload()
     this.controller.signal.throwIfAborted()
@@ -180,10 +186,13 @@ export class PolicyWatcher {
     if (this.controller.signal.aborted || this.watcher) return
     const directory = path.dirname(this.file), name = path.basename(this.file)
     try {
-      this.watcher = watch(directory, { persistent: false }, (_event, changed) => {
+      const watcher = this.watcher = watch(directory, { persistent: false }, (_event, changed) => {
         if (changed === null || changed === undefined || changed.toString() === name) this.schedule()
       })
-      this.watcher.on("error", () => { this.closeWatcher(); this.scheduleRetry() })
+      watcher.on("error", () => {
+        if (this.watcher !== watcher) return
+        this.closeWatcher(); this.scheduleRetry()
+      })
     } catch { this.scheduleRetry() }
   }
 
@@ -238,6 +247,7 @@ export class PolicyWatcher {
 
   dispose() {
     this.controller.abort()
+    unwatchFile(this.file, this.policyChanged)
     if (this.timer) clearTimeout(this.timer)
     if (this.retry) clearTimeout(this.retry)
     this.timer = undefined; this.retry = undefined

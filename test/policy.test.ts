@@ -217,3 +217,90 @@ test("the watcher starts before its directory exists and catches up through its 
   await until("late directory", () => changes.length === 2)
   assert.equal(changes[1]!.generation.tui?.notify, true)
 })
+
+test("the watcher follows a replaced parent directory and stops publishing after disposal", async t => {
+  const dir = await mkdtemp(path.join("/tmp/opencode", "reviewer-policy-parent-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const watched = path.join(dir, "opencode")
+  const replacement = path.join(dir, "replacement")
+  await mkdir(watched, { mode: 0o700 })
+  await mkdir(replacement, { mode: 0o700 })
+  const file = path.join(watched, "opencode-reviewer.json")
+  const policy = { server: { ...server, autoApprove: false }, tui: { notify: false } }
+  await writeFile(file, JSON.stringify({ server, tui: policy.tui }), { mode: 0o600 })
+  await writeFile(path.join(replacement, path.basename(file)), JSON.stringify(policy), { mode: 0o600 })
+  const changes: PolicyChange[] = []
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const watcher = new PolicyWatcher(file, change => changes.push(change), controller.signal, { debounceMs: 20, retryMs: 50 })
+  const first = await watcher.start()
+  assert.equal(first.server?.config.autoApprove, true)
+  assert.equal(changes.length, 1)
+
+  await rename(watched, path.join(dir, "previous"))
+  await rename(replacement, watched)
+  await until("replacement parent policy", () => watcher.current?.server?.config.autoApprove === false)
+  const replaced = watcher.current!
+  assert.ok(replaced.id > first.id)
+  assert.equal(replaced.tui?.notify, false)
+  assert.equal(changes.at(-1)!.changed.server, true)
+
+  const replacementCount = changes.length
+  await writeFile(path.join(watched, "unrelated.txt"), "unrelated", { mode: 0o600 })
+  await sleep(300)
+  assert.equal(changes.length, replacementCount, "an unrelated file in the replacement directory publishes nothing")
+  await writeFile(file, JSON.stringify({ tui: policy.tui, server: policy.server }, null, 2), { mode: 0o600 })
+  await sleep(300)
+  assert.equal(changes.length, replacementCount, "identical effective settings in the replacement directory publish nothing")
+  assert.equal(watcher.current, replaced)
+
+  await writeFile(file, JSON.stringify({ ...policy, server: { ...policy.server, model: "after-replacement" } }), { mode: 0o600 })
+  await until("edit in replacement parent", () => watcher.current?.server?.config.model === "after-replacement")
+  assert.equal(changes.length, replacementCount + 1)
+  assert.equal(watcher.current?.id, replaced.id + 1)
+  assert.deepEqual(changes.at(-1)!.changed, { server: true, tui: false })
+  assert.equal(watcher.current?.server?.config.autoApprove, false)
+
+  const last = watcher.current
+  const finalCount = changes.length
+  watcher.dispose()
+  await writeFile(file, JSON.stringify({ server }), { mode: 0o600 })
+  await sleep(300)
+  assert.equal(changes.length, finalCount, "a disposed watcher publishes nothing after a replacement directory edit")
+  assert.equal(watcher.current, last)
+})
+
+test("replacing the parent with the same effective policy preserves the generation and observes later edits", async t => {
+  const dir = await mkdtemp(path.join("/tmp/opencode", "reviewer-policy-parent-identical-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const watched = path.join(dir, "opencode")
+  const replacement = path.join(dir, "replacement")
+  await mkdir(watched, { mode: 0o700 })
+  await mkdir(replacement, { mode: 0o700 })
+  const file = path.join(watched, "opencode-reviewer.json")
+  await writeFile(file, JSON.stringify({ server, tui: { notify: false } }), { mode: 0o600 })
+  await writeFile(path.join(replacement, path.basename(file)), JSON.stringify({
+    tui: { notify: false },
+    server: { model: server.model, autoApprove: true, baseURL: server.baseURL },
+  }, null, 2), { mode: 0o600 })
+  const changes: PolicyChange[] = []
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const watcher = new PolicyWatcher(file, change => changes.push(change), controller.signal, { debounceMs: 20, retryMs: 50 })
+  const first = await watcher.start()
+  assert.equal(changes.length, 1)
+
+  await rename(watched, path.join(dir, "previous"))
+  await rename(replacement, watched)
+  await sleep(300)
+  assert.equal(changes.length, 1, "a replacement with the same effective policy publishes nothing")
+  assert.equal(watcher.current, first)
+
+  await writeFile(file, JSON.stringify({ server: { ...server, autoApprove: false }, tui: { notify: false } }), { mode: 0o600 })
+  await until("edit after identical parent replacement", () => watcher.current?.server?.config.autoApprove === false)
+  assert.equal(changes.length, 2)
+  assert.equal(watcher.current?.id, first.id + 1)
+  assert.deepEqual(changes[1]!.changed, { server: true, tui: false })
+  await sleep(300)
+  assert.equal(changes.length, 2, "continued observation does not duplicate the changed generation")
+})

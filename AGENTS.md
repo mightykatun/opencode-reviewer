@@ -46,7 +46,7 @@ Focused checks are `smoke-v2-review.mjs` scenarios unless another file is named:
 | --- | --- |
 | Viewer lifecycle (cold startup against an existing advisory, attach and detach, viewer settings and custom sounds) | `smoke-v2-lifecycle.mjs` `cold-startup`, `viewer-attach-detach`, `viewer-settings-sounds` |
 | Server engine on the managed service (policy file, ledger, history, no terminal) | `smoke-v2-headless.mjs` `advisory`, `once`, `steering`, `unconfigured` |
-| Server decision lifecycle (reply arbitration, same-step steering, session heads, policy edits, restart, 2.8 state) | `smoke-v2-headless-lifecycle.mjs` `human-reply-race`, `same-step-steering`, `root-blocker-child-progress`, `policy-edit-pending`, `restart-shared-stats`, `server-state-upgrade` |
+| Server decision lifecycle (reply arbitration, same-step steering, session heads, policy edits, restart, 2.8 state) | `smoke-v2-headless-lifecycle.mjs` `human-reply-race`, `same-step-steering`, `root-blocker-child-progress`, `policy-edit-pending`, `policy-directory-replaced`, `restart-shared-stats`, `server-state-upgrade` |
 | Viewer reconnect and stalls | `viewer-reconnect-idle`, `viewer-reconnect-countdown`, `viewer-stalled-stream` |
 | Review modes | `advisory`, `normal`, `fast` |
 | Steering rejection and steered notifications | `smoke-v2-steering.mjs` `normal-steering`, `fast-steering`, `normal-steering-cap` |

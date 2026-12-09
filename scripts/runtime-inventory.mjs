@@ -16,7 +16,7 @@ export const runtimeInventory = {
     requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-worktree.mjs": host(["normal-worktree-descendant", "normal-removed-worktree"], [], { requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-headless.mjs": host(["advisory", "once", "steering", "unconfigured"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
-  "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "restart-shared-stats", "server-state-upgrade"], [],
+  "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"], [],
     { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"], timeoutMs: 480000 }),
   "smoke-notification-desktop.ts": { classification: "interactive", scenarios: ["default"], default: "default", flags: ["all", "sounds", "click", "critical"],
     rules: [], exactlyOne: ["all", "sounds", "click"], requires: ["linux", "desktop-bus", "audio-player", "source", "tsx"], hosts: 0, timeoutMs: 180000 },
@@ -89,7 +89,7 @@ export const runtimeProfiles = {
     ["smoke-v2-worktree.mjs", "normal-worktree-descendant"],
     ["smoke-v2-worktree.mjs", "normal-removed-worktree"],
     ...["advisory", "once", "steering", "unconfigured"].map(scenario => ["smoke-v2-headless.mjs", scenario]),
-    ...["human-reply-race", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "restart-shared-stats", "server-state-upgrade"].map(scenario => ["smoke-v2-headless-lifecycle.mjs", scenario]),
+    ...["human-reply-race", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"].map(scenario => ["smoke-v2-headless-lifecycle.mjs", scenario]),
   ],
   "v2-permissions": [
     ["smoke-v2-review.mjs", "normal-edit"], ["smoke-v2-review.mjs", "normal-directory-edit"],
