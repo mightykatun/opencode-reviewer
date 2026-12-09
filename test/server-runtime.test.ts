@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
 import { DatabaseSync } from "node:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
@@ -128,6 +129,101 @@ const manualRequest = (id: string) => ({ id, sessionID: "ses_root", action: "she
 const birth = (id: string) => ({ type: "permission.asked", location, data: manualRequest(id) })
 const answer = (id: string, reply = "once") => ({ type: "permission.replied", location, data: { sessionID: "ses_root", requestID: id, reply } })
 const key = (id: string) => decisionKey(location, "ses_root", id)
+
+/** Hold only reconnect delays. Hosting's separate 30-second wait remains native. */
+function reconnectSleeps(t: { mock: { method: (...args: any[]) => any } }) {
+  const native = timers.setTimeout
+  const waits: { ms: number; signal: AbortSignal; release(): void }[] = []
+  t.mock.method(timers, "setTimeout", (ms: number, value: unknown, options: { signal: AbortSignal }) => {
+    if (ms > 5000) return native(ms, value, options)
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => { options.signal.removeEventListener("abort", abort); reject(options.signal.reason) }
+      waits.push({ ms, signal: options.signal, release: () => { options.signal.removeEventListener("abort", abort); resolve() } })
+      options.signal.addEventListener("abort", abort, { once: true })
+      if (options.signal.aborted) abort()
+    })
+  })
+  return waits
+}
+
+for (const failure of ["throw", "eof"]) test(`native ${failure} subscriptions back off until a reconciled stable stream and abort their sleep`, async t => {
+  const host = fakeHost(), events = new EventEmitter()
+  let subscriptions = 0, now = performance.now()
+  t.mock.method(performance, "now", () => now)
+  const waits = reconnectSleeps(t)
+  t.mock.method(host.ctx.event, "subscribe", ({ signal }: { signal: AbortSignal }) => ({
+    async *[Symbol.asyncIterator]() {
+      if (++subscriptions <= 6) {
+        if (failure === "throw") throw Error("Synthetic subscription failure")
+        return
+      }
+      for await (const [event] of on(events, "event", { signal })) {
+        if (!event) return
+        yield event
+      }
+    },
+  }))
+  const f = await runtimeFixture(t, { policy: { server: { ...serverPolicy, autoApprove: false } } }, host)
+  for (const [index, ms] of [250, 500, 1000, 2000, 4000, 5000].entries()) {
+    await nextTurn()
+    assert.equal(waits[index]?.ms, ms)
+    assert.equal(subscriptions, index + 1)
+    waits[index]!.release()
+  }
+  await nextTurn()
+  assert.equal(subscriptions, 7)
+  await f.runtime.engine()!.refresh.refresh()
+  now += 5001
+  events.emit("event", null)
+  await nextTurn()
+  assert.equal(waits[6]?.ms, 250, "accepted inventory and a stable idle stream reset backoff")
+  await f.life.stop()
+  await f.life.settled()
+  assert.equal(waits[6]!.signal.aborted, true)
+  assert.equal(subscriptions, 7, "disposal cancels the reconnect sleep without another subscription")
+})
+
+test("native stream loss fences an armed decision and stale inventories until the replacement reconciles", async t => {
+  const host = fakeHost(true), events = new EventEmitter(), waits = reconnectSleeps(t)
+  t.mock.method(host.ctx.event, "subscribe", ({ signal }: { signal: AbortSignal }) => ({
+    async *[Symbol.asyncIterator]() {
+      for await (const [event] of on(events, "event", { signal })) {
+        if (!event) return
+        yield event
+      }
+    },
+  }))
+  const baseURL = await safeJudge(t)
+  const f = await runtimeFixture(t, { ledger: () => new DecisionLedger(new DatabaseSync(":memory:")),
+    policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApproveDelaySeconds: 60 } } }, host)
+  const request = shellRequest("gap")
+  captureShell(f, request)
+  f.pending.push(request)
+  events.emit("event", { type: "permission.asked", location, data: request })
+  const engine = f.runtime.engine()!
+  await until("armed before gap", () => engine.controller.expeditable(request.id))
+  const attempt = engine.controller.views[0]!.review
+  const old = holdNextInventory(f)
+  void engine.refresh.refresh()
+  await old.started
+  events.emit("event", null)
+  await nextTurn()
+  assert.equal(engine.controller.expeditable(request.id), false)
+  old.release()
+  await nextTurn()
+  assert.equal(engine.controller.expeditable(request.id), false, "a pre-gap inventory cannot restore write health")
+  const replacement = holdNextInventory(f)
+  waits[0]!.release()
+  await replacement.started
+  assert.equal(engine.controller.expeditable(request.id), false, "subscription creation alone grants nothing")
+  await engine.controller.approveNow(request.id)
+  assert.deepEqual(f.replies, [])
+  replacement.release()
+  await nextTurn()
+  assert.equal(engine.controller.expeditable(request.id), true)
+  assert.equal(f.runtime.engine(), engine)
+  assert.equal(engine.controller.views[0]!.review, attempt, "recovery does not re-review or replace the countdown owner")
+})
 
 for (const phase of ["an active engine", "no engine", "an engine being replaced"]) {
   test(`exact manual replies resolve ledger rows with ${phase}`, async t => {

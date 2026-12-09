@@ -50,7 +50,7 @@ Focused checks are `smoke-v2-review.mjs` scenarios unless another file is named:
 | Viewer reconnect and stalls | `viewer-reconnect-idle`, `viewer-reconnect-countdown`, `viewer-stalled-stream` |
 | Review modes | `advisory`, `normal`, `fast` |
 | Steering rejection and steered notifications | `smoke-v2-steering.mjs` `normal-steering`, `fast-steering`, `normal-steering-cap` |
-| Steering follow-up context | `smoke-v2-steering.mjs` `normal-steering-follow-up` |
+| Steering follow-up context and native stream gaps | `smoke-v2-steering.mjs` `normal-steering-follow-up`, `normal-steering-stream-gap` |
 | Steering Cancel during verification | `smoke-v2-steering.mjs` `normal-steering-cancel-verification` |
 | Retrieval | `normal-retrieval` (also the native `ask_context` clarification and Asking), `normal-retrieval-model` (separate endpoint, model and credentials), `normal-large-source`, `normal-long-session` |
 | Skills | `normal-skill`, `fast-skill` |

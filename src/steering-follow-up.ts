@@ -42,10 +42,14 @@ const summaryInputBytes = 8192
 const maxReviewed = 256
 const maxCalls = 1024
 const maxSeen = 16384
+const maxOpen = 256
+const maxOpenBytes = 1024 * 1024
 
 function summaryInput(value: JSONValue): JSONValue {
-  return Buffer.byteLength(JSON.stringify(value)) <= summaryInputBytes ? value
-    : { omitted: "Input exceeds the 8 KiB summary limit." }
+  const serialized = JSON.stringify(value)
+  return Buffer.byteLength(serialized) <= summaryInputBytes
+    ? JSON.parse(serialized, (_key, item: JSONValue) => item && typeof item === "object" ? Object.freeze(item) : item) as JSONValue
+    : Object.freeze({ omitted: "Input exceeds the 8 KiB summary limit." })
 }
 
 /** Compact summary of reviewed evidence, never diffs, descriptions or schemas. */
@@ -55,7 +59,7 @@ export function rejectedOperation(evidence: HostReviewEvidence): RejectedOperati
       ...(evidence.operation.patchOperations ? { patchOperations: evidence.operation.patchOperations as unknown as JSONValue } : {}) }
     : evidence.kind === "external-directory" ? { ...evidence.operation.input, directories: evidence.permission.resources }
     : evidence.operation.input
-  return { category: evidence.kind, tool: evidence.tool, input: summaryInput(input) }
+  return Object.freeze({ category: evidence.kind, tool: evidence.tool, input: summaryInput(input) })
 }
 
 const callKey = (sessionID: string, assistantID: string, callID: string) => `${sessionID}\0${assistantID}\0${callID}`
@@ -64,9 +68,22 @@ const callKey = (sessionID: string, assistantID: string, callID: string) => `${s
  * persisted or carried across reconnection. Pairing follows request arrival order. */
 export class SteeringFollowUps {
   private reviewed = new Map<string, ReviewedOperation>()
-  private open = new Map<string, SteeringRecord[]>()
+  private open = new Map<string, Set<SteeringRecord>>()
+  /** Global insertion order and cached payload sizes, independent of session count. */
+  private openSizes = new Map<SteeringRecord, number>()
+  private openBytes = 0
   private calls = new Map<string, SteeringRecord>()
   private seen = new Map<string, Seen>()
+
+  private removeOpen(record: SteeringRecord) {
+    const size = this.openSizes.get(record)
+    if (size === undefined) return
+    this.openSizes.delete(record)
+    this.openBytes -= size
+    const queue = this.open.get(record.sessionID)
+    queue?.delete(record)
+    if (!queue?.size) this.open.delete(record.sessionID)
+  }
 
   /** Summary of a validated review's evidence, keyed by review ID. */
   observe(review: string, evidence: HostReviewEvidence) {
@@ -82,11 +99,23 @@ export class SteeringFollowUps {
     const reviewed = this.reviewed.get(review)
     this.reviewed.delete(review)
     if (!reviewed || !request.source) return
-    const queue = (this.open.get(request.sessionID) ?? []).filter(record =>
-      // A newer root user message ends older root-session steerings.
-      !(reviewed.root && record.root && record.rootMessageID !== reviewed.rootMessageID))
-    queue.push({ ...reviewed, sessionID: request.sessionID, assistantID: request.source.assistantID, callID: request.source.id, message })
+    // A newer root user message ends older root-session steerings.
+    for (const record of this.open.get(request.sessionID) ?? []) {
+      if (reviewed.root && record.root && record.rootMessageID !== reviewed.rootMessageID) this.removeOpen(record)
+    }
+    const record = Object.freeze({ ...reviewed, sessionID: request.sessionID,
+      assistantID: request.source.assistantID, callID: request.source.id, message })
+    const size = Buffer.byteLength(JSON.stringify(record))
+    if (size > maxOpenBytes) return
+    const queue = this.open.get(request.sessionID) ?? new Set<SteeringRecord>()
+    queue.add(record)
     this.open.set(request.sessionID, queue)
+    this.openSizes.set(record, size)
+    this.openBytes += size
+    for (const oldest of this.openSizes.keys()) {
+      if (this.openSizes.size <= maxOpen && this.openBytes <= maxOpenBytes) break
+      this.removeOpen(oldest)
+    }
   }
 
   /** Pair a newly seen request: the same tool call shares one steering, otherwise
@@ -98,13 +127,13 @@ export class SteeringFollowUps {
     const key = callKey(sessionID, assistantID, callID)
     let paired = this.calls.get(key)
     if (!paired && category) {
-      const queue = this.open.get(sessionID) ?? []
-      const index = queue.findIndex(record => record.assistantID !== assistantID && record.rejected.category === category)
-      if (index >= 0) {
-        paired = queue.splice(index, 1)[0]!
-        if (!queue.length) this.open.delete(sessionID)
+      for (const record of this.open.get(sessionID) ?? []) {
+        if (record.assistantID === assistantID || record.rejected.category !== category) continue
+        paired = record
+        this.removeOpen(record)
         this.calls.set(key, paired)
         for (const old of this.calls.keys()) { if (this.calls.size <= maxCalls) break; this.calls.delete(old) }
+        break
       }
     }
     this.seen.set(request.id, { sessionID, assistantID, callID, ...(category ? { category } : {}), ...(paired ? { paired } : {}) })
@@ -119,18 +148,25 @@ export class SteeringFollowUps {
     const seen = this.seen.get(requestID)
     this.seen.delete(requestID)
     if (!seen || seen.sessionID !== sessionID || seen.paired || !seen.category || (decision !== "once" && decision !== "always")) return
-    const queue = this.open.get(sessionID)?.filter(record => record.assistantID === seen.assistantID || record.rejected.category !== seen.category)
-    if (queue?.length) this.open.set(sessionID, queue)
-    else this.open.delete(sessionID)
+    for (const record of this.open.get(sessionID) ?? []) {
+      if (record.assistantID !== seen.assistantID && record.rejected.category === seen.category) this.removeOpen(record)
+    }
   }
 
   deleted(sessionID: string) {
-    this.open.delete(sessionID)
+    for (const record of this.open.get(sessionID) ?? []) this.removeOpen(record)
     for (const [id, seen] of this.seen) if (seen.sessionID === sessionID) this.seen.delete(id)
     for (const [key, record] of this.calls) if (record.sessionID === sessionID) this.calls.delete(key)
   }
 
-  clear() { this.reviewed.clear(); this.open.clear(); this.calls.clear(); this.seen.clear() }
+  clear() {
+    this.reviewed.clear()
+    this.open.clear()
+    this.openSizes.clear()
+    this.openBytes = 0
+    this.calls.clear()
+    this.seen.clear()
+  }
 
   /** Open records, oldest first, for tests and diagnostics. */
   pending(sessionID: string): readonly SteeringRecord[] { return [...this.open.get(sessionID) ?? []] }

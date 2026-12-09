@@ -97,7 +97,7 @@ test("session instructions selects one installed production host with the existi
 
 test("V2 acceptance includes each production review case exactly once and retains explicit synthetic classifications", () => {
   const cases = profilePlan("v2-acceptance")
-  assert.equal(cases.length, 75)
+  assert.equal(cases.length, 76)
   assert.equal(cases.length, new Set(cases.map(value => value.id)).size)
   assert.deepEqual(cases.filter(value => value.entrypoint === "scripts/smoke-v2-lifecycle.mjs").map(value => value.scenario),
     ["cold-startup", "viewer-attach-detach", "viewer-settings-sounds"])
@@ -109,7 +109,7 @@ test("V2 acceptance includes each production review case exactly once and retain
   assert.deepEqual([...runtimeInventory["smoke-v2-review.mjs"].scenarios].sort(), expectedReviews)
   assert.ok(reviews.every(value => value.classification === "production-host"))
   const steering = cases.filter(value => value.entrypoint === "scripts/smoke-v2-steering.mjs")
-  assert.deepEqual(steering.map(value => value.scenario).sort(), ["fast-steering", "normal-steering", "normal-steering-cancel-verification", "normal-steering-cap", "normal-steering-follow-up"])
+  assert.deepEqual(steering.map(value => value.scenario).sort(), ["fast-steering", "normal-steering", "normal-steering-cancel-verification", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap"])
   assert.ok(steering.every(value => value.classification === "production-host" && value.hosts === 1 && value.timeoutMs === 240000))
   const headless = cases.filter(value => value.entrypoint === "scripts/smoke-v2-headless.mjs")
   assert.deepEqual(headless.map(value => value.scenario).sort(), ["advisory", "once", "steering", "unconfigured"])

@@ -101,7 +101,8 @@ async function reviewerSetup(ctx) {
 }
 
 const { scenario } = runtimeArguments("smoke-v2-steering.mjs")
-const fast = scenario === "fast-steering", cap = scenario === "normal-steering-cap", followUp = scenario === "normal-steering-follow-up"
+const streamGap = scenario === "normal-steering-stream-gap"
+const fast = scenario === "fast-steering", cap = scenario === "normal-steering-cap", followUp = scenario === "normal-steering-follow-up" || streamGap
 const cancelHeld = scenario === "normal-steering-cancel-verification"
 const root = path.resolve(import.meta.dirname, ".."), host = process.env.OPENCODE_BIN ?? "opencode"
 const version = execFileSync(host, ["--version"], { encoding: "utf8" }).trim()
@@ -114,6 +115,7 @@ await mkdir(path.join(env.XDG_STATE_HOME, "opencode"), { mode: 0o700 })
 const project = path.join(temp, "project"), runtime = await smokeRuntime(temp)
 const fixture = { project, cancelHeld, monitor: path.join(artifacts, "monitor.json"), control: path.join(artifacts, "control.json"),
   verification: path.join(artifacts, "verification.json"),
+  gapControl: path.join(artifacts, "gap-control.json"), gapState: path.join(artifacts, "gap-state.json"),
   notifications: path.join(artifacts, "notifications.json") }
 const publishers = new Map()
 const publish = async (file, value) => {
@@ -123,6 +125,7 @@ const publish = async (file, value) => {
 }
 const errors = [], reviews = [], mains = [], results = []
 let sequence = 0, sessionID, server, service, completed = 0
+let correctedTurn
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "steering")
 const observe = () => readObservation(fixture.monitor, { optional: true })
 const until = async (label, check, timeout = 20000) => {
@@ -201,7 +204,8 @@ try {
         if (body.messages.at(-1).role === "tool") {
           results.push(body.messages.at(-1))
           // The corrected request is a new assistant step with text before its tool call.
-          if (followUp && results.length === 1) answer(pending, { role: "assistant", content: followUpText, tool_calls: [{ index: 0, id: "follow-up",
+           if (streamGap && results.length === 1) correctedTurn = pending
+           else if (followUp && results.length === 1) answer(pending, { role: "assistant", content: followUpText, tool_calls: [{ index: 0, id: "follow-up",
             type: "function", function: { name: "shell", arguments: JSON.stringify({ command: followUpCommand }) } }] }, "tool_calls")
           else { answer(pending, { role: "assistant", content: "Fixture complete." }); completed++ }
         } else mains.push(pending)
@@ -232,6 +236,38 @@ export default { id: production.id, setup(ctx) {
   return production.setup(new Proxy(ctx, { get(target, key) {
     return key === "permission" ? permission : Reflect.get(target, key)
   } }))
+} }
+ ` : streamGap ? helpers + `
+import production from ${serverBundle}
+import { setTimeout as sleep } from "node:timers/promises"
+const control = ${JSON.stringify(fixture.gapControl)}, state = ${JSON.stringify(fixture.gapState)}
+export default { id: production.id, async setup(ctx) {
+  const abort = new AbortController(), publisher = observationPublisher(state)
+  const record = { held: false, subscriptions: 0, ended: 0 }
+  let current
+  const event = { subscribe(options) {
+    if (record.held) throw Error("Injected native stream gap")
+    const local = current = new AbortController()
+    return { async *[Symbol.asyncIterator]() {
+      record.subscriptions++
+      void publisher.publish(record)
+      try { yield* ctx.event.subscribe({ ...options, signal: AbortSignal.any([options.signal, local.signal]) }) }
+      finally { record.ended++; void publisher.publish(record) }
+    } }
+  } }
+  const cleanup = await production.setup(new Proxy(ctx, { get(target, key) { return key === "event" ? event : Reflect.get(target, key) } }))
+  const loop = (async () => {
+    while (!abort.signal.aborted) {
+      const input = await readObservation(control, { optional: true })
+      if (input && input.hold !== record.held) {
+        record.held = input.hold
+        if (record.held) current?.abort()
+        await publisher.publish(record)
+      }
+      await sleep(30, undefined, { signal: abort.signal })
+    }
+  })().catch(error => { if (!abort.signal.aborted) throw error })
+  return async () => { abort.abort(); await cleanup(); await loop; await publisher.close() }
 } }
 ` : `export {default} from ${serverBundle}\n`)
   await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(bundle)}\n` + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
@@ -348,16 +384,34 @@ export default { id: production.id, setup(ctx) {
     await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, native: await observe() })
     console.log(`PASS V2 steering ${scenario}: ${artifacts}`)
   } else if (followUp) {
+    if (streamGap) {
+      await until("held corrected model turn", () => correctedTurn)
+      await publish(fixture.gapControl, { hold: true })
+      await until("native subscription ended", async () => {
+        const state = await readObservation(fixture.gapState, { optional: true })
+        return state?.held && state.ended === 1
+      })
+      await quiet(0, 1, 1500)
+      await publish(fixture.gapControl, { hold: false })
+      await until("replacement native subscription", async () => (await readObservation(fixture.gapState, { optional: true }))?.subscriptions === 2)
+      answer(correctedTurn, { role: "assistant", content: followUpText, tool_calls: [{ index: 0, id: "follow-up",
+        type: "function", function: { name: "shell", arguments: JSON.stringify({ command: followUpCommand }) } }] }, "tool_calls")
+    }
     await until("follow-up review", () => reviews.length === 2)
     assert.ok(JSON.stringify(results[0]).includes(message), "exact steering message with the closing sentence reaches the agent")
     const [system, user] = reviews[1].body.messages, evidence = JSON.parse(user.content)
-    assert.match(system.content, /steeringFollowUp is context for a previously rejected request/)
-    assert.equal(evidence.steeringFollowUp.steeringMessage, message)
-    assert.equal(evidence.steeringFollowUp.rejectedOperation.category, "shell")
-    assert.equal(evidence.steeringFollowUp.rejectedOperation.tool, "shell")
-    assert.equal(evidence.steeringFollowUp.rejectedOperation.input.command, "printf 'executed\\n' >> executed")
-    assert.deepEqual(evidence.steeringFollowUp.agentOutput, [{ type: "text", text: followUpText }])
-    assert.equal(evidence.steeringFollowUp.omittedOlderItems, undefined)
+    if (streamGap) {
+      assert.equal(evidence.steeringFollowUp, undefined, "a native stream gap drops optional steering linkage")
+      assert.doesNotMatch(system.content, /steeringFollowUp is context for a previously rejected request/)
+    } else {
+      assert.match(system.content, /steeringFollowUp is context for a previously rejected request/)
+      assert.equal(evidence.steeringFollowUp.steeringMessage, message)
+      assert.equal(evidence.steeringFollowUp.rejectedOperation.category, "shell")
+      assert.equal(evidence.steeringFollowUp.rejectedOperation.tool, "shell")
+      assert.equal(evidence.steeringFollowUp.rejectedOperation.input.command, "printf 'executed\\n' >> executed")
+      assert.deepEqual(evidence.steeringFollowUp.agentOutput, [{ type: "text", text: followUpText }])
+      assert.equal(evidence.steeringFollowUp.omittedOlderItems, undefined)
+    }
     const res = reviews[1].res
     sse(res, { content: JSON.stringify({ safe: true, reason: "A read-only listing follows the steering.", steering: null, desc: "Lists the project." }) })
     sse(res, {}, "stop"); res.end("data: [DONE]\n\n")
@@ -370,6 +424,7 @@ export default { id: production.id, setup(ctx) {
     assert.equal((await command({ type: "pending", sessionID })).length, 0)
     await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, native: await observe() })
     console.log(`PASS V2 steering ${scenario}: ${artifacts}`)
+    if (streamGap) console.log("Scope: Native in-process subscription loss is injected. Tool execution, replies and subsequent verdict evidence use the real host.")
   } else {
   const expected = cap ? 2 : 1
   await until("steered notifications", async () => (await notifications()).filter(item => item.kind === "steered").length === expected)

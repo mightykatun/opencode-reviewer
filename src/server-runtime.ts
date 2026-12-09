@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { open } from "node:fs/promises"
 import { constants } from "node:fs"
-import { setTimeout as sleep } from "node:timers/promises"
+import timers from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
@@ -561,6 +561,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const engineInstance: ServerEngine = {
       generation: generationID, client: verified, controller, refresh, heads, snapshots,
       event(event) {
+        if (event.type === "stream.lost") followUps.clear()
         if (event.type === "permission.asked") { events++; void refresh.refresh() }
         else if (event.type === "permission.replied") {
           events++
@@ -631,16 +632,16 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let soundReads = 0
   const subscriptions = new AbortController()
   lifecycle.addCleanup(() => subscriptions.abort())
-  void (async () => {
+  const eventLoop = (async () => {
     let attempt = 0
     while (!lifecycle.signal.aborted && !subscriptions.signal.aborted) {
+      const started = performance.now()
       try {
         const stream = ctx.event.subscribe({ types: ["permission.asked", "permission.replied", "session.deleted", "session.moved", "session.step.failed",
           "model.updated", "provider.updated"], signal: subscriptions.signal })
         // Start consuming the live subscription before reading either catalog.
         queueMicrotask(refreshPricing)
         eventsPendingReconcile = true
-        attempt = 0
         if (engine) { engine.event({ type: "stream.resumed", data: {} }) }
         for await (const raw of stream) {
           const event = raw as NativeEvent
@@ -674,13 +675,20 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         }
       } catch { /* Subscription ended. */ }
       if (lifecycle.signal.aborted || subscriptions.signal.aborted) return
+      // A reconciled stream must remain live for a full refresh budget before
+      // resetting backoff. Iterable creation and immediate EOF prove no recovery.
+      if (eventsHealthy && performance.now() - started >= 5000) attempt = 0
       // The stream ended without the plugin ending. Fence writes and resubscribe.
       eventsHealthy = false
       eventsPendingReconcile = false
+      // Invalidate pre-gap inventories and optional pairing state synchronously.
+      engine?.event({ type: "stream.lost", data: {} })
       changed()
-      await sleep(Math.min(5000, 250 * 2 ** Math.min(attempt++, 4)))
+      try { await timers.setTimeout(Math.min(5000, 250 * 2 ** Math.min(attempt++, 5)), undefined, { signal: subscriptions.signal }) }
+      catch { if (subscriptions.signal.aborted) return }
     }
   })()
+  lifecycle.addCleanup(async () => { subscriptions.abort(); await eventLoop })
 
   const hostingProjection = (): HostingProjection => {
     const state = hostingBinder.current

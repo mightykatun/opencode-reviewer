@@ -23,10 +23,11 @@ function evidence(kind: HostReviewEvidence["kind"], options: { session?: string;
 }
 
 /** Record a confirmed steering for request A, reviewed with evidence of its kind. */
-function steer(tracker: SteeringFollowUps, value: HostRequest, kind: HostReviewEvidence["kind"] = "shell", options: Parameters<typeof evidence>[1] = {}) {
+function steer(tracker: SteeringFollowUps, value: HostRequest, kind: HostReviewEvidence["kind"] = "shell",
+  options: Parameters<typeof evidence>[1] = {}, message = `message-${value.id}`) {
   tracker.asked(value)
   tracker.observe(`review-${value.id}`, evidence(kind, { session: value.sessionID, ...options }))
-  tracker.steered(value, `review-${value.id}`, `message-${value.id}`)
+  tracker.steered(value, `review-${value.id}`, message)
 }
 
 test("native actions map to review categories, and unreviewed native actions have none", () => {
@@ -43,6 +44,101 @@ test("rejected operation summaries keep the category, tool and main input, never
   const huge = evidence("shell") as Extract<HostReviewEvidence, { kind: "shell" }>
   assert.deepEqual(rejectedOperation({ ...huge, command: "x".repeat(9000) }).input, { omitted: "Input exceeds the 8 KiB summary limit." })
 })
+
+test("stored summaries are detached and deeply immutable, keeping exact compact input", () => {
+  const tracker = new SteeringFollowUps(), value = evidence("tool")
+  const input = { nested: [{ text: 'é"\\\n', enabled: false, empty: null }] }
+  value.operation.input = input
+  tracker.observe("review", value)
+  input.nested[0]!.text = "changed after observation"
+  tracker.steered(request("a", "step-1", "my_mcp_tool"), "review", "exact steering")
+  const stored = tracker.pending("session")[0]!
+  assert.deepEqual(stored.rejected.input, { nested: [{ text: 'é"\\\n', enabled: false, empty: null }] })
+  assert.equal(Reflect.set(stored, "message", "changed"), false)
+  assert.equal(Reflect.set(stored.rejected, "tool", "changed"), false)
+  const nested = (stored.rejected.input as typeof input).nested
+  assert.equal(Reflect.set(nested, "0", {}), false)
+  assert.equal(Reflect.set(nested[0]!, "text", "changed"), false)
+  tracker.asked(request("next", "step-2", "my_mcp_tool"))
+  assert.equal(tracker.paired("next"), stored)
+})
+
+test("open records have a global 256-record limit across many sessions and evict oldest first", () => {
+  const tracker = new SteeringFollowUps()
+  for (let index = 0; index < 600; index++) {
+    steer(tracker, request(`r-${index}`, "step-1", "shell", `s-${index}`))
+  }
+  let count = 0
+  for (let index = 0; index < 600; index++) {
+    const pending = tracker.pending(`s-${index}`)
+    assert.equal(pending.length, index < 344 ? 0 : 1)
+    count += pending.length
+  }
+  assert.equal(count, 256)
+  tracker.asked(request("evicted", "step-2", "shell", "s-0"))
+  assert.equal(tracker.paired("evicted"), undefined)
+  tracker.asked(request("retained", "step-2", "shell", "s-344"))
+  assert.equal(tracker.paired("retained")?.message, "message-r-344")
+})
+
+test("global eviction follows record age across interleaved sessions without refreshing on access", () => {
+  const tracker = new SteeringFollowUps()
+  steer(tracker, request("old-a", "step-1", "shell", "a"))
+  steer(tracker, request("old-b", "step-1", "shell", "b"))
+  steer(tracker, request("new-a", "step-1", "shell", "a"))
+  for (let index = 0; index < 253; index++) steer(tracker, request(`fill-${index}`, "step-1", "shell", `fill-${index}`))
+  assert.equal(tracker.pending("a").length, 2)
+  tracker.asked(request("same-step", "step-1", "shell", "a"))
+  steer(tracker, request("overflow", "step-1", "shell", "overflow"))
+  assert.deepEqual(tracker.pending("a").map(record => record.callID), ["call-new-a"])
+  assert.deepEqual(tracker.pending("b").map(record => record.callID), ["call-old-b"])
+  steer(tracker, request("overflow-2", "step-1", "shell", "overflow"))
+  assert.deepEqual(tracker.pending("b"), [])
+  assert.equal(tracker.pending("a").length, 1)
+})
+
+test("the global byte limit counts escaped UTF-8 payloads and evicts whole oldest records", () => {
+  const tracker = new SteeringFollowUps(), message = 'é"\\\n'.repeat(30000)
+  for (let index = 0; index < 8; index++) {
+    steer(tracker, request(`${index}`, "step-1", "shell", `${index}`), "shell", {}, message)
+  }
+  const retained = Array.from({ length: 8 }, (_, index) => tracker.pending(`${index}`)).flat()
+  assert.deepEqual(retained.map(record => record.sessionID), ["4", "5", "6", "7"])
+  assert.ok(retained.every(record => record.message === message), "retained steering messages are never truncated")
+  const size = retained.reduce((total, record) => total + Buffer.byteLength(JSON.stringify(record)), 0)
+  assert.ok(size <= 1024 * 1024)
+  assert.ok(size + Buffer.byteLength(JSON.stringify(retained[0])) > 1024 * 1024)
+  steer(tracker, request("oversized", "step-1", "shell", "oversized"), "shell", {}, "x".repeat(1024 * 1024))
+  assert.deepEqual(tracker.pending("oversized"), [])
+  assert.deepEqual(Array.from({ length: 8 }, (_, index) => tracker.pending(`${index}`)).flat(), retained,
+    "an individually oversized optional record does not displace usable records")
+})
+
+for (const cleanup of ["consume", "root-change", "approval", "delete", "clear"] as const) {
+  test(`${cleanup} returns open byte and record capacity`, () => {
+    const tracker = new SteeringFollowUps()
+    tracker.asked(request("approval", "step-2", "shell", "target"))
+    steer(tracker, request("large", "step-1", "shell", "target"), "shell", { rootMessageID: "u-1" }, "x".repeat(700000))
+    if (cleanup === "consume") tracker.asked(request("consume", "step-2", "shell", "target"))
+    if (cleanup === "root-change") {
+      steer(tracker, request("replacement", "step-1", "shell", "target"), "shell", { rootMessageID: "u-2" })
+      assert.deepEqual(tracker.pending("target").map(record => record.callID), ["call-replacement"])
+    }
+    if (cleanup === "approval") tracker.replied("target", "approval", "once")
+    if (cleanup === "delete") tracker.deleted("target")
+    if (cleanup === "clear") tracker.clear()
+    steer(tracker, request("marker", "step-1", "shell", "marker"), "shell", {}, "m".repeat(200000))
+    steer(tracker, request("large-new", "step-1", "shell", "large-new"), "shell", {}, "n".repeat(700000))
+    assert.equal(tracker.pending("marker").length, 1, "released bytes cannot evict the next oldest record")
+    const existing = cleanup === "root-change" ? 3 : 2
+    for (let index = existing; index < 256; index++) {
+      steer(tracker, request(`fill-${index}`, "step-1", "shell", `fill-${index}`))
+    }
+    assert.equal(tracker.pending("marker").length, 1, "released records cannot consume capacity")
+    assert.equal(tracker.pending("large-new").length, 1)
+    if (cleanup === "root-change") assert.equal(tracker.pending("target").length, 1)
+  })
+}
 
 test("requests queued in the steered step never pair, and the first later-step request of the category takes the steering once", () => {
   const tracker = new SteeringFollowUps(), a = request("a", "step-1")
