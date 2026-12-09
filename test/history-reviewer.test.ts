@@ -35,7 +35,7 @@ test("per execution and POST identity, actual retry kind and exactly-once normal
   ])
   assert.equal(bodies[0], bodies[1])
   assert.equal(bodies[0], JSON.stringify({ model: config.model, messages: [
-    { role: "system", content: [BUILTIN_PROMPTS.shell.instructions, (await import("../src/prompts.js")).CONTRACT].join("\n\n") },
+    { role: "system", content: [BUILTIN_PROMPTS.shell.instructions, (await import("../src/prompts.js")).reviewContract(false)].join("\n\n") },
     { role: "user", content: JSON.stringify(verdictEvidence(evidence)) },
   ], max_tokens: 4096, stream: false }))
   assert.ok(!bodies.some(b => b.includes('"review":"execution"')))

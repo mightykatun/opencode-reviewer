@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile, open, type FileHandle
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
-import { BUILTIN_PROMPTS, CONTRACT, CORRECTION, correctionPrompt, loadPrompts, RETRIEVAL_CONTRACT, reviewContract, STEERING_REJECTION_CONTRACT } from "../src/prompts.js"
+import { BUILTIN_PROMPTS, CORRECTION, correctionPrompt, loadPrompts, RETRIEVAL_CONTRACT, reviewContract, STEERING_REJECTION_CONTRACT } from "../src/prompts.js"
 import inventory from "../src/prompt-files.json" with { type: "json" }
 import { parseConfig } from "../src/config.js"
 import fs from "node:fs/promises"
@@ -53,12 +53,11 @@ test("all review kinds use named assessment files and one fixed correction contr
   const response = (await readFile(new URL("../contracts/RESPONSE-CONTRACT.md", import.meta.url), "utf8")).trim()
   const steeringResponse = (await readFile(new URL("../contracts/STEERING-RESPONSE-CONTRACT.md", import.meta.url), "utf8")).trim()
   assert.equal(contract.split("{{responseFormat}}").length, 2)
-  assert.equal(CONTRACT, contract.replace("{{responseFormat}}", response))
-  assert.equal(reviewContract(false), CONTRACT)
+  assert.equal(reviewContract(false), contract.replace("{{responseFormat}}", response))
   assert.equal(reviewContract(true), contract.replace("{{responseFormat}}", steeringResponse))
-  assert.match(CONTRACT, /proposed diffs/)
-  assert.match(CONTRACT, /exactly three fields in this order: "safe" \(boolean\), "reason"/)
-  assert.doesNotMatch(CONTRACT, /"steering"/)
+  assert.match(reviewContract(false), /proposed diffs/)
+  assert.match(reviewContract(false), /exactly three fields in this order: "safe" \(boolean\), "reason"/)
+  assert.doesNotMatch(reviewContract(false), /"steering"/)
   assert.match(reviewContract(true), /exactly four fields in this order: "safe" \(boolean\), "reason" \(nonempty string\), "steering"/)
   assert.doesNotMatch(reviewContract(true), /optional/i, "The model is never told steering is optional")
   assert.match(correctionPrompt("x", true), /"steering"/)
@@ -78,7 +77,7 @@ test("all review kinds use named assessment files and one fixed correction contr
   assert.match(RETRIEVAL_CONTRACT, /finish/)
   assert.equal(STEERING_REJECTION_CONTRACT, (await readFile(new URL("../contracts/STEERING-REJECTION-CONTRACT.md", import.meta.url), "utf8")).trim())
   assert.equal(STEERING_REJECTION_CONTRACT.split("{{call}}").length, 3, "the rejection contract names the call twice")
-  assert.match(CONTRACT, /retrieval section/)
+  assert.match(reviewContract(false), /retrieval section/)
   for (const kind of ["shell", "edit", "external-directory", "skill", "tool"] as const)
     assert.doesNotMatch(BUILTIN_PROMPTS[kind].instructions, /literal argument|cat\/head|L-prefixed|excerpt|No directory enumeration|were not inspected/)
   assert.doesNotMatch(BUILTIN_PROMPTS.extraCareful, /auto|countdown|will (?:run|execute)/i)

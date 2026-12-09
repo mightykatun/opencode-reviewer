@@ -164,7 +164,7 @@ for (const safe of [true, false]) test(`the judge's ${safe ? "Safe" : "Unsafe"} 
     access: f.access,
     fetcher: async () => Response.json({ choices: [{ message: { content: JSON.stringify({ safe, reason: "Decisive reason.", desc: "Decision with uncertainty." }) }, finish_reason: "stop" }] }),
   }), () => {}, {
-    reviewOptions: options, candidate: () => true, nativeFront: () => pending.id, approvalReady: () => true,
+    reviewOptions: options, candidate: () => true, sessionHead: session => session === pending.sessionID ? pending.id : undefined, approvalReady: () => true,
     modes: { root: async () => "session", load: async () => {}, enabled: () => true },
     clock: { now: () => 0, after: (_ms, run) => { timers.add(run); return () => { timers.delete(run) } } },
     nativeApproval: { list: async () => [f.snapshot.request], once: async (request, _signal, dispatch) => {

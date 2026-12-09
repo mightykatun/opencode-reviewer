@@ -8,6 +8,13 @@ import { runRetrievalTool } from "../src/retrieval-tools.js"
 import { hostRequestWire } from "../src/host-request.js"
 import type { FileAccess } from "../src/file-access.js"
 import { parseConfig, retrievalEnabled, type Config } from "../src/config.js"
+import { StreamingAssessment } from "../src/streaming-assessment.js"
+
+export function parseAssessment(content: string, steering = false) {
+  const parser = new StreamingAssessment({ steering })
+  parser.push(content)
+  return parser.finish()
+}
 
 /** The verdict's evidence record when no retrieval executor ran: a factual
  * retrieval section and limitation are appended to the operation evidence. */

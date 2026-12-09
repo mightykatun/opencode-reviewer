@@ -157,8 +157,9 @@ try {
     result.parentViews = [blockerView, secondView]
     const statistics = await until("recorded statistics", async () => { const value = await totals(parent.id); return value.conversation?.totals.activity.autoApproved === 1 && value })
     assert.equal(statistics.totals.activity.autoApproved, 1, "Exactly one automatic approval, the child's")
-    // Release the parent through its head. The host resolves the same-step sibling itself.
-    await client.permission.reply({ sessionID: parent.id, requestID: blocker.data.id, decision: "reject" })
+    // Feedback avoids a bare-decline interruption racing the host's sibling reply.
+    // The host resolves the same-step sibling itself, with one exact native event.
+    await client.permission.reply({ sessionID: parent.id, requestID: blocker.data.id, decision: "reject", message: "Fixture cleanup. Finish without running either parent command." })
     await until("parent permissions gone", async () => (await client.permission.list({ sessionID: parent.id })).length === 0)
     await sleep(2000)
     assert.equal(result.reviewPOSTs.length, 3, "One review per permission, none repeated")

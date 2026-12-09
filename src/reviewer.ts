@@ -16,14 +16,6 @@ import { retrieveDocuments, type RetrievalExecutor, type RetrievalSection } from
 import type { ContextAsker } from "./clarification.js"
 import type { SteeringFollowUpEvidence } from "./steering-follow-up.js"
 import { reasoningRequest } from "./model-endpoint.js"
-export { withDeadline } from "./deadline.js"
-
-export function parseAssessment(content: string, steering = false): Assessment {
-  const parser = new StreamingAssessment({ steering })
-  parser.push(content)
-  return parser.finish()
-}
-
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 const textMetadata = (message: Record<string, unknown>) => (message.role === undefined || message.role === "assistant")
   && message.function_call == null

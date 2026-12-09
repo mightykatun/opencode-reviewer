@@ -18,7 +18,7 @@ test("accepted execution/root/timing and lifecycle reasons precede view clearing
     progress({ phase: "streaming", attempt: 0, preview: { safe: true } }); now = 200
     return result
   }, () => {}, { reviewOptions: { reviewBash: true, reviewEdits: true, stream: true, autoApprove: true },
-  candidate: () => true, nativeFront: root => root === "root" ? request.id : undefined, approvalReady: () => true,
+  candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
   nativeApproval: { list: async () => [request], once: async (value, _signal, dispatch) => {
     assert.equal(dispatch(), true)
     c.permissionReplied({ sessionID: value.sessionID, requestID: value.id, decision: "once" })
@@ -45,7 +45,7 @@ for (const action of ["reply", "delete", "dispose", "mode"] as const) test(`late
   let finish!: (r: ReviewResult) => void
   const facts: ReviewLifecycleFact[] = []
   const c = new Controller(() => new Promise(resolve => { finish = resolve }), () => {},
-    { modes, candidate: () => true, nativeFront: root => root === "root" ? request.id : undefined,
+    { modes, candidate: () => true,
       nativeApproval: { list: async () => [request], once: async () => ({ status: "unavailable" }) },
       onLifecycle: fact => facts.push(fact) })
   c.asked(request); await settle()
@@ -62,7 +62,7 @@ for (const action of ["reply", "delete", "dispose", "mode"] as const) test(`late
 for (const behavior of ["throw", "reject"] as const) test(`lifecycle observer ${behavior} leaves approval unchanged`, async () => {
   let writes = 0
   const c = new Controller(async () => result, () => {}, { reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true },
-    candidate: () => true, nativeFront: root => root === "root" ? request.id : undefined, approvalReady: () => true,
+    candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
     nativeApproval: { list: async () => [request], once: async (value, _signal, dispatch) => {
       assert.equal(dispatch(), true); writes++
       c.permissionReplied({ sessionID: value.sessionID, requestID: value.id, decision: "once" })
@@ -81,7 +81,7 @@ test("approval facts share one identity through event-before-ack and retain auto
   let release!: () => void
   const ack = new Promise<void>(resolve => { release = resolve })
   const c = new Controller(async () => result, () => {}, { reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true },
-    candidate: () => true, nativeFront: root => root === "root" ? request.id : undefined, approvalReady: () => true,
+    candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
     nativeApproval: { list: async () => [request], once: async (value, _signal, dispatch) => {
       assert.equal(dispatch(), true)
       c.permissionReplied({ sessionID: value.sessionID, requestID: value.id, decision: "once" })

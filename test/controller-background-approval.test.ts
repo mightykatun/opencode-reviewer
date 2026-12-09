@@ -48,7 +48,10 @@ async function fixture(fast = false, heldPreparation = false, heldVerification =
       progress({ attempt: 0, phase: "streaming", preview: safe })
     }
     return assessment.promise
-  }, () => {}, { clock, candidate: () => true, nativeFront: () => { if (state.frontError) throw Error("Cache unavailable"); return state.front },
+  }, () => {}, { clock, candidate: () => true, sessionHead: session => {
+    if (state.frontError) throw Error("Cache unavailable")
+    return session === request.sessionID ? state.front : undefined
+  },
     approvalReady: () => state.ready && (policy?.() ?? true),
     modes: { root: async () => "root", load: async () => {}, enabled: () => state.enabled },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: fast, stream: true, autoApproveDelaySeconds: delay },
@@ -114,7 +117,7 @@ test("normal: throwing native cache reads wait and recover rather than cancellin
   assert.equal(f.state.writes, 1)
 })
 
-for (const blocker of ["route", "native decision", "native priority", "unreadable queue"] as const) {
+for (const blocker of ["hosting", "native decision", "native priority", "unreadable queue"] as const) {
   test(`normal: ${blocker} waits past the original deadline, resumes once without a new delay`, async t => {
     const f = await fixture(); t.after(() => f.dispose()); await f.complete()
     f.clock.jump(1000)
@@ -134,7 +137,7 @@ for (const blocker of ["route", "native decision", "native priority", "unreadabl
   })
 }
 
-test("normal: a never-armed review on another route starts its delay only when the conversation is visited", async t => {
+test("normal: a never-armed review starts its delay only when native eligibility becomes available", async t => {
   const f = await fixture(); t.after(() => f.dispose())
   f.state.ready = false; await f.complete(); f.clock.jump(10_000); f.wake()
   assert.equal(f.view()?.autoApproval, undefined)
@@ -143,7 +146,7 @@ test("normal: a never-armed review on another route starts its delay only when t
   f.clock.jump(1); await settle(); assert.equal(f.state.writes, 1)
 })
 
-test("normal: a newly eligible background tab starts a full countdown and approves without route focus", async t => {
+test("normal: a newly eligible request starts a full countdown without a viewer", async t => {
   const f = await fixture(); t.after(() => f.dispose())
   f.state.ready = false
   await f.complete()
@@ -156,7 +159,7 @@ test("normal: a newly eligible background tab starts a full countdown and approv
   assert.equal(f.state.writes, 1)
 })
 
-test("Cancel before first eligibility remains manual when a background tab becomes eligible", async t => {
+test("Cancel before first eligibility remains manual when native eligibility returns", async t => {
   const f = await fixture(false, false, false, 2, false); t.after(() => f.dispose())
   await f.complete()
   assert.equal(f.view()?.autoApproval, undefined)
@@ -168,7 +171,7 @@ test("Cancel before first eligibility remains manual when a background tab becom
   assert.equal(f.view()?.autoApproval?.status, "cancelled")
 })
 
-test("fast: a background tab allows preview approval without a countdown", async t => {
+test("fast: native eligibility allows preview approval without a countdown", async t => {
   const f = await fixture(true, false, false, 2, false); t.after(() => f.dispose())
   assert.equal(f.view()?.autoApproval, undefined)
   assert.equal(f.state.writes, 0)
@@ -179,7 +182,7 @@ test("fast: a background tab allows preview approval without a countdown", async
 for (const fast of [false, true]) {
 
 
-  test(`${fast ? "fast" : "normal"}: a route/form change during awaited preparation blocks the synchronous write and recovers`, async t => {
+  test(`${fast ? "fast" : "normal"}: eligibility loss during awaited preparation blocks the synchronous write and recovers`, async t => {
     const f = await fixture(fast, true); t.after(() => f.dispose())
     if (!fast) { await f.complete(); f.clock.jump(2200) }
     await settle(); assert.equal(f.state.preparations, 1)
@@ -240,7 +243,7 @@ test("normal: a pre-write read error recovers without restarting the completed c
   assert.equal(f.lifecycle.filter(fact => fact.type === "cancelled").length, 0)
 })
 
-test("normal: a route change during the verification read cannot strand the expired countdown", async t => {
+test("normal: eligibility loss during the verification read cannot strand the expired countdown", async t => {
   const f = await fixture(false, false, true); t.after(() => f.dispose()); await f.complete()
   f.clock.jump(2200); await settle()
   f.state.ready = false; f.verification.resolve([request]); await settle()
@@ -280,7 +283,7 @@ test("fast: a hidden retained report is not a native blocker for the next Safe r
   const controller = new Controller<HostRequest>(async (value, _signal, identified, progress) => {
     identified(); progress({ attempt: 0, phase: "evaluating" }); progress({ attempt: 0, phase: "streaming", preview: safe })
     return assessments[value.id === request.id ? 0 : 1]!.promise
-  }, () => {}, { candidate: () => true, approvalReady: () => true, nativeFront: () => pending[0]?.id,
+  }, () => {}, { candidate: () => true, approvalReady: () => true, sessionHead: session => pending.find(value => value.sessionID === session)?.id,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     onApproval: fact => { facts.push(fact) }, nativeApproval: {

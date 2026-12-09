@@ -26,7 +26,7 @@ function fixture(t: TestContext, fastMode = false, overrides: ControllerOptions 
   const timers = new Set<{ at: number; run(): void }>()
   const controller: Controller = new Controller(async (_req, _signal, identify) => { identify(); return { safe: true, desc: "Harmless fixture command." } },
     views => policy.snapshot(views, state.pending[0] ? new Map([["root", { kind: "permission", id: state.pending[0].id }]]) : new Map()), {
-      candidate: () => true, nativeFront: () => state.pending[0]?.id, approvalReady: () => true,
+      candidate: () => true, sessionHead: session => state.pending.find(value => value.sessionID === session)?.id, approvalReady: () => true,
       reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode, autoApproveDelaySeconds: 3 },
       modes: { root: async () => "root", load: async () => {}, enabled: () => state.enabled },
       clock: { now: () => state.time, after(ms, run) {
@@ -67,8 +67,9 @@ for (const descendants of [false, true]) test(`overlapping ${descendants ? "desc
   const f = fixture(t)
   f.state.pending = ["a", "b"].map(id => ({ ...request, id, sessionID: descendants ? `child-${id}` : "root" }))
   for (const req of f.state.pending) f.add(req)
-  await settle(); await f.advance(1500); assert.equal(f.controller.views.find(v => v.request.id === "b")?.autoApproval, undefined)
-  await f.advance(2500); assert.equal(f.state.writes, 1)
+  await settle(); await f.advance(1500)
+  assert.equal(f.controller.views.find(v => v.request.id === "b")?.autoApproval?.status, descendants ? "countdown" : undefined)
+  await f.advance(2500); assert.equal(f.state.writes, descendants ? 2 : 1)
   f.wake(); await f.advance(4000); assert.equal(f.state.writes, 2)
   assert.equal(f.controller.views.length, 0); assert.deepEqual(f.messages.map(m => m.kind), ["approved", "approved"])
   assert.ok(f.messages.every(m => m.kind === "approved"), "Safe queue waits cannot create manual attention")
@@ -100,8 +101,12 @@ for (const fastMode of [false, true]) for (const event of ["unrelated root", "la
     f.add(); await settle(); const attempt = f.controller.approveNow("p", true); await settle()
     const other = { ...request, id: "z", sessionID: event === "unrelated root" ? "other" : "root" }
     f.state.pending.push(other); f.controller.asked(other); held.resolve([request]); await attempt; await settle()
-    assert.equal(reads, 2); assert.equal(f.state.writes, 1); assert.deepEqual(f.messages.map(m => m.kind), ["approved"])
-    assert.ok(f.controller.views.some(v => v.request.id === "z"))
+    const independent = fastMode && event === "unrelated root"
+    assert.equal(reads, independent ? 4 : 2)
+    assert.equal(f.state.writes, independent ? 2 : 1)
+    assert.deepEqual(f.messages.map(m => m.kind), independent ? ["approved", "approved"] : ["approved"])
+    assert.equal(f.controller.views.some(v => v.request.id === "z"), !independent,
+      "another session's head can complete independently while the same-session successor waits")
   })
 }
 for (const fastMode of [false, true]) test(`${fastMode ? "fast" : "normal"} sustained churn caps reads, stays silent, and fresh reconciliation can rearm`, async t => {

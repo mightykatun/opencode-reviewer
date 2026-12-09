@@ -61,7 +61,6 @@ export const reviewStageLabels: ReadonlyMap<string, Stage> = new Map([
 ])
 
 /** Em dashes, semicolons and middle dots never appear in interface text. */
-export const forbiddenErrorPunctuation = /[—;·‧∙⋅・]/
 const forbiddenSeparators = /\s*[—;·‧∙⋅・]+\s*/g
 /** Host and client messages are not ours to edit, so normalize them for display. */
 const plain = (text: string) => text.replace(forbiddenSeparators, ", ").replace(/^, |,\s*$/g, "").trim()

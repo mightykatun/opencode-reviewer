@@ -33,7 +33,6 @@ export const BUILTIN_PROMPTS: PromptSet = Object.freeze({
 export function reviewContract(steering: boolean): string {
   return prompt("contract").replaceAll("{{responseFormat}}", () => prompt(steering ? "steeringResponse" : "response"))
 }
-export const CONTRACT = reviewContract(false)
 export const RETRIEVAL_CONTRACT = prompt("retrievalContract")
 /** Fixed guidance, included only when a verdict carries steeringFollowUp. */
 export const STEERING_FOLLOW_UP_CONTRACT = prompt("steeringFollowUp")

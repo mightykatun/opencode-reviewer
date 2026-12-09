@@ -10,8 +10,8 @@ export interface FileIO {
   readdir?: (directory: string) => Promise<Dirent[]>
   lstat?: (filename: string) => Promise<Stats>
 }
-export interface FileTiming { totalMs: number; pathMs: number; captureMs: number; concurrency: number }
-const defaults: FileTiming = { totalMs: 5000, pathMs: 500, captureMs: 1500, concurrency: 2 }
+export interface FileTiming { totalMs: number; pathMs: number; concurrency: number }
+const defaults: FileTiming = { totalMs: 5000, pathMs: 500, concurrency: 2 }
 
 class FileAccessError extends Error {}
 export function fileFailure(error: unknown): string {
@@ -106,9 +106,5 @@ class FileScope {
       this.paths.set(filename, value)
     }
     return value
-  }
-  capture<T>(operation: (signal: AbortSignal, io: FileIO) => Promise<T>): Promise<T> {
-    return this.probe(this.access.timing.captureMs, "File capture",
-      (signal) => operation(signal, this.access.io))
   }
 }

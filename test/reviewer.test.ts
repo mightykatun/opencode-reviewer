@@ -8,7 +8,8 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as sleep, setImmediate as settle } from "node:timers/promises"
 import { parseConfig, retrievalEnabled } from "../src/config.js"
-import { parseAssessment, review as reviewWithMetadata, withDeadline } from "../src/reviewer.js"
+import { review as reviewWithMetadata } from "../src/reviewer.js"
+import { withDeadline } from "../src/deadline.js"
 
 // Existing transport assertions stay exact for assessment/usage. Historical
 // metadata has its own assertions here and detailed correlation tests separately.
@@ -22,10 +23,10 @@ async function review(...args: Parameters<typeof reviewWithMetadata>) {
   assert.equal(metadata.provider, args[1].baseURL)
   return result
 }
-import { BUILTIN_PROMPTS, CONTRACT, CORRECTION, correctionPrompt, loadPrompts, reviewContract } from "../src/prompts.js"
+import { BUILTIN_PROMPTS, CORRECTION, correctionPrompt, loadPrompts, reviewContract } from "../src/prompts.js"
 import { attachHostConversation, collectHostOperation } from "../src/host-evidence.js"
 import { FileAccess } from "../src/file-access.js"
-import { shellEvidence, editEvidence, directoryEvidence, nativeInvocation, verdictEvidence } from "./review-fixtures.js"
+import { parseAssessment, shellEvidence, editEvidence, directoryEvidence, nativeInvocation, verdictEvidence } from "./review-fixtures.js"
 import type { ReviewProgress } from "../src/types.js"
 import { usageText, type Usage } from "../src/usage.js"
 import { lifetimeCost } from "../src/lifetime.js"
@@ -466,7 +467,7 @@ test("sends textual source, genuine user prompt, fixed schema and optional beare
   assert.deepEqual(JSON.parse(body.messages[1].content), verdictEvidence(evidence))
   assert.match(body.messages[0].content, /Custom risk guidance/)
   assert.match(body.messages[0].content, /exactly three fields/)
-  const contract = CONTRACT
+  const contract = reviewContract(false)
   assert.equal(body.messages[0].content, `Custom risk guidance\n\n${contract}`)
   assert.equal(body.stream, false)
   assert.equal(body.stream_options, undefined)
@@ -526,7 +527,7 @@ test("format correction uses validation feedback and configurable retry count", 
   assert.equal(requests.length, 3)
   assert.deepEqual(requests.map((request) => request.target), Array(3).fill("/v1/chat/completions"))
   const prompt = (await readFile(new URL("../prompts/PERMISSION-REVIEW-PROMPT.md", import.meta.url), "utf8")).trim()
-  const contract = CONTRACT
+  const contract = reviewContract(false)
   const correction = (await readFile(new URL("../contracts/PERMISSION-REVIEW-CORRECTION.md", import.meta.url), "utf8")).trim()
   assert.match(correction, /\{\{validationError\}\}/)
   assert.equal(requests[0]!.body.messages[0].content, `${prompt}\n\n${contract}`)
@@ -655,7 +656,7 @@ test("edit evidence uses its own assessment and fixed correction, retaining part
     const index = requests.length
     const result = await review(edit, config, signal(), { fetcher: fetch, environment: {}, prompts })
     assert.equal(result.safe, false)
-    assert.equal(requests[index]!.body.messages[0].content, `${prompts.edit.instructions}\n\n${CONTRACT}`)
+    assert.equal(requests[index]!.body.messages[0].content, `${prompts.edit.instructions}\n\n${reviewContract(false)}`)
     assert.deepEqual(JSON.parse(requests[index]!.body.messages[1].content), verdictEvidence(edit))
     assert.ok(!JSON.stringify(requests[index]!.body).includes("raw secret aggregate"))
     assert.ok(!JSON.stringify(requests[index]!.body).includes("omitted secret"))
@@ -683,7 +684,7 @@ test("extra-careful guidance defaults on and can be omitted from native auto rev
     await review(input, settings, signal(), { fetcher: fetch, environment: {}, prompts })
     const kind = input.kind === "edit" ? "edit" : "shell"
     for (const request of requests.slice(start)) {
-      assert.equal(request.body.messages[0].content, [prompts[kind].instructions, ...(autoApprove && extraCareful !== false ? [prompts.extraCareful] : []), CONTRACT].join("\n\n"))
+      assert.equal(request.body.messages[0].content, [prompts[kind].instructions, ...(autoApprove && extraCareful !== false ? [prompts.extraCareful] : []), reviewContract(false)].join("\n\n"))
       assert.deepEqual(JSON.parse(request.body.messages[1].content), verdictEvidence(input))
       assert.equal(request.body.stream, stream)
       assert.equal(request.body.max_tokens, 4096)
@@ -803,7 +804,7 @@ test("native directory reviews select their own instructions and share the fixed
     await review(input, parseConfig({ ...config, autoApprove, extraCareful, stream }), signal())
     assert.equal(requests.length - start, 2)
     for (const request of requests.slice(start)) {
-      assert.equal(request.body.messages[0].content, [BUILTIN_PROMPTS[kind].instructions, ...(autoApprove && extraCareful !== false ? [BUILTIN_PROMPTS.extraCareful] : []), CONTRACT].join("\n\n"))
+      assert.equal(request.body.messages[0].content, [BUILTIN_PROMPTS[kind].instructions, ...(autoApprove && extraCareful !== false ? [BUILTIN_PROMPTS.extraCareful] : []), reviewContract(false)].join("\n\n"))
       assert.deepEqual(JSON.parse(request.body.messages[1].content), verdictEvidence(input))
       assert.equal(request.body.tools, undefined)
       assert.equal(request.body.stream, stream)
@@ -1495,6 +1496,6 @@ test("steering mode appends the steering prompt and contract, corrects with the 
   assert.equal(requests[1]!.body.messages[3].content, correctionPrompt("Invalid assessment fields or types", true))
   const plain = await endpoint(t, (_, res) => res.end(envelope('{"safe":false,"reason":"r","desc":"d"}')))
   await review(evidence, plain.config, signal(), { environment: {} })
-  assert.equal(plain.requests[0]!.body.messages[0].content, [BUILTIN_PROMPTS.shell.instructions, CONTRACT].join("\n\n"))
+  assert.equal(plain.requests[0]!.body.messages[0].content, [BUILTIN_PROMPTS.shell.instructions, reviewContract(false)].join("\n\n"))
   assert.doesNotMatch(plain.requests[0]!.body.messages[0].content, /"steering"/)
 })

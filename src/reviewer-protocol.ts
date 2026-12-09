@@ -85,9 +85,10 @@ const controlOutput = {
 } as const
 
 /** The server reviewer's public RPC. The viewer and the server's own self-binding
- * share this contract. Outputs are nonsecret projections: no evidence bodies,
- * prompts, credentials or filesystem paths cross this boundary. Viewers never
- * nominate roots or paths. The server resolves the root of a named session. */
+ * share this contract. Reports may quote private content. Location identity and
+ * reviewer instructions for the editor cross this boundary, but captured evidence,
+ * conversation transcripts and credentials do not. Viewers name sessions, never
+ * filesystem read targets or roots. The server resolves conversation ancestry. */
 export const reviewerRpc = Rpc.define({
   id: "opencode-reviewer",
   methods: {

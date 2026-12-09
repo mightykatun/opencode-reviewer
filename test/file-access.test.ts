@@ -14,7 +14,7 @@ import { ownedReview } from "../src/review-admission.js"
 import { nativeInvocation, nativeClient } from "./review-fixtures.js"
 import { parseConfig } from "../src/config.js"
 
-const timing = { totalMs: 80, pathMs: 15, captureMs: 25, concurrency: 2 }
+const timing = { totalMs: 80, pathMs: 15, concurrency: 2 }
 const limits = { maxFiles: 6, maxEvidenceBytes: 131072 }
 const signal = () => new AbortController().signal
 

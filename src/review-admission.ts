@@ -25,23 +25,19 @@ export function ownedReview<T>(parent: AbortSignal, ms: number, run: (signal: Ab
 }
 
 interface Waiting {
-  request: { readonly id: string }
   start(): void
 }
 
-/** Round-robin roots, native front priority then FIFO background work per root.
- * Later background arrivals cannot overtake an older waiter. Only waiting work
- * is reordered. An abort never frees a running evaluator's
- * slot: its actual promise (including finalizers) must settle first. */
+/** Round-robin roots with FIFO work per root.
+ * Later arrivals cannot overtake an older waiter. An abort never frees a running
+ * evaluator's slot: its actual promise (including finalizers) must settle first. */
 export class ReviewAdmission {
   private roots = new Map<string, Waiting[]>()
   private running = 0
   private scheduled = false
   private workers = new Set<Promise<unknown>>()
 
-  constructor(private front: (root: string) => string | undefined = () => undefined) {}
-
-  run<T>(request: { readonly id: string }, root: string, signal: AbortSignal, evaluate: () => ReviewEvaluation<T>): Promise<T> {
+  run<T>(root: string, signal: AbortSignal, evaluate: () => ReviewEvaluation<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (signal.aborted) { reject(signal.reason); return }
       const cancel = () => {
@@ -53,7 +49,7 @@ export class ReviewAdmission {
         signal.removeEventListener("abort", cancel)
         reject(signal.reason)
       }
-      const waiting: Waiting = { request, start: () => {
+      const waiting: Waiting = { start: () => {
         signal.removeEventListener("abort", cancel)
         this.running++
         // The callback rechecks controller generation and mode at dispatch.
@@ -82,20 +78,17 @@ export class ReviewAdmission {
   private schedule() {
     if (this.scheduled || this.running >= MAX_REVIEW_EVALUATORS || !this.roots.size) return
     this.scheduled = true
-    // Batch arrivals/gate completions in this turn, never UI/cancellation facts.
+    // Batch arrivals and gate completions in this turn, never cancellation facts.
     queueMicrotask(() => {
       this.scheduled = false
       while (this.running < MAX_REVIEW_EVALUATORS && this.roots.size) {
         const [root, queue] = this.roots.entries().next().value!
-        const front = this.front(root)
-        let first = queue.findIndex(waiting => waiting.request.id === front)
-        if (first < 0) first = 0
-        const [waiting] = queue.splice(first, 1)
+        const waiting = queue.shift()!
         this.roots.delete(root)
         // Move the served root behind all other waiting roots, even when one
         // root supplied the entire initial fanout. New roots join the same ring.
         if (queue.length) this.roots.set(root, queue)
-        waiting!.start()
+        waiting.start()
       }
     })
   }

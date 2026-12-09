@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { review } from "../src/reviewer.js"
 import { parseConfig } from "../src/config.js"
-import { BUILTIN_PROMPTS, CONTRACT, CORRECTION } from "../src/prompts.js"
+import { BUILTIN_PROMPTS, reviewContract, CORRECTION } from "../src/prompts.js"
 import { skillEvidence, verdictEvidence } from "./review-fixtures.js"
 
 for (const stream of [false, true]) test(`native skill review selects its own guidance and retains exact data through corrections (stream=${stream})`, async () => {
@@ -20,7 +20,7 @@ for (const stream of [false, true]) test(`native skill review selects its own gu
   assert.equal(result.safe, true); assert.equal(result.metadata?.kind, "skill")
   assert.equal(bodies.length, 2)
   assert.ok(bodies[0].messages[0].content.includes(BUILTIN_PROMPTS.skill.instructions))
-  assert.ok(bodies[0].messages[0].content.includes(CONTRACT))
+  assert.ok(bodies[0].messages[0].content.includes(reviewContract(false)))
   assert.ok(bodies[0].messages[0].content.includes(BUILTIN_PROMPTS.extraCareful))
   assert.deepEqual(JSON.parse(bodies[0].messages[1].content), verdictEvidence(evidence))
   assert.deepEqual(bodies[1].messages.slice(0, 2), bodies[0].messages)

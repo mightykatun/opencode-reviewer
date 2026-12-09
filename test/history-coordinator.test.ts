@@ -349,7 +349,7 @@ test("a failed replacement never saves its predecessor as the current report", a
     identified(); calls++
     if (calls > 1) throw new Error("replacement failed")
     return result(execution!.review)
-  }, () => {}, { modes, candidate: () => true, nativeFront: () => request.id,
+  }, () => {}, { modes, candidate: () => true,
     onApproval: f.h.approval, onLifecycle: f.h.lifecycle })
   t.after(() => controller.dispose())
   controller.asked(request); await settle()

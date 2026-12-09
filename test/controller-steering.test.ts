@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setImmediate as settle } from "node:timers/promises"
-import { Controller, type ApprovalFact, type NativeApproval } from "../src/controller.js"
+import { Controller, type ApprovalFact, type ControllerCheckpoint, type NativeApproval } from "../src/controller.js"
 import type { HostRequest } from "../src/host-types.js"
 import type { ReviewProgress, ReviewResult } from "../src/types.js"
 import { steeringFollowUpSentence, steeringMessage } from "../src/steering.js"
@@ -12,11 +12,12 @@ const make = (id: string, sessionID = "root"): HostRequest => Object.freeze({ id
 const steered: ReviewResult = { safe: false, reason: "Deletes the whole build tree.", steering: "Please remove only build/cache.", desc: "Removes everything." }
 const message = steeringMessage(steered.reason!, steered.steering!, "shell")
 
-function fixture(options: { result?: ReviewResult; autoApprove?: boolean; steering?: boolean; fast?: boolean; cap?: number; reject?: boolean } = {}) {
+function fixture(options: { result?: ReviewResult; autoApprove?: boolean; steering?: boolean; fast?: boolean; cap?: number; reject?: boolean;
+  checkpoint?: ControllerCheckpoint } = {}) {
   const writes: { kind: string; id: string; message?: string }[] = []
   const facts: ApprovalFact<HostRequest>[] = []
   let pending: HostRequest[] = []
-  let front: (root: string) => string | undefined = () => pending[0]?.id
+  let head: (session: string) => string | undefined = session => pending.find(value => value.sessionID === session)?.id
   const streams = new Map<string, (progress: ReviewProgress) => void>()
   const finals = new Map<string, (result: ReviewResult) => void>()
   const approval: NativeApproval<HostRequest> = {
@@ -33,7 +34,7 @@ function fixture(options: { result?: ReviewResult; autoApprove?: boolean; steeri
     streams.set(value.id, progress)
     progress({ attempt: 0, phase: "evaluating" })
     return new Promise<ReviewResult>(resolve => finals.set(value.id, resolve))
-  }, () => {}, { nativeApproval: approval, candidate: () => true, nativeFront: root => front(root),
+  }, () => {}, { nativeApproval: approval, checkpoint: options.checkpoint, candidate: () => true, sessionHead: session => head(session),
     approvalReady: () => true, modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     clock: { now: () => 0, after: () => () => {} },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: options.autoApprove ?? false, autoRejectSteering: options.steering ?? true,
@@ -50,7 +51,7 @@ function fixture(options: { result?: ReviewResult; autoApprove?: boolean; steeri
     },
     stream: (id: string, progress: ReviewProgress) => streams.get(id)!(progress),
     finish: (id: string, result: ReviewResult) => finals.get(id)!(result),
-    front(value: (root: string) => string | undefined) { front = value },
+    head(value: (session: string) => string | undefined) { head = value },
   }
 }
 
@@ -89,11 +90,9 @@ test("the per-session cap stops consecutive rejections until an approval in that
   assert.equal(f.view("second")?.autoDecision, undefined)
   assert.equal(f.view("second")?.steering, undefined, "steering is hidden unless armed or sent")
   assert.equal(f.view("second")?.steerable, undefined, "cap reached: normal Unsafe attention")
-  f.front(() => "other")
   await f.ask(other)
   assert.equal(f.view("other")?.autoDecision, "reject", "another session has its own counter")
   f.reply(other, "reject")
-  f.front(() => "third")
   f.reply(second, "once")
   await f.ask(third)
   assert.equal(f.view("third")?.autoDecision, "reject", "an approval in the session resets the run")
@@ -106,18 +105,46 @@ test("resetting the cap restores silence for an already completed report before 
   await f.ask(first)
   const work = f.controller.approveNow("first", true); await settle(); await settle()
   f.reply(first, "reject"); await work
-  f.front(() => undefined)
+  f.head(() => undefined)
   await f.ask(waiting)
   assert.equal(f.view("waiting")?.steerable, undefined)
   f.reply(make("manual", "other"), "once")
   assert.equal(f.view("waiting")?.steerable, undefined, "another session cannot reset the cap")
   f.reply(make("manual"), "always")
-  assert.equal(f.view("waiting")?.steerable, true, "eligible steering waits silently even before the native front is ready")
+  assert.equal(f.view("waiting")?.steerable, true, "eligible steering waits silently even before the session head is ready")
   assert.equal(f.view("waiting")?.autoApproval, undefined)
-  f.front(() => "waiting")
+  f.head(() => "waiting")
   f.controller.refreshApprovalEligibility()
   assert.equal(f.view("waiting")?.autoApproval?.status, "countdown")
   assert.equal(f.view("waiting")?.steerable, true)
+})
+
+test("policy replacement preserves the steering cap until an approval in the same session", async t => {
+  const first = fixture()
+  t.after(() => first.controller.dispose())
+  const rejected = make("rejected")
+  await first.ask(rejected)
+  const dispatch = first.controller.approveNow(rejected.id, true)
+  await settle()
+  first.reply(rejected, "reject")
+  await dispatch
+  const checkpoint = first.controller.checkpoint()
+  assert.equal(checkpoint.steered?.get("root"), 1)
+  await first.controller.dispose()
+  const next = fixture({ checkpoint })
+  t.after(() => next.controller.dispose())
+  const waiting = make("waiting"), child = make("child", "child")
+  await next.ask(waiting)
+  await next.ask(child)
+  assert.equal(next.view(waiting.id)?.autoApproval, undefined)
+  assert.equal(next.view(waiting.id)?.steerable, undefined)
+  assert.equal(next.view(child.id)?.autoApproval?.status, "countdown")
+  next.reply(child, "once")
+  next.controller.refreshApprovalEligibility()
+  assert.equal(next.view(waiting.id)?.autoApproval, undefined, "a descendant approval cannot clear the root's cap")
+  next.reply(make("manual"), "always")
+  next.controller.refreshApprovalEligibility()
+  assert.equal(next.view(waiting.id)?.autoApproval?.status, "countdown")
 })
 
 test("no steering, no reject transport, a disabled option or a Safe rating never arms a rejection", async t => {
@@ -141,13 +168,13 @@ test("no steering, no reject transport, a disabled option or a Safe rating never
   assert.equal(f.view("a")?.autoDecision, "once", "Safe still approves with steering on")
 })
 
-test("Cancel tombstones an armed rejection and the native queue front gates it", async t => {
+test("Cancel tombstones an armed rejection and the native session head gates it", async t => {
   const f = fixture()
   t.after(() => f.controller.dispose())
-  f.front(() => undefined)
+  f.head(() => undefined)
   await f.ask(make("a"))
-  assert.equal(f.view("a")?.autoApproval, undefined, "not the native front: nothing armed")
-  f.front(() => "a")
+  assert.equal(f.view("a")?.autoApproval, undefined, "not the native session head: nothing armed")
+  f.head(() => "a")
   f.controller.refreshApprovalEligibility()
   assert.equal(f.view("a")?.autoApproval?.status, "countdown")
   f.controller.cancelAutoApproval("a")
@@ -160,7 +187,7 @@ test("Cancel tombstones an armed rejection and the native queue front gates it",
 test("Cancel before arming preserves rejection intent and cannot be reversed by restored eligibility", async t => {
   const f = fixture()
   t.after(() => f.controller.dispose())
-  f.front(() => undefined)
+  f.head(() => undefined)
   await f.ask(make("held"))
   assert.equal(f.view("held")?.steerable, true)
   assert.equal(f.view("held")?.autoDecision, undefined)
@@ -168,8 +195,8 @@ test("Cancel before arming preserves rejection intent and cannot be reversed by 
   f.controller.cancelAutoApproval("held")
   assert.equal(f.view("held")?.autoDecision, "reject")
   assert.equal(automaticCopy(f.view("held")!).cancelled, "Auto-rejection canceled")
-  for (const front of [undefined, "held", undefined, "held"]) {
-    f.front(() => front)
+  for (const head of [undefined, "held", undefined, "held"]) {
+    f.head(() => head)
     f.controller.refreshApprovalEligibility()
     await f.controller.approveNow("held", true)
     assert.equal(f.view("held")?.autoApproval?.status, "cancelled")

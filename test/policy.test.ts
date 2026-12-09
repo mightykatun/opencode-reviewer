@@ -4,7 +4,7 @@ import { chmod, mkdtemp, mkdir, open, rename, rm, symlink, watch, writeFile, typ
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { loadPolicy, parsePolicySections, parseServerConfig, parseTuiConfig, policyFile, PolicyWatcher, type PolicyChange } from "../src/policy.js"
+import { loadPolicy, parseServerConfig, parseTuiConfig, policyFile, PolicyWatcher, type PolicyChange } from "../src/policy.js"
 import { loadPrompts } from "../src/prompts.js"
 
 const server = { baseURL: "http://127.0.0.1:1/v1", model: "judge", autoApprove: true }
@@ -20,11 +20,6 @@ test("the policy file lives in the server user's XDG config directory with a hom
 })
 
 test("sections validate independently and viewer keys never enter the server section", () => {
-  assert.deepEqual(parsePolicySections(JSON.stringify({ server, tui: { notify: false } })), { server, tui: { notify: false } })
-  assert.throws(() => parsePolicySections("{"), /not valid JSON/)
-  assert.throws(() => parsePolicySections(JSON.stringify([])), /JSON object/)
-  assert.throws(() => parsePolicySections(JSON.stringify({ baseURL: "x" })), /Unknown reviewer policy section: baseURL/)
-  assert.throws(() => parsePolicySections(JSON.stringify({ server: [] })), /server must be an object/)
   assert.throws(() => parseServerConfig({ ...server, notify: true }), /notify belongs to the tui section/)
   assert.equal(parseServerConfig(server).autoApprove, true)
   assert.throws(() => parseTuiConfig({ baseURL: "x" }), /Unknown tui setting: baseURL/)
@@ -38,6 +33,13 @@ test("loading reports a missing file as no policy and an invalid file as both se
   const file = path.join(dir, "opencode-reviewer.json")
   const signal = new AbortController().signal
   assert.deepEqual(await loadPolicy(file, signal), { file })
+  for (const [value, reason] of [[[], /JSON object/], [{ baseURL: "x" }, /Unknown reviewer policy section: baseURL/]] as const) {
+    await writeFile(file, JSON.stringify(value), { mode: 0o600 })
+    const invalid = await loadPolicy(file, signal)
+    assert.match(invalid.serverError!, reason)
+    assert.equal(invalid.tuiError, invalid.serverError)
+    assert.equal(invalid.server, undefined)
+  }
   await writeFile(file, "{", { mode: 0o600 })
   const invalid = await loadPolicy(file, signal)
   assert.match(invalid.serverError!, /not valid JSON/)

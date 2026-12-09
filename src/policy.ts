@@ -51,17 +51,6 @@ function sectionObject(value: unknown, name: "server" | "tui") {
   return value
 }
 
-export function parsePolicySections(text: string): {
-  server?: Record<string, unknown>
-  tui?: Record<string, unknown>
-} {
-  const { server, tui } = parsePolicyObject(text)
-  return {
-    server: server === undefined ? undefined : sectionObject(server, "server"),
-    tui: tui === undefined ? undefined : sectionObject(tui, "tui"),
-  }
-}
-
 /** Validate the server section with today's review rules, without viewer keys. */
 export function parseServerConfig(section: Record<string, unknown>): Config {
   for (const key of tuiPolicyKeys) if (key in section) throw new Error(`${key} belongs to the tui section of the reviewer policy`)

@@ -55,7 +55,7 @@ async function fixture(t: TestContext, options: Record<string, unknown> = {}, ho
   }, () => {
     policy.snapshot(controller.pendingViews, pending[0] ? new Map([["root", { kind: "permission", id: pending[0].id }]]) : new Map())
     hooks.changed?.(controller.views)
-  }, { candidate: () => true, approvalReady: () => ready, nativeFront: () => pending[0]?.id,
+  }, { candidate: () => true, approvalReady: () => ready, sessionHead: session => pending.find(value => value.sessionID === session)?.id,
     reviewOptions: config, nativeApproval: {
       list: signal => list(signal), once: async (req, signal, dispatch) => {
         if (!dispatch()) return { status: "unavailable" }
@@ -100,7 +100,7 @@ test("fast Safe dispatches without countdown, retains across resolution, and sav
 test("retained report stays displayed but never gates next native approval or notification order", async t => {
   const f = await fixture(t); f.rate(); await settle(); f.resolved(); f.writes[0]!.ack.resolve(); await settle()
   await f.ask(request("b")); f.rate(true, "b"); await settle(); assert.equal(f.writes.length, 2)
-  const retained = f.controller.retained("root", { session: "root", permission: "a" })
+  const retained = f.controller.views.find(view => view.request.id === "a")
   assert.equal(retained?.request.id, "a")
   assert.equal(retained?.retained, true)
   assert.equal(retained?.resolved, true)
@@ -133,7 +133,7 @@ test("stream:false ignores previews, waits for validation, then skips delay", as
 for (const option of [{ fastMode: false }, { autoApprove: false }]) test(`fast preview automation remains opt-in: ${JSON.stringify(option)}`, async t => {
   const f = await fixture(t, option); f.rate(); await settle(); assert.equal(f.writes.length, 0); assert.equal(f.controller.views[0]?.autoApproval, undefined)
 })
-test("Safe previews on ineligible routes wait and Unsafe previews never approve", async t => {
+test("Safe previews wait for native eligibility and Unsafe previews never approve", async t => {
   const f = await fixture(t); f.ready(false); f.rate(); await settle(); assert.equal(f.writes.length, 0)
   f.rate(false); f.ready(true); await settle(); assert.equal(f.writes.length, 0)
   f.rate(); await settle(); assert.equal(f.writes.length, 1)

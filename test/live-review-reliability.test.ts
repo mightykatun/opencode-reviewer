@@ -27,7 +27,7 @@ test("missing mandatory evidence remains visible and manual while its native per
     evaluateHostReview(client, snapshot, config, BUILTIN_PROMPTS, signal, identified, {
       access: rpcTestAccess(client as unknown as RPCTestClient, scope),
       fetcher: async () => { posts++; throw Error("No model call without evidence") },
-    }), () => {}, { candidate: () => true, nativeFront: () => snapshot.request.id })
+    }), () => {}, { candidate: () => true })
   t.after(() => controller.dispose())
   controller.asked(snapshot.request); await settle()
   for (let turn = 0; turn < 5; turn++) { controller.reconcile([snapshot.request], controller.revision); await settle() }

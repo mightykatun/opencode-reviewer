@@ -10,10 +10,10 @@ function fixture() {
   let now = 0, writes = 0, reviews = 0
   const timers = new Map<() => void, number>()
   const pending = [request]
-  const create = (checkpoint?: ControllerCheckpoint<HostRequest>) => new Controller<HostRequest>(async () => {
+  const create = (checkpoint?: ControllerCheckpoint) => new Controller<HostRequest>(async () => {
     reviews++; return { safe: true, desc: "Reads current directory." }
   }, () => {}, {
-    checkpoint, candidate: () => true, nativeFront: () => pending[0]?.id, approvalReady: () => true,
+    checkpoint, candidate: () => true, sessionHead: session => pending.find(value => value.sessionID === session)?.id, approvalReady: () => true,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 15 },
     clock: { now: () => now, after: (ms, callback) => { timers.set(callback, now + ms); return () => { timers.delete(callback) } } },
     nativeApproval: { list: async () => pending, once: async (_request, _signal, dispatch) => {
@@ -29,23 +29,27 @@ function fixture() {
     } }
 }
 
-test("reconnection re-reviews fresh evidence but resumes the original monotonic countdown deadline", async t => {
+test("policy replacement re-reviews fresh evidence and starts a full new countdown", async t => {
   const f = fixture(), first = f.create()
   t.after(() => first.dispose())
   first.asked(request); await settle()
+  const attempt = first.views[0]?.review
+  assert.deepEqual(first.views[0]?.autoApproval, { status: "countdown", seconds: 15 })
+  await f.advance(10000)
   const checkpoint = first.checkpoint()
-  assert.equal(checkpoint.pending.get(request.id)?.deadline, 15200)
-  await first.dispose(); await f.advance(10000)
+  await first.dispose()
   const next = f.create(checkpoint); t.after(() => next.dispose())
-  assert.equal(next.views.length, 0, "No old report or assessment is carried across connections")
+  assert.equal(next.views.length, 0, "A policy replacement carries no old report or assessment")
   next.asked(structuredClone(request)); await settle()
   assert.equal(f.reviews(), 2)
-  assert.deepEqual(next.views[0]?.autoApproval, { status: "countdown", seconds: 6 })
-  await f.advance(5199); assert.equal(f.writes(), 0)
-  await f.advance(1); assert.equal(f.writes(), 1, "No fresh fifteen-second delay after reconnect")
+  assert.notEqual(next.views[0]?.review, attempt)
+  assert.deepEqual(next.views[0]?.autoApproval, { status: "countdown", seconds: 15 })
+  await f.advance(5200); assert.equal(f.writes(), 0, "The replaced engine's deadline cannot dispatch")
+  await f.advance(9999); assert.equal(f.writes(), 0)
+  await f.advance(1); assert.equal(f.writes(), 1)
 })
 
-for (const reason of ["cancelled", "failed"] as const) test(`reconnection cannot erase a ${reason} approval tombstone`, async t => {
+for (const reason of ["cancelled", "failed"] as const) test(`policy replacement cannot erase a ${reason} approval tombstone`, async t => {
   const f = fixture(), first = f.create()
   t.after(() => first.dispose())
   first.asked(request); await settle()
@@ -66,28 +70,3 @@ for (const reason of ["cancelled", "failed"] as const) test(`reconnection cannot
   assert.equal(f.writes(), before + 1, "A protected old request does not disable subsequent live review")
 })
 
-test("a changed request cannot inherit a previous countdown or become automatically approvable", async t => {
-  const f = fixture(), first = f.create()
-  t.after(() => first.dispose())
-  first.asked(request); await settle()
-  const checkpoint = first.checkpoint(); await first.dispose()
-  const next = f.create(checkpoint); t.after(() => next.dispose())
-  const changed = { ...request, resources: ["different command"] }
-  f.pending.splice(0, 1, changed)
-  next.asked(changed); await settle(); await f.advance(60000)
-  assert.equal(f.writes(), 0); assert.equal(next.views[0]?.autoApproval?.status, "failed")
-})
-
-test("changed identity stays manual even when disconnect interrupted an unarmed review", async t => {
-  const f = fixture(), first = f.create()
-  t.after(() => first.dispose())
-  first.asked(request)
-  const checkpoint = first.checkpoint()
-  assert.equal(checkpoint.pending.get(request.id)?.deadline, undefined)
-  await first.dispose()
-  const next = f.create(checkpoint); t.after(() => next.dispose())
-  const changed = { ...request, sessionID: "different-conversation" }
-  f.pending.splice(0, 1, changed)
-  next.asked(changed); await settle(); await f.advance(60000)
-  assert.equal(f.writes(), 0); assert.equal(next.views[0]?.autoApproval?.status, "failed")
-})

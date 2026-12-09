@@ -35,7 +35,7 @@ async function fixture(options: { stream?: boolean; identify?: boolean; modes?: 
   const controller = new Controller((_, signal, identify, progress) => new Promise((finish, fail) => {
     workers.push({ progress, identify, signal, finish, fail })
     if (options.identify !== false) identify()
-  }), () => { publications++ }, { candidate: () => true, approvalReady: () => true, nativeFront: () => request.id,
+  }), () => { publications++ }, { candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
   reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, stream: options.stream ?? true }, nativeApproval: {
     list: async () => { reads++; return [request] }, once: async (_request, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes++

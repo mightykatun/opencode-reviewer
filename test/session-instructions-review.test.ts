@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { setImmediate as settle } from "node:timers/promises"
 import { parseConfig, configuredEvidenceBytes } from "../src/config.js"
 import { review } from "../src/reviewer.js"
-import { BUILTIN_PROMPTS, CONTRACT, sessionInstructionsPrompt } from "../src/prompts.js"
+import { BUILTIN_PROMPTS, reviewContract, sessionInstructionsPrompt } from "../src/prompts.js"
 import { sessionInstructionsSnapshot } from "../src/session-instructions-snapshot.js"
 import { ownedReview } from "../src/review-admission.js"
 import { evaluateHostReview } from "../src/host-evaluate.js"
@@ -25,7 +25,7 @@ for (const evidence of [shellEvidence(), editEvidence(), directoryEvidence(), sk
       body = JSON.parse(String(init?.body)); return answer()
     } })
     assert.equal(body.messages[0].content, [BUILTIN_PROMPTS[evidence.kind].instructions,
-      ...(options.autoApprove ? [BUILTIN_PROMPTS.extraCareful] : []), sessionInstructionsPrompt(rules), CONTRACT].join("\n\n"))
+      ...(options.autoApprove ? [BUILTIN_PROMPTS.extraCareful] : []), sessionInstructionsPrompt(rules), reviewContract(false)].join("\n\n"))
     assert.deepEqual(JSON.parse(body.messages[1].content), verdictEvidence(evidence))
     assert.equal(body.messages.length, 2)
   })
@@ -36,7 +36,7 @@ test("no session rules preserves the existing judge conversation byte for byte",
   await review(shellEvidence(), config, new AbortController().signal, { fetcher: async (_, init) => {
     body = JSON.parse(String(init?.body)); return answer()
   } })
-  assert.equal(body.messages[0].content, `${BUILTIN_PROMPTS.shell.instructions}\n\n${CONTRACT}`)
+  assert.equal(body.messages[0].content, `${BUILTIN_PROMPTS.shell.instructions}\n\n${reviewContract(false)}`)
 })
 
 test("a fixed session snapshot survives transport retry and exact format correction history", async () => {

@@ -3,10 +3,11 @@ import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import { DeadlineError } from "../src/deadline.js"
 import { httpFailure, networkFailure } from "../src/transport-retry.js"
-import { forbiddenErrorPunctuation, reviewFailureMessages, reviewFailureText, reviewStageLabels } from "../src/review-failure-text.js"
+import { reviewFailureMessages, reviewFailureText, reviewStageLabels } from "../src/review-failure-text.js"
 import { uiText } from "../src/ui-text.js"
 
 const failures = uiText.review.failures, stages = uiText.review.stages
+const forbiddenErrorPunctuation = /[\u2014\u003b\u00b7\u2027\u2219\u22c5\u30fb]/
 const source = readdirSync(new URL("../src/", import.meta.url))
   .filter(name => /\.tsx?$/.test(name) && name !== "ui-text.ts" && name !== "review-failure-text.ts")
   .map(name => readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8")).join("\n")

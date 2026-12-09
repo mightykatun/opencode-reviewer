@@ -28,7 +28,7 @@ function fixture(t: TestContext, options: ControllerOptions = {}) {
     try { return await result.promise }
     finally { await cleanup.promise; actual-- }
   }, () => { publications++ }, { candidate: (req, options) => req.action === "shell" ? options.reviewBash : options.reviewEdits,
-    nativeFront: (_root, pending) => pending[0]?.id, ...options, onLifecycle: fact => {
+    sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id, ...options, onLifecycle: fact => {
     if (fact.type === "accepted") accepted.push(fact.request.id)
     return options.onLifecycle?.(fact)
   } })
@@ -46,16 +46,15 @@ const gate = (root: (session: string) => string, enabled = () => true) => ({
   root: async (session: string) => root(session), load: async () => {}, enabled,
 })
 
-for (const children of [false, true]) test(`fanout64 ${children ? "root/child" : "same-root"}: four evaluators, native-front first and bounded progress`, async t => {
-  const f = fixture(t, { modes: gate(() => "ses_Z_root"), nativeFront: () => id(0) })
+for (const children of [false, true]) test(`fanout64 ${children ? "root/child" : "same-root"}: four evaluators, FIFO admission and bounded progress`, async t => {
+  const f = fixture(t, { modes: gate(() => "ses_Z_root") })
   const requests = Array.from({ length: 64 }, (_, i) => request(id(i), children && i % 2 ? "ses_A_child" : "ses_Z_root"))
   f.controller.reconcile(requests.toReversed(), f.controller.revision)
   assert.equal(f.publications(), 65, "native blockers publish synchronously, including reconciliation completion")
   await settle()
-  const front = requests[0]!
-  // Reconciliation supplies reversed arrivals. Once the actual native front is
-  // admitted, it stays pending and background service follows arrival order.
-  const order = [front, ...requests.toReversed().filter(req => req !== front)]
+  // Reconciliation supplies reversed arrivals. Admission preserves that order
+  // across sessions in the same root, independently of request IDs.
+  const order = requests.toReversed()
   assert.deepEqual(f.workers.map(w => w.request.id), order.slice(0, 4).map(r => r.id))
   assert.equal(f.actual(), 4)
   assert.equal(f.publications(), 69, "waiting entries neither identify nor stream")
@@ -71,23 +70,24 @@ for (const children of [false, true]) test(`fanout64 ${children ? "root/child" :
   assert.ok(f.controller.views.every(view => view.status === "complete"))
 })
 
-test("native-front child arriving behind fanout64 is next in its root, without preempting active evidence", async t => {
-  const f = fixture(t, { modes: gate(() => "ses_Z_root"), nativeFront: (_root, pending) => pending.find(req => req.id === "per_z")?.id ?? pending[0]?.id })
+test("a child arriving behind fanout64 waits its FIFO turn without preempting active evidence", async t => {
+  const f = fixture(t, { modes: gate(() => "ses_Z_root") })
   for (let i = 0; i < 64; i++) f.controller.asked(request(id(i), "ses_Z_root"))
   await settle()
   f.controller.asked(request("per_z", "ses_A_child"))
   await settle()
   assert.equal(f.workers.length, 4)
   assert.ok(f.workers.every(w => !w.signal.aborted))
-  f.finish(0); await settle()
-  assert.equal(f.workers[4]?.request.sessionID, "ses_A_child", "session priority precedes request ID")
-  f.finish(1); await settle()
-  assert.equal(f.workers[5]?.request.id, id(4))
+  for (let i = 0; i < 61; i++) {
+    f.finish(i); await settle()
+    assert.equal(f.workers[i + 4]?.request.id, i < 60 ? id(i + 4) : "per_z")
+  }
+  assert.equal(f.workers[64]?.request.sessionID, "ses_A_child")
 })
 
-test("actual native front outranks earlier-ID deep descendants using supplied public queue", async t => {
+test("session heads do not reorder FIFO evidence admission within their conversation root", async t => {
   const f = fixture(t, { modes: gate(session => session === "busy" ? "busy" : "ses_Z_root"),
-    nativeFront: (_root, pending) => pending.find(req => req.id === "per_z")?.id ?? pending.find(req => req.id === "per_a")?.id ?? pending[0]?.id,
+    sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id,
     session: session => ({ id: session, ...(session === "ses_A_child" ? { parentID: "ses_Z_root" }
       : session === "ses_0_deep" ? { parentID: "ses_A_child" } : {}) }) })
   for (let i = 0; i < 4; i++) f.controller.asked(request(`busy-${i}`, "busy"))
@@ -96,11 +96,11 @@ test("actual native front outranks earlier-ID deep descendants using supplied pu
   f.controller.asked(request("per_z", "ses_A_child"))
   f.controller.asked(request("per_a", "ses_Z_root"))
   await settle()
-  f.finish(0); await settle()
-  assert.equal(f.workers[4]?.request.sessionID, "ses_A_child")
-  f.controller.replied("per_z")
-  f.finish(1); await settle()
-  assert.equal(f.workers[5]?.request.sessionID, "ses_Z_root")
+  for (let i = 0; i < 66; i++) {
+    f.finish(i); await settle()
+    if (i < 64) assert.equal(f.workers[i + 4]?.request.id, id(i))
+    else assert.equal(f.workers[i + 4]?.request.id, i === 64 ? "per_z" : "per_a")
+  }
 })
 
 test("root round-robin bounds other-root latency despite fanout64 and continued arrivals", async t => {
@@ -119,15 +119,15 @@ test("root round-robin bounds other-root latency despite fanout64 and continued 
   assert.equal(f.maximum(), 4)
 })
 
-test("completed native front cannot let later child arrivals starve same-root background waiters", async t => {
+test("completed session heads cannot let later child arrivals starve same-root waiters", async t => {
   const f = fixture(t, { modes: gate(() => "ses_Z_root"),
     session: session => ({ id: session, ...(session === "ses_A_child" ? { parentID: "ses_Z_root" } : {}) }) })
   for (let i = 0; i < 5; i++) f.controller.asked(request(id(i), "ses_A_child"))
   await settle()
   f.finish(0); await settle()
   assert.equal(f.controller.views.find(view => view.request.id === id(0))?.status, "complete")
-  // That permission remains native-first. The following child arrivals have no
-  // foreground claim, even though their session sorts before the root session.
+  // That permission remains pending. Later child arrivals still follow the older
+  // root waiters, even though their session sorts before the root session.
   f.controller.asked(request("older-root", "ses_Z_root"))
   f.controller.asked(request("next-root", "ses_Z_root"))
   await settle()
@@ -135,7 +135,7 @@ test("completed native front cannot let later child arrivals starve same-root ba
     f.controller.asked(request(id(i + 5), "ses_A_child"))
     await settle()
     f.finish(i + 1); await settle()
-    if (i === 0) assert.equal(f.workers.at(-1)?.request.id, "older-root", "oldest background waiter gets the next slot")
+    if (i === 0) assert.equal(f.workers.at(-1)?.request.id, "older-root", "oldest waiter gets the next slot")
     if (i === 1) assert.equal(f.workers.at(-1)?.request.id, "next-root", "later child arrivals cannot overtake either root waiter")
   }
   assert.ok(f.controller.views.some(view => view.request.id === id(0) && !view.resolved))
@@ -214,7 +214,7 @@ test("disabled kinds remain native blockers after all admitted reviews complete"
   let writes = 0
   const f = fixture(t, {
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true },
-    approvalReady: () => true, nativeFront: () => requests[0]?.id,
+    approvalReady: () => true, sessionHead: session => requests.find(req => req.sessionID === session)?.id,
     nativeApproval: { list: async () => requests, once: async (req, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes++
       f.controller.permissionReplied({ sessionID: req.sessionID, requestID: req.id, decision: "once" }); return { status: "submitted" }
@@ -240,7 +240,7 @@ test("retained fast report owns one of four slots across resolution, disable/re-
   const f = fixture(t, {
     modes: gate(() => "root", () => enabled),
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
-    approvalReady: () => ready, nativeFront: () => requests[0]?.id,
+    approvalReady: () => ready, sessionHead: session => requests.find(req => req.sessionID === session)?.id,
     nativeApproval: { list: async () => requests, once: async (req, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes.push(req.id)
       requests.splice(requests.findIndex(value => value.id === req.id), 1)

@@ -142,7 +142,7 @@ test("an operational evidence error is visible without review or approval, inclu
   const f = fixture()
   f.state.projectID = "git-project"; f.state.registry = false
   const controller = new Controller((_request, signal, identify) => f.evaluate(identify, signal), () => {}, {
-    candidate: () => true, nativeFront: () => "permission", session: id => ({ id }),
+    candidate: () => true, session: id => ({ id }),
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
   })
   try {

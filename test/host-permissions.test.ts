@@ -333,7 +333,7 @@ for (const outcome of ["rejected acknowledgement", "acknowledgement timeout", "c
       progress({ attempt: 0, phase: "evaluating" }); progress({ attempt: 0, phase: "streaming", preview: safe })
       await report.promise
       return safe
-    }, () => {}, { candidate: () => true, nativeFront: () => request.id, approvalReady: () => true,
+    }, () => {}, { candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
       reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
       nativeApproval: {
         list: async signal => (await f.transport.listScope(signal)).map(value => value.request),
@@ -391,7 +391,7 @@ test("controller + native transport: exact resolution after disappearance confir
   const controller = new Controller<HostRequest>(async (_request, _signal, identify, progress) => {
     identify(); progress({ attempt: 0, phase: "evaluating" }); progress({ attempt: 0, phase: "streaming", preview: safe })
     await report.promise; return safe
-  }, () => {}, { candidate: () => true, nativeFront: () => request.id, approvalReady: () => true,
+  }, () => {}, { candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     nativeApproval: { list: async signal => (await f.transport.listScope(signal)).map(value => value.request),
       once: (_request, signal, dispatch) => f.transport.once(snapshot, signal, dispatch) },

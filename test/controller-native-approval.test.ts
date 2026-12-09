@@ -44,7 +44,7 @@ async function fixture(fast = false, held: { preparation?: boolean; acknowledgem
     progress({ attempt: 0, phase: "evaluating" })
     progress({ attempt: 0, phase: "streaming", preview: safe })
     return assessment.promise
-  }, () => {}, { nativeApproval: approval, candidate: () => true, nativeFront: () => front,
+  }, () => {}, { nativeApproval: approval, candidate: () => true, sessionHead: session => session === request.sessionID ? front : undefined,
     approvalReady: () => ready,
     modes: { root: async () => "root", load: async () => {}, enabled: () => enabled },
     clock: { now: () => 0, after: () => () => {} },
@@ -242,7 +242,7 @@ test("native Allowing publication happens after actual invocation, never during 
   const publications: { status: string | undefined; calls: number }[] = []
   const controller = new Controller<HostRequest>(async () => safe, views => {
     publications.push({ status: views[0]?.autoApproval?.status, calls })
-  }, { candidate: () => true, approvalReady: () => true, nativeFront: () => request.id,
+  }, { candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 15 },
     clock: { now: () => 0, after: () => () => {} }, nativeApproval: {
       list: async () => [request],

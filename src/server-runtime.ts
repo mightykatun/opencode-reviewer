@@ -288,7 +288,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const client = (): OpenCodeClient | undefined => { const state = hostingBinder.current; return state.status === "verified" ? state.client : undefined }
 
   /** Explicit controls, native resolutions and steering caps carried across engine generations. */
-  let continuity: ControllerCheckpoint<HostPendingRequest> | undefined
+  let continuity: ControllerCheckpoint | undefined
 
   const setLedgerHealthy = (healthy: boolean) => {
     if (healthy === ledgerHealthy) return
@@ -537,7 +537,6 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         },
       },
     })
-    for (const [id, session] of controller.carriedOwners()) eventOwners.set(id, session)
     let events = 0
     const refresh = new PendingRefresh<readonly HostPendingSnapshot[]>({ get revision() { return controller.revision + events },
       reconcile(requests) {
@@ -587,8 +586,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         clearInterval(timer)
         if (eligibility) clearInterval(eligibility)
         refresh.dispose()
-        const checkpoint = controller.checkpoint()
-        continuity = { manual: checkpoint.manual, pending: new Map(), steered: checkpoint.steered }
+        continuity = controller.checkpoint()
         await controller.dispose()
         await permissionReads.settled()
         followUps.clear()

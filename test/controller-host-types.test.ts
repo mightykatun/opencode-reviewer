@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as settle } from "node:timers/promises"
-import { Controller, type NativeApproval, type ControllerOptions, type Evaluate, type NativeFront,
+import { Controller, type NativeApproval, type ControllerOptions, type Evaluate,
   type ReviewLifecycleFact, type View } from "../src/controller.js"
 import type { HostRequest } from "../src/host-types.js"
 import type { HostPermissionTransport, NativeApprovalTransport } from "../src/host-permissions.js"
@@ -53,27 +53,56 @@ test("native reconciliation rejects same-ID changed nested evidence", async t =>
   controller.reconcile([{ ...native, metadata: { scope: { directory: "/changed" } } }], controller.revision)
   assert.equal(view()?.autoApproval?.status, "failed"); assert.equal(view()?.request, native)
 })
-test("native front honors external root/family order, including disabled blockers, not lexical or arrival order", async t => {
+for (const field of ["resources", "session"] as const) test(`changed ${field} during an unarmed review stays manual after Safe completion`, async t => {
+  const native = request("identity")
+  let finish!: (value: typeof safe) => void, writes = 0
+  const result = new Promise<typeof safe>(resolve => { finish = resolve })
+  const controller = new Controller<HostRequest>((_request, _signal, identify) => { identify(); return result }, () => {}, {
+    candidate, session, sessionHead: sessionID => sessionID === native.sessionID ? native.id : undefined,
+    approvalReady: () => true, reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true },
+    nativeApproval: { list: async () => [native], once: async () => { writes++; return { status: "uncertain" } } },
+  })
+  t.after(async () => { finish(safe); await controller.dispose() })
+  const view = () => controller.views[0]
+  controller.asked(native)
+  await settle()
+  assert.equal(view()?.status, "analyzing")
+  assert.equal(view()?.autoApproval, undefined)
+  const changed = field === "resources" ? { ...native, resources: ["different command"] } : { ...native, sessionID: "child" }
+  controller.reconcile([changed], controller.revision)
+  finish(safe)
+  await settle()
+  controller.reconcile([native], controller.revision)
+  controller.refreshApprovalEligibility()
+  await controller.approveNow(native.id, true)
+  assert.equal(view()?.assessment, safe)
+  assert.equal(view()?.autoApproval?.status, "failed")
+  assert.equal(writes, 0)
+})
+test("per-session heads honor external order and disabled blockers while descendants progress independently", async t => {
   const deep = request("a-deep", "deep"), child = request("a-child", "child"), root = request("z-root"), blocker = request("disabled", "root", "edit")
-  const queue = [root, child, deep, blocker], snapshots: HostRequest[][] = [], started: string[] = []
-  const front: NativeFront = (rootID, pending) => { assert.equal(rootID, "root"); snapshots.push([...pending]); return queue[0]?.id }
-  const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, session, nativeFront: front,
+  const queue = [blocker, root, child, deep], snapshots: HostRequest[][] = [], started: string[] = []
+  const sessionHead: NonNullable<ControllerOptions["sessionHead"]> = (sessionID, pending) => {
+    snapshots.push([...pending])
+    return queue.find(value => value.sessionID === sessionID)?.id
+  }
+  const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, session, sessionHead,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true }, approvalReady: () => true,
     nativeApproval: { list: async () => queue, once: async () => { assert.fail("No approval was expedited") } } })
   t.after(() => controller.dispose()); for (const value of [deep, child, root, blocker]) controller.asked(value)
-  await settle(); assert.deepEqual(started, [root.id, deep.id, child.id]); assert.ok(snapshots.some(values => values.includes(blocker)))
-  assert.deepEqual(controller.pendingViews.filter(view => controller.expeditable(view.request.id)).map(view => view.request), [root])
-  queue.splice(0, queue.length, blocker, deep, child, root)
+  await settle(); assert.deepEqual(started, [deep.id, child.id, root.id]); assert.ok(snapshots.some(values => values.includes(blocker)))
+  const expeditable = () => controller.pendingViews.filter(view => controller.expeditable(view.request.id)).map(view => view.request)
+  assert.deepEqual(expeditable(), [deep, child], "a manual root head blocks only its own session")
   controller.refreshApprovalEligibility()
   assert.equal(controller.views.find(view => view.request.id === blocker.id)?.status, "unrelated")
-  assert.equal(controller.pendingViews.some(view => controller.expeditable(view.request.id)), false)
+  assert.deepEqual(expeditable(), [deep, child])
   controller.replied(blocker.id)
   assert.equal(controller.views.some(view => view.request.id === blocker.id), false)
-  assert.equal(controller.pendingViews.some(view => controller.expeditable(view.request.id)), false)
+  assert.deepEqual(expeditable(), [deep, child], "an external blocker still owns its session head")
   queue.shift()
   controller.refreshApprovalEligibility()
-  assert.deepEqual(controller.pendingViews.filter(view => controller.expeditable(view.request.id)).map(view => view.request), [deep])
+  assert.deepEqual(expeditable(), [deep, child, root])
 })
 test("controller retains an approved descendant response without making it a pending blocker", async t => {
   const deep = request("deep", "deep"), root = request("root")
@@ -90,7 +119,7 @@ test("controller retains an approved descendant response without making it a pen
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     approvalReady: value => value === deep,
-    nativeFront: (_root, pending) => { snapshots.push([...pending]); return queue[0]?.id },
+    sessionHead: (session, pending) => { snapshots.push([...pending]); return queue.find(value => value.sessionID === session)?.id },
     nativeApproval: { list: async () => queue, once: async (value, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }
       queue.shift()
@@ -102,23 +131,22 @@ test("controller retains an approved descendant response without making it a pen
   controller.asked(deep)
   controller.asked(root)
   await settle()
-  const retained = controller.retained("root", { session: "deep", permission: "deep" })
+  const retained = controller.views.find(view => view.request.id === deep.id)
   assert.equal(retained?.request, deep)
   assert.equal(retained?.retained, true)
   assert.equal(retained?.resolved, true)
   assert.deepEqual(controller.pendingViews.map(view => view.request), [root])
   controller.refreshApprovalEligibility()
   assert.deepEqual(snapshots.at(-1), [root])
-  assert.equal(controller.retained("missing", { session: "deep", permission: "deep" }), undefined)
   finish(safe)
   await settle()
   assert.deepEqual(controller.views.map(view => view.request), [root])
 })
-for (const observation of ["missing", "throwing"] as const) test(`${observation} native front cannot invent approval priority`, async t => {
+for (const observation of ["missing", "throwing"] as const) test(`${observation} session head cannot invent approval priority`, async t => {
   const root = request("root")
   let writes = 0
   const controller = new Controller(async () => safe, () => {}, { candidate, session,
-    nativeFront: observation === "missing" ? undefined : () => { throw Error("unavailable") },
+    sessionHead: observation === "missing" ? undefined : () => { throw Error("unavailable") },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true,
     nativeApproval: { list: async () => [root], once: async () => { writes++; return { status: "submitted" } } },
   })
@@ -141,8 +169,10 @@ test("PendingRefresh carries immutable native snapshots and rejects intervening 
   finish(pending); await initial; await settle(); assert.deepEqual(controller.views.map(v => v.request), [event])
   pending = Object.freeze([event, request("fresh")]); await refresh.refresh(); await settle(); assert.deepEqual(controller.views.map(v => v.request), pending)
 })
-test("generic ReviewAdmission only requires an ID and uses supplied native-front ordering", async () => {
-  const admission = new ReviewAdmission(() => "front"), signal = new AbortController().signal, started: string[] = []
-  await Promise.all([{ id: "first" }, { id: "front" }].map(value => admission.run(value, "root", signal, async () => { started.push(value.id); return value.id })))
-  assert.deepEqual(started, ["front", "first"]); await admission.settled()
+test("ReviewAdmission evaluates work in FIFO order within a root", async () => {
+  const admission = new ReviewAdmission(), signal = new AbortController().signal, started: string[] = []
+  const results = await Promise.all(["first", "second"].map(id => admission.run("root", signal, async () => { started.push(id); return id })))
+  assert.deepEqual(started, ["first", "second"])
+  assert.deepEqual(results, started)
+  await admission.settled()
 })

@@ -38,7 +38,7 @@ function fixture(t: TestContext, overrides: ControllerOptions = {}, changed?: (v
     read: async (_signal: AbortSignal): Promise<HostRequest[]> => structuredClone(state.pending),
     write: async (_signal: AbortSignal): Promise<OnceSubmission> => ({ status: "submitted" }) }
   const controller: Controller = new Controller(async (_req, _signal, identify) => { identify(); return safe }, views => changed?.(views, controller), {
-    candidate: () => true, nativeFront: () => state.pending[0]?.id, approvalReady: () => state.ready, clock,
+    candidate: () => true, sessionHead: session => state.pending.find(value => value.sessionID === session)?.id, approvalReady: () => state.ready, clock,
     modes: { root: async () => "root", load: async () => {}, enabled: () => state.enabled },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 2 },
     nativeApproval: { list: signal => { reads.push(signal); return state.read(signal) },
@@ -66,7 +66,7 @@ test("approval configuration defaults to disabled and a bounded integer 15-secon
   for (const autoApprove of ["true", 1, null]) assert.throws(() => parseConfig({ ...config, autoApprove }), /autoApprove/)
 })
 for (const missing of ["writer", "queue", "policy"] as const) test(`missing ${missing} waits closed without automation`, async t => {
-  const f = fixture(t, { ...(missing === "writer" ? { nativeApproval: undefined } : missing === "queue" ? { nativeFront: undefined } : { approvalReady: undefined }) })
+  const f = fixture(t, { ...(missing === "writer" ? { nativeApproval: undefined } : missing === "queue" ? { sessionHead: undefined } : { approvalReady: undefined }) })
   await f.add(); f.wake(); f.clock.jump(60_000); await f.controller.approveNow("review")
   assert.equal(f.view()?.autoApproval, undefined); assert.equal(f.reads.length, 0); assert.equal(f.writes.length, 0)
 })

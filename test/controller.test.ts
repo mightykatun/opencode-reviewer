@@ -11,7 +11,7 @@ import { monotonicTimers } from "./reviewer-clock.js"
 const request = (id: string, sessionID = "root", action = "shell"): HostRequest => ({ id, sessionID, action,
   resources: [id], source: { assistantID: "assistant", id: "shared-call" } })
 const safe: ReviewResult = { safe: true, desc: "Counts fruit." }
-const options: ControllerOptions = { candidate: () => true, nativeFront: (_root, pending) => pending[0]?.id }
+const options: ControllerOptions = { candidate: () => true, sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id }
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
@@ -42,7 +42,8 @@ test("only accepted final reviews contribute ratings, not previews, retries, err
     if (req.id === "error") throw Error("Unavailable")
     if (req.id === "unrelated") return null
     return { safe: req.id === "safe", desc: "Final review." }
-  }, () => {}, { ...options, reviewOptions: { reviewBash: true, reviewEdits: true, stream: true }, onRating: value => { ratings.push(value) } })
+  }, () => {}, { ...options, reviewOptions: { reviewBash: true, reviewEdits: true, stream: true },
+    onLifecycle: fact => { if (fact.type === "accepted") ratings.push(fact.result.safe) } })
   t.after(() => controller.dispose())
   const pending = ["safe", "unsafe", "error", "unrelated"].map(id => request(id))
   for (const req of pending) { controller.asked(req); controller.asked(req) }
@@ -57,7 +58,7 @@ test("review timing uses the accepted attempt's first rating and excludes approv
   const controller = new Controller((_req, _signal, identify, onProgress) => {
     identify(); progress = onProgress; return result.promise
   }, () => {}, { ...options, reviewOptions: { reviewBash: true, reviewEdits: true, stream: true },
-    clock: { now: () => now, after: () => () => {} }, onRating: (_safe, timing) => { timings.push(timing) } })
+    clock: { now: () => now, after: () => () => {} }, onLifecycle: fact => { if (fact.type === "accepted") timings.push(fact.timing) } })
   t.after(() => controller.dispose())
   controller.asked(request("a")); await settle(); progress({ attempt: 0, phase: "evaluating" })
   now = 150; progress({ attempt: 0, phase: "streaming", preview: { desc: "Description first" } })
@@ -95,7 +96,7 @@ test("nonstream timing records full response latency for both measures", async t
   let now = 100
   const timings: ReviewTiming[] = []
   const controller = new Controller(async () => { now = 1100; return safe }, () => {}, { ...options,
-    clock: { now: () => now, after: () => () => {} }, onRating: (_safe, timing) => { timings.push(timing) } })
+    clock: { now: () => now, after: () => () => {} }, onLifecycle: fact => { if (fact.type === "accepted") timings.push(fact.timing) } })
   t.after(() => controller.dispose()); controller.asked(request("a")); await settle()
   assert.deepEqual(timings, [{ fullReportMs: 1000, ratingMs: 1000 }])
 })
@@ -105,7 +106,7 @@ for (const action of ["reply", "delete", "disable", "dispose"] as const) for (co
     const gate = modes(), result = deferred<ReviewResult>(), ratings: boolean[] = []
     let identify!: () => void, signal!: AbortSignal, publications = 0
     const controller = new Controller((_req, parent, identified) => { signal = parent; identify = identified; return result.promise },
-      () => { publications++ }, { ...options, modes: gate, onRating: value => { ratings.push(value) } })
+      () => { publications++ }, { ...options, modes: gate, onLifecycle: fact => { if (fact.type === "accepted") ratings.push(fact.result.safe) } })
     controller.asked(request("a")); await settle()
     if (action === "reply") controller.replied("a")
     if (action === "delete") controller.deleted("root")
@@ -120,7 +121,7 @@ for (const action of ["reply", "delete", "disable", "dispose"] as const) for (co
 
 for (const failure of ["throw", "reject"] as const) test(`observer ${failure} cannot change review acceptance`, async t => {
   const controller = new Controller(async () => safe, () => {}, { ...options,
-    onRating: () => { if (failure === "throw") throw Error("storage"); return Promise.reject(Error("storage")) } })
+    onLifecycle: () => { if (failure === "throw") throw Error("storage"); return Promise.reject(Error("storage")) } })
   t.after(() => controller.dispose()); controller.asked(request("a")); await settle()
   assert.equal(controller.views[0]?.assessment, safe)
 })
@@ -422,21 +423,22 @@ for (const stage of ["countdown", "checking", "failed", "allowing"] as const) te
   assert.equal(controller.views[0]?.autoApproval?.status, "countdown", "exact native resolution clears the previous tombstone")
 })
 
-test("carried checkpoints are released only by the exact native resolution or session deletion", async () => {
-  const request = { id: "permission", sessionID: "session" }, other = { id: "other", sessionID: "elsewhere" }
-  const controller = new Controller(async () => null, () => {}, { nativeApproval: { list: async () => [], once: async () => ({ status: "unavailable" }) } as any, checkpoint: {
+test("policy replacement tombstones require tracked session ownership before native resolution can release them", async () => {
+  const pending = [request("permission", "session"), request("other", "elsewhere")]
+  const controller = new Controller<HostRequest>(async () => null, () => {}, { nativeApproval: { list: async () => [], once: async () => ({ status: "unavailable" }) }, checkpoint: {
     manual: new Map([["permission", "cancelled" as const], ["other", "cancelled" as const]]),
-    pending: new Map([["permission", { request: request as any, deadline: 100 }], ["other", { request: other as any }]]) } })
-  assert.deepEqual(controller.carriedOwners(), [["permission", "session"], ["other", "elsewhere"]])
-  controller.permissionReplied({ sessionID: "wrong", requestID: "permission", decision: "once" })
-  assert.equal(controller.checkpoint().pending.has("permission"), true, "a mismatched session is not authority")
+  } })
   controller.permissionReplied({ sessionID: "session", requestID: "permission", decision: "once" })
-  assert.equal(controller.checkpoint().pending.has("permission"), false)
+  assert.equal(controller.checkpoint().manual.has("permission"), true, "unknown events cannot prove ownership")
+  controller.reconcile(pending, controller.revision)
+  controller.permissionReplied({ sessionID: "wrong", requestID: "permission", decision: "once" })
+  assert.equal(controller.checkpoint().manual.has("permission"), true, "a mismatched session is not authority")
+  controller.permissionReplied({ sessionID: "session", requestID: "permission", decision: "once" })
   assert.equal(controller.checkpoint().manual.has("permission"), false)
   controller.reconcile([], controller.revision)
-  assert.equal(controller.checkpoint().pending.has("other"), true, "list absence is never resolution")
+  assert.equal(controller.checkpoint().manual.has("other"), true, "list absence is never resolution")
+  controller.asked(pending[1]!)
   controller.deleted("elsewhere")
-  assert.equal(controller.checkpoint().pending.size, 0)
   assert.equal(controller.checkpoint().manual.size, 0)
   await controller.dispose()
 })

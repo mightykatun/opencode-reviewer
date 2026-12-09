@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { AssessmentFormatError, MAX_ASSESSMENT_BYTES, StreamingAssessment } from "../src/streaming-assessment.js"
-import { parseAssessment } from "../src/reviewer.js"
+import { parseAssessment } from "./review-fixtures.js"
 
 test("incremental assessment matches the final contract across every character split and field order", () => {
   const inputs = [

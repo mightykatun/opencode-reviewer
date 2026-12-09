@@ -66,7 +66,7 @@ for (const failure of ["transport", "format", "transport+format"] as const) {
           clearedRating = true
         }
       }, {
-        candidate: () => true, approvalReady: () => true, nativeFront: () => request.id,
+        candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
         reviewOptions: config, nativeApproval: {
           list: () => ++reads === 1 ? oldRead.promise : Promise.resolve([structuredClone(request)]),
           once: async (_request, _signal, dispatch) => {
@@ -150,7 +150,7 @@ for (const stream of [false, true]) for (const safe of [false, true]) {
       } })
       return reviewing
     }, views => policy.snapshot(views, new Map([["root", { kind: "permission", id: request.id }]])), {
-      candidate: () => true, approvalReady: () => true, nativeFront: () => request.id,
+      candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
       reviewOptions: config, nativeApproval: {
         list: () => { reads++; return held.promise }, once: async (_request, _signal, dispatch) => {
           if (!dispatch()) return { status: "unavailable" }; writes++

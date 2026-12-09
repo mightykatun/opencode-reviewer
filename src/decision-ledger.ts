@@ -41,7 +41,7 @@ export interface DecisionIdentity {
   request: { id: string; sessionID: string; action: string; resources: readonly string[]; save?: readonly string[]; metadata?: JSONValue
     source?: { assistantID: string; id: string }; message?: string }
   invocation: { assistantID: string; callID: string; tool: string; input: JSONValue }
-  /** Identities of possible inner Code Mode calls, never their inputs. */
+  /** Canonical candidate tool/input encodings, hashed before ledger persistence. */
   candidates?: readonly string[]
 }
 
