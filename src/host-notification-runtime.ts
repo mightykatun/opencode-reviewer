@@ -41,7 +41,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   let healthyRoots: ReadonlySet<string> = new Set()
   let healthAt = 0
   const formHealth = new Map<string, number>()
-  const formRefreshes = new Map<string, { refresh: PendingRefresh<boolean>; busy: boolean }>()
+  const formRefreshes = new Map<string, { refresh: PendingRefresh<boolean>; busy: boolean; members: readonly string[]; generation: number }>()
   let formRoots: ReadonlySet<string> = new Set()
   let globalFormsUntil = 0
   const owned = <T>(work: Promise<T>) => reads.track(work)
@@ -118,7 +118,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   }
   // Each form transaction has its own budget and retains its physical read slot.
   // A stalled global or family read cannot hold permission admission or another family.
-  const refreshForms = (roots: ReadonlySet<string>) => {
+  const refreshForms = (roots: ReadonlySet<string>, families: ReadonlyMap<string, readonly string[]>) => {
     formRoots = roots
     for (const id of formRefreshes.keys()) retireForms(id)
     for (const id of ["global", ...roots]) {
@@ -127,50 +127,63 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
         // Match the permission observer's root bound, plus global forms.
         // Retired physical reads can fill it only while still draining.
         if (formRefreshes.size >= nativeObservationLimit + 1) {
-          setFormHealth(id, false)
+          if (id === "global") globalFormsUntil = 0
+          else formHealth.delete(id)
           continue
         }
-        const owner = { busy: false, refresh: undefined! as PendingRefresh<boolean> }
+        const owner = { busy: false, members: [] as readonly string[], generation: 0, refresh: undefined! as PendingRefresh<boolean> }
         owner.refresh = new PendingRefresh<boolean>({
-          get revision() { return revision },
+          get revision() { return revision + owner.generation },
           reconcile(healthy) { setFormHealth(id, healthy) },
         }, parent => owned((async () => {
           owner.busy = true
           try {
             if (id === "global") { await syncForms(id, parent); return true }
-            const healthy = await refreshNativeFamilies([id], familyReader, parent, member => syncForms(member, parent))
-            return healthy.has(id)
+            // This immutable roster passed the permission epoch's metadata and
+            // ancestry checks. Forms retain their own I/O, deadline and health.
+            const members = owner.members
+            if (!members.length) return false
+            for (const member of members) await syncForms(member, parent)
+            return true
           } finally { owner.busy = false; retireForms(id) }
         })()), signal, (healthy, stale) => { if (!healthy && !stale) setFormHealth(id, false) })
         entry = owner
         formRefreshes.set(id, entry)
       }
+      const members = families.get(id) ?? []
+      if (members.length !== entry.members.length || members.some((member, index) => member !== entry.members[index])) {
+        entry.members = members
+        entry.generation++
+        formHealth.delete(id)
+      }
       void entry.refresh.refresh()
     }
   }
-  const refresh = new PendingRefresh<{ values: HostRequest[]; roots: ReadonlySet<string> }>({
+  const refresh = new PendingRefresh<{ values: HostRequest[]; roots: ReadonlySet<string>; families: ReadonlyMap<string, readonly string[]> }>({
     get revision() { return revision },
-    reconcile({ values, roots }, at) {
+    reconcile({ values, roots, families }, at) {
       if (stopped || at !== revision) return
       native = values
       views = values.map(records.project)
       healthAt = performance.now()
+      refreshForms(roots, families)
       publish(roots)
-      refreshForms(roots)
     },
   }, parent => owned((async () => {
     parent.throwIfAborted()
-    const values: HostRequest[] = [], identities = new Set<string>()
+    const values: HostRequest[] = [], identities = new Set<string>(), families = new Map<string, string[]>()
     let duplicate = false
     // The bridge already bounds visited roots and live births. Refresh each
     // complete native family without a second lifetime inventory of old visits.
-    const roots = await refreshNativeFamilies(notifications.trackedSessions(), familyReader, parent, async id => {
+    const roots = await refreshNativeFamilies(notifications.trackedSessions(), familyReader, parent, async (id, root) => {
       parent.throwIfAborted()
       ctx.data.session.permission.invalidate(id)
       await owned(ctx.data.session.permission.sync(id))
       parent.throwIfAborted()
       const pending = permissions(id)
       if (!pending) throw Error("Native queues unavailable")
+      const members = families.get(root) ?? []
+      members.push(id); families.set(root, members)
       for (const value of pending) {
         if (identities.has(value.id) || identities.size >= 16384) {
           duplicate = true
@@ -181,7 +194,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     })
     parent.throwIfAborted()
     if (duplicate) throw Error("Native permission identities unavailable")
-    return { values, roots }
+    return { values, roots, families: new Map([...roots].map(root => [root, Object.freeze(families.get(root) ?? [])])) }
   })()), signal, (healthy, stale) => { if (!healthy) publish(stale ? healthyRoots : false) })
 
   /** Also usable by the caller's existing app composition, without another slot. */

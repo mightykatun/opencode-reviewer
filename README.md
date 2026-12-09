@@ -296,6 +296,9 @@ read, including files outside the project.
   entries or matches. The retriever can request a larger explicit `limit`, up to
   500 for listings/searches, or another read page. Each result is capped at
   `maxEvidenceBytes`. Grep skips binary files, invalid UTF-8 and files over 16 MiB.
+- Each directory scan retains at most 4096 entries and 1 MiB of names. Traversal
+  queues at most 4096 directories and 1 MiB of relative paths. A result cut by
+  these limits says so. Incomplete directory scans sort only the enumerated subset.
 - Each round allows up to ten calls. After `maxRetrievalRounds` rounds, or when
   the model stops calling tools, a final turn picks the results the verdict sees.
 - `finish.items` accepts existing result IDs and file objects such as

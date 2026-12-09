@@ -132,6 +132,58 @@ function fixture(unavailable: "configuration" | "companion" = "configuration", i
   return { ...f, runtime: f.compose(f.state) }
 }
 
+test("one accepted permission epoch shares metadata across forms and services a fresh blocker after idle families", async t => {
+  const f = fixture()
+  t.after(() => f.life.stop())
+  for (let index = 0; index < 40; index++) {
+    const id = `idle-${index}`
+    f.sessions.set(id, { id, title: id, location })
+    f.route(id)
+  }
+  await f.flush()
+  f.syncs.length = 0
+  await f.runtime.refresh.refresh()
+  await tick()
+  const metadata = f.syncs.filter(value => value.startsWith("session:"))
+  const permissions = f.syncs.filter(value => value.startsWith("permission:"))
+  const forms = f.syncs.filter(value => value.startsWith("form:") && value !== "form:global")
+  t.diagnostic(JSON.stringify({ families: 41, members: permissions.length, metadata: metadata.length, forms: forms.length }))
+  assert.equal(permissions.length, 43)
+  assert.equal(forms.length, 43)
+  assert.equal(metadata.length, 43, "forms reuse the accepted metadata instead of syncing every member again")
+  const fresh = permission("fresh-after-idle", "idle-39")
+  f.permissions.set("idle-39", [fresh])
+  f.ask(fresh)
+  await f.flush()
+  assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["attention", "idle-39"]])
+})
+
+test("a changed accepted family invalidates a held form result before granting question health", async t => {
+  const f = fixture(), old = deferred<void>(), added = deferred<void>(), entered = deferred<void>(), later = deferred<void>()
+  t.after(async () => { old.resolve(); added.resolve(); await f.life.stop() })
+  await f.flush()
+  f.hooks.form = async id => {
+    if (id === "root") { entered.resolve(); await old.promise }
+    if (id === "added") { later.resolve(); await added.promise }
+  }
+  const question = form("question")
+  f.forms.set("root", [question])
+  f.emit("form.created", { form: question })
+  await entered.promise
+  f.sessions.set("added", { id: "added", parentID: "root", title: "Added child", location })
+  f.family.push("added")
+  // Fresh inventory can discover a roster change even when its event was missed.
+  await f.runtime.refresh.refresh()
+  await tick()
+  old.resolve()
+  await later.promise
+  await tick()
+  assert.equal(f.banners.length, 0, "the old roster cannot grant form health while the added member is unread")
+  added.resolve()
+  await tick()
+  assert.deepEqual(f.banners.map(value => value.kind), ["question"])
+})
+
 for (const scope of ["global", "child"]) {
   for (const failure of ["failed", "stalled", "malformed"]) {
     test(`${failure} ${scope} forms preserve permission attention without fabricating question or ended alerts`, async t => {

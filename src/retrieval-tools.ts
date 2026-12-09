@@ -1,5 +1,5 @@
 import { constants, type Dirent } from "node:fs"
-import { lstat, readdir } from "node:fs/promises"
+import { lstat, opendir } from "node:fs/promises"
 import path from "node:path"
 import { Worker } from "node:worker_threads"
 import { fileFailure, physicalPath, type FileIO } from "./file-access.js"
@@ -29,6 +29,10 @@ const maxPatternLength = 1024
 const maxGrepFileBytes = 16 * 1024 * 1024
 const maxMatchText = 1000
 const readChunk = 65536
+const maxDirectoryEntries = 4096
+const maxDirectoryNameBytes = 1024 * 1024
+const maxQueuedDirectories = 4096
+const maxQueuePathBytes = 1024 * 1024
 
 type Result = { [key: string]: JSONValue }
 const error = (tool: string, reason: string, paths: JSONObject = {}): Result => ({ tool, status: "error", ...paths, reason })
@@ -46,31 +50,85 @@ function withinBudget(context: RetrievalContext) {
   return performance.now() < context.softEnd
 }
 
-/** Breadth-first walk. Symlinked directories are reported, never descended. */
+/** Sort complete ordinary directories, or only a bounded enumerated subset. */
+async function directoryEntries(directory: string, context: RetrievalContext) {
+  const entries: Dirent[] = []
+  let bytes = 0, incomplete = false, timedOut = false
+  if (!withinBudget(context)) return { entries, incomplete: true, timedOut: true }
+  // The legacy seam owns its materialization. Production always reads incrementally.
+  const handle = context.io.opendir ? await context.io.opendir(directory)
+    : context.io.readdir ? undefined : await opendir(directory, { bufferSize: 32 })
+  try {
+    let legacy: Dirent[] | undefined, index = 0
+    if (!handle && withinBudget(context)) legacy = await context.io.readdir!(directory)
+    for (;;) {
+      if (!withinBudget(context)) { incomplete = true; timedOut = true; break }
+      const entry = handle ? await handle.read() : legacy![index++] ?? null
+      if (!withinBudget(context)) { incomplete = true; timedOut = true; break }
+      if (!entry) break
+      const size = Buffer.byteLength(entry.name)
+      if (entries.length >= maxDirectoryEntries || bytes + size > maxDirectoryNameBytes) {
+        incomplete = true
+        break
+      }
+      entries.push(entry)
+      bytes += size
+    }
+  } finally {
+    try { await handle?.close() }
+    finally { context.signal.throwIfAborted() }
+  }
+  if (!withinBudget(context)) timedOut = true
+  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  return { entries, incomplete, timedOut }
+}
+
+function enumerationMetadata(incompleteDirectories: number): Result {
+  return incompleteDirectories ? { truncated: true, directoryEnumeration: {
+    incompleteDirectories, maxEntries: maxDirectoryEntries, maxNameBytes: maxDirectoryNameBytes,
+    ordering: "Only the enumerated subset of incomplete directories was sorted.",
+  } } : {}
+}
+
+interface WalkResult {
+  timedOut: boolean
+  unreadable: number
+  incompleteDirectories: number
+  queueLimit?: "directory-count" | "path-bytes"
+}
+
+/** Breadth-first walk with a bounded live queue. Symlinked directories are never descended. */
 async function walk(root: string, context: RetrievalContext,
-  visit: (relative: string, entry: Dirent) => Promise<boolean> | boolean): Promise<{ timedOut: boolean; unreadable: number }> {
-  const queue = [""], list = context.io.readdir ?? ((directory: string) => readdir(directory, { withFileTypes: true }))
-  let unreadable = 0, head = 0
+  visit: (relative: string, entry: Dirent) => Promise<boolean> | boolean): Promise<WalkResult> {
+  const queue = [""], result: WalkResult = { timedOut: false, unreadable: 0, incompleteDirectories: 0 }
+  let head = 0, queueBytes = 0
   while (head < queue.length) {
-    context.signal.throwIfAborted()
-    if (performance.now() >= context.softEnd) return { timedOut: true, unreadable }
+    if (!withinBudget(context)) return { ...result, timedOut: true }
     const directory = queue[head]!
     queue[head++] = ""
+    queueBytes -= Buffer.byteLength(directory)
     if (head >= 1024 && head * 2 >= queue.length) { queue.splice(0, head); head = 0 }
-    let entries: Dirent[]
-    try { entries = await list(directory ? `${root}/${directory}` : root) }
-    catch { context.signal.throwIfAborted(); unreadable++; continue }
-    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-    for (const entry of entries) {
-      if (!withinBudget(context)) return { timedOut: true, unreadable }
+    let enumerated: Awaited<ReturnType<typeof directoryEntries>>
+    try { enumerated = await directoryEntries(directory ? `${root}/${directory}` : root, context) }
+    catch { context.signal.throwIfAborted(); result.unreadable++; continue }
+    if (enumerated.incomplete) result.incompleteDirectories++
+    if (enumerated.timedOut) return { ...result, timedOut: true }
+    for (const entry of enumerated.entries) {
+      if (!withinBudget(context)) return { ...result, timedOut: true }
       const relative = directory ? `${directory}/${entry.name}` : entry.name
       const more = await visit(relative, entry)
-      if (!withinBudget(context)) return { timedOut: true, unreadable }
-      if (!more) return { timedOut: false, unreadable }
-      if (entry.isDirectory()) queue.push(relative)
+      if (!withinBudget(context)) return { ...result, timedOut: true }
+      if (!more) return result
+      if (entry.isDirectory() && !entry.isSymbolicLink?.()) {
+        const size = Buffer.byteLength(relative)
+        if (queue.length - head >= maxQueuedDirectories) return { ...result, queueLimit: "directory-count" }
+        if (queueBytes + size > maxQueuePathBytes) return { ...result, queueLimit: "path-bytes" }
+        queue.push(relative)
+        queueBytes += size
+      }
     }
   }
-  return { timedOut: false, unreadable }
+  return result
 }
 
 const entryType = (entry: Dirent) => entry.isSymbolicLink() ? "symlink" : entry.isFile() ? "file" : entry.isDirectory() ? "directory" : "other"
@@ -174,14 +232,14 @@ async function listTool(args: JSONObject, context: RetrievalContext): Promise<Re
   const target = await resolved("list", args.path as string, context)
   if ("failure" in target) return target.failure!
   const { paths, canonical } = target
-  let entries: Dirent[]
-  try { entries = await (context.io.readdir ?? ((directory: string) => readdir(directory, { withFileTypes: true })))(canonical) }
+  let enumerated: Awaited<ReturnType<typeof directoryEntries>>
+  try { enumerated = await directoryEntries(canonical, context) }
   catch (failure) { context.signal.throwIfAborted(); return error("list", fileFailure(failure), paths) }
-  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  const { entries } = enumerated
   const stat = context.io.lstat ?? lstat
   const limit = (args.limit as number | undefined) ?? maxEntries
   const listed: JSONObject[] = []
-  let timedOut = false
+  let timedOut = enumerated.timedOut
   for (const entry of entries.slice(0, limit)) {
     context.signal.throwIfAborted()
     if (performance.now() >= context.softEnd) { timedOut = true; break }
@@ -190,7 +248,8 @@ async function listTool(args: JSONObject, context: RetrievalContext): Promise<Re
     listed.push(item)
   }
   return fit({ tool: "list", status: "ok", ...paths, entries: listed, truncated: entries.length > listed.length,
-    ...(timedOut ? { timedOut } : {}) }, "entries", context.maxBytes)
+    ...enumerationMetadata(enumerated.incomplete ? 1 : 0),
+    ...(timedOut ? { timedOut, truncated: true } : {}) }, "entries", context.maxBytes)
 }
 
 async function globTool(args: JSONObject, context: RetrievalContext): Promise<Result> {
@@ -213,6 +272,8 @@ async function globTool(args: JSONObject, context: RetrievalContext): Promise<Re
     return true
   })
   return fit({ tool: "glob", status: "ok", ...paths, pattern, matches: found, truncated,
+    ...enumerationMetadata(walked.incompleteDirectories),
+    ...(walked.queueLimit ? { queueLimit: walked.queueLimit, truncated: true } : {}),
     ...(walked.timedOut ? { timedOut: true, truncated: true } : {}),
     ...(walked.unreadable ? { unreadableDirectories: walked.unreadable } : {}) }, "matches", context.maxBytes)
 }
@@ -317,12 +378,14 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
   try {
     context.signal.throwIfAborted()
     const info = await (context.io.lstat ?? lstat)(canonical)
-    let walked = { timedOut: false, unreadable: 0 }
+    let walked: WalkResult = { timedOut: false, unreadable: 0, incompleteDirectories: 0 }
     if (info.isFile()) await search(canonical)
     else walked = await walk(canonical, context, (relative, entry) =>
       !entry.isFile() || !included(relative) ? true : search(`${canonical}/${relative}`))
     return fit({ tool: "grep", status: "ok", ...paths, pattern, ...(include === undefined ? {} : { include }),
       matches, truncated: truncated || timedOut || walked.timedOut, ...(timedOut || walked.timedOut ? { timedOut: true } : {}),
+      ...enumerationMetadata(walked.incompleteDirectories),
+      ...(walked.queueLimit ? { queueLimit: walked.queueLimit, truncated: true } : {}),
       skipped: { ...skipped, ...(walked.unreadable ? { unreadableDirectories: walked.unreadable } : {}) } }, "matches", context.maxBytes)
   } catch (failure) {
     context.signal.throwIfAborted()

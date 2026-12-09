@@ -1,12 +1,14 @@
 import { open, realpath } from "node:fs/promises"
-import { constants, type Dirent, type Stats } from "node:fs"
+import { constants, type Dir, type Dirent, type Stats } from "node:fs"
 import path from "node:path"
 import { DeadlineError, remainingTime, withDeadline } from "./deadline.js"
 
 export interface FileIO {
   open: typeof open
   realpath: (filename: string) => Promise<string>
-  /** Optional embedding seams for retrieval traversal; default to node:fs. */
+  /** Optional embedding seams for retrieval traversal, defaulting to node:fs. */
+  opendir?: (directory: string) => Promise<Pick<Dir, "read" | "close">>
+  /** Legacy embedding seam. Prefer opendir to avoid materializing whole directories. */
   readdir?: (directory: string) => Promise<Dirent[]>
   lstat?: (filename: string) => Promise<Stats>
 }

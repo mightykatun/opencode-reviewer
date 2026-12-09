@@ -40,6 +40,213 @@ function deferred() {
   return { promise, resolve }
 }
 
+function directoryEntry(name: string, directory = false): Dirent {
+  return { name, isDirectory: () => directory, isFile: () => !directory, isSymbolicLink: () => false } as Dirent
+}
+
+function streamedIO(next: (directory: string, index: number) => Dirent | null) {
+  const opened: string[] = [], closed: string[] = [], reads = new Map<string, number>()
+  const io: FileIO = {
+    open: async () => assert.fail("this synthetic traversal must not open files"),
+    realpath: async value => value,
+    lstat: async () => ({ isFile: () => false, size: 0 }) as Awaited<ReturnType<NonNullable<FileIO["lstat"]>>>,
+    readdir: async () => assert.fail("opendir takes precedence over the legacy seam"),
+    opendir: async directory => {
+      opened.push(directory)
+      let index = 0
+      return {
+        read: async () => {
+          reads.set(directory, index + 1)
+          return next(directory, index++)
+        },
+        close: async () => { closed.push(directory) },
+      }
+    },
+  }
+  return { io, opened, closed, reads }
+}
+
+test("streaming caps a wide directory and sorts only the enumerated subset", async () => {
+  for (const tool of ["list", "glob", "grep"] as const) {
+    const fixture = streamedIO((_directory, index) => directoryEntry(String(1000000 - index).padStart(7, "0")))
+    const result = await runRetrievalTool({ tool, arguments: tool === "list" ? { path: "/fixture", limit: 3 }
+      : tool === "glob" ? { pattern: "*", limit: 3 } : { pattern: "hit", include: "missing" } },
+    { ...context("/fixture"), io: fixture.io })
+    assert.equal(result.status, "ok")
+    assert.equal(fixture.reads.get("/fixture"), 4097, "one lookahead proves the enumerated subset is incomplete")
+    assert.deepEqual(fixture.closed, ["/fixture"])
+    assert.equal(result.truncated, true)
+    assert.deepEqual(result.directoryEnumeration, {
+      incompleteDirectories: 1, maxEntries: 4096, maxNameBytes: 1048576,
+      ordering: "Only the enumerated subset of incomplete directories was sorted.",
+    })
+    assert.equal(result.timedOut, undefined)
+    if (tool === "list") assert.deepEqual((result.entries as any[]).map(entry => entry.name), ["0995905", "0995906", "0995907"])
+    if (tool === "glob") assert.deepEqual(result.matches, ["/fixture/0995905", "/fixture/0995906", "/fixture/0995907"])
+  }
+})
+
+test("an exact directory entry cap remains complete after EOF lookahead", async () => {
+  const fixture = streamedIO((_directory, index) => index < 4096 ? directoryEntry(String(index)) : null)
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "missing" } },
+    { ...context("/fixture"), io: fixture.io })
+  assert.equal(fixture.reads.get("/fixture"), 4097)
+  assert.deepEqual(fixture.closed, ["/fixture"])
+  assert.equal(result.truncated, false)
+  assert.equal(result.directoryEnumeration, undefined)
+})
+
+test("directory materialization bounds UTF-8 name bytes independently of entry count", async () => {
+  const fixture = streamedIO((_directory, index) => directoryEntry("é".repeat(4093) + String(index).padStart(6, "0")))
+  const result = await runRetrievalTool({ tool: "list", arguments: { path: "/fixture", limit: 1 } },
+    { ...context("/fixture"), io: fixture.io })
+  assert.equal(fixture.reads.get("/fixture"), 129, "128 names fill one MiB and the next name is not retained")
+  assert.deepEqual(fixture.closed, ["/fixture"])
+  assert.equal((result.entries as any[]).length, 1)
+  assert.equal(result.truncated, true)
+  assert.equal((result.directoryEnumeration as any).incompleteDirectories, 1)
+  assert.equal(Buffer.byteLength((result.entries as any[])[0].name), 8192)
+})
+
+test("the live breadth-first queue stops at its directory count bound", async () => {
+  const fixture = streamedIO((directory, index) => {
+    if (directory === "/fixture") return index < 4096 ? directoryEntry(`d${String(index).padStart(4, "0")}`, true) : null
+    return index < 2 ? directoryEntry(`child${index}`, true) : null
+  })
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "missing" } },
+    { ...context("/fixture"), io: fixture.io })
+  assert.equal(result.queueLimit, "directory-count")
+  assert.equal(result.truncated, true)
+  assert.equal(result.directoryEnumeration, undefined, "both opened directories were enumerated completely")
+  assert.deepEqual(fixture.opened, ["/fixture", "/fixture/d0000"])
+  assert.deepEqual(fixture.closed, fixture.opened)
+})
+
+test("the live breadth-first queue charges UTF-8 relative path bytes including ancestors", async () => {
+  const segment = "é".repeat(100)
+  let examined = 0
+  const fixture = streamedIO((directory, index) => {
+    const depth = directory.slice("/fixture".length).split("/").length - 1
+    if (depth < 8) return index === 0 ? directoryEntry(segment, true) : null
+    if (index >= 1024) return null
+    const entry = directoryEntry("é".repeat(96) + String(index).padStart(8, "0"), true)
+    entry.isDirectory = () => { examined++; return true }
+    return entry
+  })
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "missing" } },
+    { ...context("/fixture"), io: fixture.io })
+  assert.equal(result.queueLimit, "path-bytes")
+  assert.equal(result.truncated, true)
+  assert.equal(result.directoryEnumeration, undefined)
+  assert.equal(examined, Math.floor(1048576 / 1808) + 1, "the first unqueueable path ends traversal")
+  assert.equal(fixture.opened.length, 9, "no queued descendant is opened after the bound is reached")
+  assert.deepEqual(fixture.closed, fixture.opened)
+})
+
+test("streamed ordinary directories preserve sorted breadth-first order through queue compaction", async () => {
+  const fixture = streamedIO((directory, index) => {
+    if (directory === "/fixture") return index < 2200 ? directoryEntry(String(2199 - index).padStart(4, "0"), true) : null
+    if (index) return null
+    return directory.endsWith("/nested") ? directoryEntry("hit.txt") : directoryEntry("nested", true)
+  })
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "**/*.txt" } },
+    { ...context("/fixture"), io: fixture.io })
+  const names = Array.from({ length: 2200 }, (_, index) => String(index).padStart(4, "0"))
+  assert.deepEqual(fixture.opened.slice(0, 2201), ["/fixture", ...names.map(name => `/fixture/${name}`)])
+  assert.deepEqual(result.matches, names.slice(0, 500).map(name => `/fixture/${name}/nested/hit.txt`))
+  assert.equal(result.queueLimit, undefined)
+  assert.equal(result.directoryEnumeration, undefined)
+  assert.deepEqual(fixture.closed, fixture.opened)
+})
+
+test("enumeration checks the soft deadline between reads and closes before returning", async t => {
+  let now = 0
+  t.mock.method(performance, "now", () => now)
+  for (const tool of ["list", "glob", "grep"] as const) {
+    now = 0
+    const fixture = streamedIO((_directory, index) => {
+      if (index === 2) now = 10
+      return directoryEntry(`entry${index}`)
+    })
+    const result = await runRetrievalTool({ tool, arguments: tool === "list" ? { path: "/fixture" } : { pattern: tool === "grep" ? "hit" : "*" } },
+      { ...context("/fixture"), softEnd: 10, io: fixture.io })
+    assert.equal(fixture.reads.get("/fixture"), 3)
+    assert.deepEqual(fixture.closed, ["/fixture"])
+    assert.equal(result.timedOut, true)
+    assert.equal(result.truncated, true)
+    assert.equal((result.directoryEnumeration as any).incompleteDirectories, 1)
+  }
+})
+
+test("result-limit early stop closes the enumerator and never opens queued descendants", async () => {
+  const fixture = streamedIO((_directory, index) => index < 3 ? directoryEntry(["c", "a", "b"][index]!, true) : null)
+  const result = await runRetrievalTool({ tool: "glob", arguments: { pattern: "*", limit: 1 } },
+    { ...context("/fixture"), io: fixture.io })
+  assert.deepEqual(result.matches, ["/fixture/a"])
+  assert.equal(result.truncated, true)
+  assert.deepEqual(fixture.opened, ["/fixture"])
+  assert.deepEqual(fixture.closed, fixture.opened)
+})
+
+test("enumeration and close failures remain factual and never visit unclosed results", async () => {
+  for (const fail of ["read", "close"] as const) for (const tool of ["list", "glob", "grep"] as const) {
+    let closed = 0, reads = 0
+    const io: FileIO = {
+      ...streamedIO(() => null).io,
+      opendir: async () => ({
+        read: async () => {
+          if (!reads++) return directoryEntry("hit")
+          if (fail === "read") throw Object.assign(new Error("read failed"), { code: "EIO" })
+          return null
+        },
+        close: async () => {
+          closed++
+          if (fail === "close") throw Object.assign(new Error("close failed"), { code: "EIO" })
+        },
+      }),
+    }
+    const result = await runRetrievalTool({ tool, arguments: tool === "list" ? { path: "/fixture" } : { pattern: "hit" } },
+      { ...context("/fixture"), io })
+    assert.equal(closed, 1)
+    if (tool === "list") assert.deepEqual([result.status, result.reason], ["error", "EIO"])
+    else {
+      assert.deepEqual(result.matches, [])
+      assert.equal(tool === "glob" ? result.unreadableDirectories : (result.skipped as any).unreadableDirectories, 1)
+    }
+  }
+})
+
+test("abort retains physical ownership through a held directory close", { timeout: 1000 }, async t => {
+  for (const tool of ["list", "glob", "grep"] as const) {
+    const controller = new AbortController(), reason = new Error("enumeration canceled")
+    const entered = deferred(), release = deferred()
+    t.after(() => release.resolve())
+    let settled = false, closed = 0
+    const io: FileIO = {
+      ...streamedIO(() => null).io,
+      opendir: async () => ({
+        read: async () => { controller.abort(reason); return directoryEntry("hit") },
+        close: async () => {
+          closed++
+          entered.resolve()
+          await release.promise
+          throw new Error("close failed after cancellation")
+        },
+      }),
+    }
+    const operation = runRetrievalTool({ tool, arguments: tool === "list" ? { path: "/fixture" } : { pattern: "hit" } },
+      { ...context("/fixture"), io, signal: controller.signal })
+    const rejection = assert.rejects(operation, failure => failure === reason)
+    void operation.finally(() => { settled = true }).catch(() => {})
+    await entered.promise
+    assert.equal(settled, false, "a canceled operation still owns the pending close")
+    assert.equal(closed, 1)
+    release.resolve()
+    await rejection
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+  }
+})
+
 test("arguments are strict per tool and paths resolve absolute, relative-to-base and home forms", () => {
   assert.deepEqual(retrievalArguments("read", { path: "a", offset: 2 }), { ok: true, args: { path: "a", offset: 2 } })
   for (const [tool, value, reason] of [

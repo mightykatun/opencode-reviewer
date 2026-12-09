@@ -307,6 +307,37 @@ test("more manual replies than ledger capacity leave room for a fresh birth with
   assert.equal(db.prepare("SELECT count(*) AS n FROM decisions").get()!.n, DECISION_LEDGER_CAPACITY)
 })
 
+test("resolutions missed while offline retain foreign ledger rows and fail closed at capacity", async t => {
+  let file!: string, previous!: DecisionLedger, reopened!: DecisionLedger
+  const first = await runtimeFixture(t, { ledger: dir => {
+    file = path.join(dir, "offline-decisions.sqlite")
+    return previous = new DecisionLedger(new DatabaseSync(file))
+  } })
+  for (let i = 0; i < DECISION_LEDGER_CAPACITY; i++) first.push(birth(`offline-${i}`))
+  await nextTurn()
+  assert.equal(previous.unresolvedKeys().length, DECISION_LEDGER_CAPACITY)
+  const owner = first.runtime.nonce
+  await first.life.stop()
+  await first.life.settled()
+  // The host resolved these requests while no reviewer was subscribed.
+  // A later empty inventory cannot identify the scopes hidden inside old hashes.
+  const next = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: () =>
+    reopened = new DecisionLedger(new DatabaseSync(file)) })
+  await next.runtime.engine()!.refresh.refresh()
+  assert.notEqual(next.runtime.nonce, owner)
+  assert.equal(reopened.unresolvedKeys().length, DECISION_LEDGER_CAPACITY)
+  assert.equal(reopened.read(key("offline-0"))?.owner, owner)
+  assert.equal(reopened.read(key("offline-0"))?.state, "observed")
+  next.push(birth("after-offline"))
+  await nextTurn()
+  assert.equal(reopened.read(key("after-offline")), undefined)
+  assert.deepEqual(next.runtime.snapshot().automation,
+    { autoApprove: false, autoRejectSteering: false, fastMode: false, unavailable: "ledger" })
+  assert.deepEqual(next.replies, [])
+  await next.life.stop()
+  await next.life.settled()
+})
+
 for (const failure of ["capacity", "write"]) {
   test(`a ledger ${failure} failure makes configured automation unavailable`, async t => {
     const db = new DatabaseSync(":memory:")
