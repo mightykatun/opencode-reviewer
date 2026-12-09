@@ -46,14 +46,20 @@ export function hostLocation(context: Plugin.Context): ReviewLocation {
 export function reviewHomes(context: Plugin.Context): ReviewHome[] {
   const homes = new Map<string, ReviewHome>()
   const members = new Set<string>()
-  let scopes = 0
+  const scopes = new Set<string>()
+  const admit = (location: ReviewLocation) => {
+    const key = locationKey(location)
+    if (scopes.has(key)) return true
+    if (scopes.size >= MAX_REVIEW_LOCATIONS) return false
+    scopes.add(key)
+    return true
+  }
   const session = (id: string) => context.data.session.get(id)
   const home = (location: ReviewLocation | undefined) => {
     if (!location) return
     let value = homes.get(locationKey(location))
-    if (!value && scopes < MAX_REVIEW_LOCATIONS) {
+    if (!value && admit(location)) {
       homes.set(locationKey(location), value = { location, members: [] })
-      scopes++
     }
     return value
   }
@@ -65,10 +71,9 @@ export function reviewHomes(context: Plugin.Context): ReviewHome[] {
       for (const id of context.data.session.family(root)) {
         const location = reviewLocation(session(id)?.location)
         const key = location && JSON.stringify([locationKey(value.location), locationKey(location)])
-        if (!location || !key || atLocation(location, value.location) || members.has(key) || scopes >= MAX_REVIEW_LOCATIONS) continue
+        if (!location || !key || atLocation(location, value.location) || members.has(key) || !admit(location)) continue
         members.add(key)
         value.members.push(location)
-        scopes++
       }
     } catch { /* An unreadable family keeps only the locations already read. */ }
   }
