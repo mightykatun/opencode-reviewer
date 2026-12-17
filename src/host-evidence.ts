@@ -8,11 +8,12 @@ import { boundedHostJSON, hostOperationJSONBytes, sameHostJSON } from "./host-re
 import type { HostInvocationRead } from "./host-reader.js"
 import type { HostConversationContext } from "./host-context.js"
 import type { CodeModeCandidates, HostInvocation, HostRequest, JSONObject } from "./host-types.js"
-import { boundedCopy } from "./tool-evidence.js"
+import { boundedCopy, boundedField } from "./tool-evidence.js"
 import type { Limits, PatchOperation } from "./types.js"
 import { readRegisteredSkill, requestedSkill, type RegisteredSkill, type SkillCatalogRead } from "./host-skill.js"
 import { transportOwnership } from "./transport-ownership.js"
-import { readRegisteredTool, type RegisteredTool, type ToolCatalogRead } from "./host-tool.js"
+import { selectDefinition } from "./host-catalog.js"
+import { readRegisteredTool, validRegisteredTool, type RegisteredTool, type ToolCatalogRead } from "./host-tool.js"
 import { codeModeToolAction, directoryTools, editTools, nativeTools } from "./host-tool-kind.js"
 import { collectCodeModeCandidates, validCodeModeEvidence, type CodeModeEvidence } from "./host-code-mode.js"
 
@@ -20,7 +21,7 @@ export type HostEvidenceOptions = Readonly<Pick<Config, "reviewBash" | "reviewEd
   | "reviewSkills" | "reviewTools"> & Limits>
 
 type Permission = Omit<HostRequest, "metadata"> & { metadata?: JSONObject; metadataStatus: string }
-type Operation = { input: JSONObject; inputStatus: string; patchOperations?: PatchOperation[] }
+type Operation = { input: JSONObject; inputStatus: string; patchOperations?: PatchOperation[]; codemode?: boolean }
 interface OperationBase {
   permission: Permission
   location: HostInvocation["location"]
@@ -213,8 +214,10 @@ function nativePatchOperations(input: JSONObject, signal: AbortSignal): PatchOpe
 
 function operation(invocation: HostInvocation, signal: AbortSignal): Operation {
   const { tool, input } = invocation
-  if (tool === "execute") return { input,
-    inputStatus: "Complete captured outer Code Mode arguments; individual inner permission-to-call linkage is unverified" }
+  if (tool === "execute" || !nativeTools.has(tool)) return { input,
+    ...(invocation.codemode !== undefined && { codemode: invocation.codemode }),
+    inputStatus: tool === "execute" ? "Complete captured outer Code Mode arguments. Individual inner permission-to-call linkage is unverified."
+      : "Complete captured arguments of the tool named by the permission source" }
   const knownFields = tool === "patch" ? ["patchText"] : tool === "write" ? ["path", "content"]
     : tool === "edit" ? ["path", "oldString", "newString", "replaceAll"] : undefined
   // Only these pinned schemas allow body omission. Unknown fields must not be
@@ -239,14 +242,14 @@ function operation(invocation: HostInvocation, signal: AbortSignal): Operation {
   }
   if (tool === "read") requiredText(input, "path")
   if (tool === "glob" || tool === "grep") requiredText(input, "pattern")
-  return { input, inputStatus: nativeTools.has(tool) ? "Complete captured native invocation arguments" : "Complete captured tool invocation arguments" }
+  return { input, inputStatus: "Complete captured native invocation arguments" }
 }
 
 function permissionMetadata(scope: Omit<HostRequest, "metadata">, metadata: JSONObject | undefined,
-  bytes: number, values: number, limitations: string[]): Permission {
+  bytes: number, values: number, limitations: string[], includeField = false): Permission {
   if (metadata === undefined) return { ...scope, metadataStatus: "No optional native permission metadata supplied" }
   try {
-    const copy = boundedCopy(metadata, bytes, values)
+    const copy = includeField ? boundedField("metadata", metadata, bytes, values) : boundedCopy(metadata, bytes, values)
     return { ...scope, metadata: copy.value, metadataStatus: "Optional native permission metadata included" }
   } catch {
     const metadataStatus = "Optional native permission metadata omitted whole because it exceeds the remaining evidence budget; exact permission scope retained."
@@ -345,26 +348,29 @@ export async function collectHostOperation(owned: OperationRead, options: HostEv
     const { metadata, ...permissionScope } = request
     const proposed = operation(invocation, signal)
     const mandatory = boundedCopy({ permission: permissionScope, operation: proposed }, options.maxEvidenceBytes)
+    let remainingBytes = options.maxEvidenceBytes - mandatory.bytes, remainingValues = 16384 - mandatory.values
     const limitations = ["Any supplied current scoped registered definition is assumed unchanged while permission is pending and to describe tool behavior accurately.",
       "MCP server or plugin origin and invocation-time definition snapshot are unavailable. Executors and remote implementations were not inspected."]
     if (invocation.tool === "execute") {
       const collected = await collectCodeModeCandidates(candidates ?? { calls: [], omitted: 0 }, invocation.location,
-        options.maxEvidenceBytes - mandatory.bytes, 16384 - mandatory.values, signal, tools)
+        remainingBytes, remainingValues, signal, tools)
       limitations.push(...collected.limitations)
-      const optional = boundedCopy({ codeMode: collected.codeMode }, options.maxEvidenceBytes - mandatory.bytes, 16384 - mandatory.values)
-      const permission = permissionMetadata(mandatory.value.permission, metadata, options.maxEvidenceBytes - mandatory.bytes - optional.bytes,
-        16384 - mandatory.values - optional.values, limitations)
+      const permission = permissionMetadata(mandatory.value.permission, metadata, collected.remainingBytes, collected.remainingValues, limitations, true)
       return { status: "ready", evidence: { kind, tool: "execute", location: invocation.location, project: invocation.project,
         permission, operation: mandatory.value.operation, codeMode: collected.codeMode, limitations } }
     }
+    limitations.push("The permission source identifies the captured tool. It may be a wrapper. A nested call's identity and arguments are unverified even when the action resembles a native operation.")
     let definition: RegisteredTool | undefined
     if (!tools) limitations.push("Tool definition unavailable: scoped registry reader unavailable.")
     else try {
       const pending = tools(signal)
       const raw = await (transportOwnership(signal)?.track(pending) ?? pending)
       reviewStage(signal, "Evidence collection")
-      const result = readRegisteredTool(raw, invocation.location, invocation.tool, options.maxEvidenceBytes - mandatory.bytes, 16384 - mandatory.values)
+      const result = readRegisteredTool(selectDefinition(raw, invocation.location, invocation.tool), invocation.tool,
+        invocation.codemode, remainingBytes, remainingValues)
       definition = result.definition
+      remainingBytes -= result.bytes
+      remainingValues -= result.values
       limitations.push(...result.limitations)
     } catch {
       reviewStage(signal, "Evidence collection")
@@ -374,9 +380,7 @@ export async function collectHostOperation(owned: OperationRead, options: HostEv
       limitations.push("No registered tool data is available: name, description and input JSON Schema are unavailable. Exact tool ID, captured arguments and permission scope are retained for the reviewer to assess.")
     }
     reviewStage(signal, "Evidence collection")
-    const optional = definition ? boundedCopy({ definition }, options.maxEvidenceBytes - mandatory.bytes, 16384 - mandatory.values) : undefined
-    const permission = permissionMetadata(mandatory.value.permission, metadata, options.maxEvidenceBytes - mandatory.bytes - (optional?.bytes ?? 0),
-      16384 - mandatory.values - (optional?.values ?? 0), limitations)
+    const permission = permissionMetadata(mandatory.value.permission, metadata, remainingBytes, remainingValues, limitations, true)
     return { status: "ready", evidence: { kind, tool: invocation.tool, location: invocation.location, project: invocation.project,
       permission, operation: mandatory.value.operation, ...(definition ? { definition } : {}), limitations } }
   }
@@ -479,12 +483,8 @@ export function readHostOperationEvidence(value: unknown, owned: OperationRead, 
     const proposed = operation(owned.invocation, signal)
     if (!sameHostJSON(copy.operation, proposed)) return
     if (kind === "tool") {
-      if (owned.invocation.tool === "execute" && !validCodeModeEvidence(copy.codeMode, owned.invocation.location)) return
-      if (copy.definition !== undefined) {
-        if (!shape(copy.definition, ["id"], ["name", "description", "input"]) || copy.definition.id !== owned.invocation.tool) return
-        const result = readRegisteredTool({ location: copy.location, data: [copy.definition] }, owned.invocation.location, owned.invocation.tool)
-        if (!sameHostJSON(result.definition, copy.definition)) return
-      }
+      if (owned.invocation.tool === "execute" && !validCodeModeEvidence(copy.codeMode)) return
+      if (copy.definition !== undefined && !validRegisteredTool(copy.definition, owned.invocation.tool)) return
       boundedCopy({ permission: permissionScope, operation: proposed,
         ...(copy.codeMode ? { codeMode: copy.codeMode } : {}), ...(copy.definition ? { definition: copy.definition } : {}),
         ...(metadata !== undefined ? { metadata } : {}) }, options.maxEvidenceBytes)

@@ -30,6 +30,8 @@ export interface HostInvocation {
   readonly callID: string
   readonly tool: string
   readonly input: JSONObject
+  /** Public execute.before observation. It supplies no parent call ID. */
+  readonly codemode?: boolean
   readonly location: HostLocation
   readonly project: { readonly id: string; readonly directory: string; readonly canonical: string }
   readonly epoch: string
@@ -40,7 +42,7 @@ export interface HostInvocation {
  * while it ran. Completed, direct and concurrent-program calls may be present. Later
  * calls are not predicted. */
 export interface CodeModeCandidates {
-  readonly calls: readonly { readonly tool: string; readonly input: JSONObject }[]
+  readonly calls: readonly Pick<HostInvocation, "tool" | "input" | "codemode">[]
   readonly omitted: number
 }
 

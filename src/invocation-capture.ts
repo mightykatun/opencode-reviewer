@@ -1,6 +1,7 @@
 import { boundedCopy } from "./tool-evidence.js"
 import type { CompanionHandshake } from "./companion-protocol.js"
 import { boundedHostJSON } from "./host-request.js"
+import { field } from "./host-catalog.js"
 import type { CodeModeCandidates, JSONObject } from "./host-types.js"
 
 export interface CapturedCall {
@@ -8,12 +9,14 @@ export interface CapturedCall {
   assistantID: string
   callID: string
   tool: string
+  codemode?: boolean
   input: Record<string, unknown>
   scope: Pick<CompanionHandshake, "epoch" | "location">
   project: CompanionHandshake["project"]
 }
 
-type HookCall = { sessionID: string; messageID: string; id: string; tool: string; input: unknown }
+type HookCall = { sessionID: string; messageID: string; id: string; tool: string; input: unknown; codemode?: boolean; info?: unknown }
+type Candidate = CodeModeCandidates["calls"][number]
 const maxBytes = 16 * 1024 * 1024
 const maxCalls = 512
 const maxOverflow = 16384
@@ -24,7 +27,7 @@ const wireExact = (value: unknown): boolean => typeof value === "number" ? !Obje
   : value !== null && typeof value === "object" ? Object.values(value).every(wireExact) : true
 
 type Capture = { value?: CapturedCall; bytes: number; pending: number; ambiguous?: boolean;
-  codeMode?: { calls: { tool: string; input: JSONObject }[]; omitted: number; active: boolean; message: string } }
+  codeMode?: { calls: Candidate[]; omitted: number; active: boolean; message: string } }
 
 /** Live observation, never reconstruction from permission arrival or outer code.
  * Duplicate keys never identify an inner call. Code Mode retains bounded candidate
@@ -51,25 +54,28 @@ export class InvocationCapture {
     this.handshake = structuredClone(handshake)
   }
 
-  before(event: HookCall): void {
+  before(hook: HookCall): void {
     if (!this.available) return
-    let key: string | undefined
+    // Hook info may predate renaming and has no guaranteed effective ID. Never inspect it.
+    const sessionID = field(hook, "sessionID"), messageID = field(hook, "messageID"), id = field(hook, "id")
+    const tool = field(hook, "tool"), codemode = field(hook, "codemode")
+    if (!validID(sessionID) || !validID(messageID) || !validID(id) || !validID(tool)) return
+    const event = { tool, input: field(hook, "input"), ...(typeof codemode === "boolean" && { codemode }) }
+    const key = identity(sessionID, messageID, id)
     let observeDistinct = false
     try {
-      if (![event.sessionID, event.messageID, event.id, event.tool].every(validID)) return
-      key = identity(event.sessionID, event.messageID, event.id)
       const rejected = this.overflow.get(key)
       if (rejected !== undefined) { this.overflow.set(key, rejected + 1); return }
       const existing = this.calls.get(key)
       if (existing) {
         existing.pending++
-        if (existing.codeMode?.active && event.tool !== "execute") {
+        if (existing.codeMode?.active && tool !== "execute") {
           existing.ambiguous = true
           return this.candidates([key], event)
         }
         return this.ambiguous(key)
       }
-      observeDistinct = event.tool !== "execute"
+      observeDistinct = tool !== "execute"
       if (this.calls.size >= maxCalls) {
         // Only exhausting the separate bounded tombstone namespace is terminal.
         // Never replace exact identity tracking with an unowned global counter.
@@ -81,17 +87,17 @@ export class InvocationCapture {
       const input = boundedHostJSON(event.input)
       if (!input || !wireExact(input)) return this.ambiguous(key)
       const { epoch, location, project } = this.handshake
-      const copied = boundedCopy({ sessionID: event.sessionID, assistantID: event.messageID,
-        callID: event.id, tool: event.tool, input: input as Record<string, unknown>, scope: { epoch, location }, project }, maxBytes - this.bytes)
-      const message = identity(event.sessionID, event.messageID, "")
-      const codeMode = event.tool === "execute" && typeof (input as JSONObject).code === "string"
+      const copied = boundedCopy({ sessionID, assistantID: messageID, callID: id, ...event,
+        input: input as Record<string, unknown>, scope: { epoch, location }, project }, maxBytes - this.bytes)
+      const message = identity(sessionID, messageID, "")
+      const codeMode = tool === "execute" && typeof (input as JSONObject).code === "string"
       this.calls.set(key, { value: copied.value, bytes: copied.bytes, pending: 1,
         ...(codeMode ? { codeMode: { calls: [], omitted: 0, active: true, message } } : {}) })
       this.bytes += copied.bytes
       if (codeMode) this.outers.set(message, (this.outers.get(message) ?? new Set<string>()).add(key))
-    } catch { if (key !== undefined) this.ambiguous(key) }
+    } catch { this.ambiguous(key) }
     finally {
-      const groups = observeDistinct && this.outers.get(identity(event.sessionID, event.messageID, ""))
+      const groups = observeDistinct && this.outers.get(identity(sessionID, messageID, ""))
       if (groups) this.candidates(groups, event)
     }
   }
@@ -130,15 +136,15 @@ export class InvocationCapture {
     return structuredClone({ outer: found.value, candidates: { calls: found.codeMode.calls, omitted: found.codeMode.omitted } })
   }
 
-  private candidates(running: Iterable<string>, event: HookCall): void {
+  private candidates(running: Iterable<string>, event: Pick<HookCall, "tool" | "input" | "codemode">): void {
     // Reserve the direct capture first. Validate a candidate once per event,
     // even when several opaque programs could own it. Charge each retained
     // reference in full so every group can release its bytes independently.
-    let copy: { value: { tool: string; input: JSONObject }; bytes: number } | undefined
+    let copy: { value: Candidate; bytes: number } | undefined
     try {
       const input = boundedHostJSON(event.input)
       if (input && typeof input === "object" && !Array.isArray(input) && wireExact(input))
-        copy = boundedCopy({ tool: event.tool, input: input as JSONObject }, maxBytes - this.bytes)
+        copy = boundedCopy({ ...event, input: input as JSONObject }, maxBytes - this.bytes)
     } catch { /* An unavailable observation still counts toward omissions. */ }
     for (const key of running) {
       const found = this.calls.get(key)!, group = found.codeMode!

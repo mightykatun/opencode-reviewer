@@ -1,5 +1,12 @@
 import { types } from "node:util"
 
+/** Exact incremental cost of appending a field to an existing nonempty JSON object. */
+export function boundedField<T>(key: "definition" | "codeMode" | "metadata", value: T, bytes: number, values: number) {
+  const prefix = key.length + 4 // comma, two quotes and colon
+  const copy = boundedCopy(value, bytes - prefix, values)
+  return { ...copy, bytes: copy.bytes + prefix }
+}
+
 /** Bound traversal before copying/serializing hostile nested JSON. Preserve values exactly. */
 export function boundedCopy<T>(value: T, budget: number, valueBudget = 16384,
   measurements?: WeakMap<object, number>, strict = false): { value: T; bytes: number; values: number } {

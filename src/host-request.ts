@@ -166,7 +166,8 @@ export function serverRequestJSON(value: unknown): JSONObject | undefined {
 /** Validate a companion-captured projection, retaining invocation and project paths separately. */
 export function readHostInvocation(value: unknown): HostInvocation | undefined {
   const copy = boundedHostJSON(value)
-  if (!shape(copy, ["sessionID", "assistantID", "callID", "tool", "input", "location", "project", "epoch"])
+  if (!shape(copy, ["sessionID", "assistantID", "callID", "tool", "input", "location", "project", "epoch"], ["codemode"])
+    || (Object.hasOwn(copy, "codemode") && typeof copy.codemode !== "boolean")
     || ![copy.sessionID, copy.assistantID, copy.callID, copy.tool, copy.epoch].every(text)
     || !object(copy.input) || !location(copy.location)
     || !shape(copy.project, ["id", "directory", "canonical"]) || !text(copy.project.id)
