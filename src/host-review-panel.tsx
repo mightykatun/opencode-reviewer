@@ -73,7 +73,7 @@ export interface HostPanelProofInput extends ReviewLayout {
 }
 
 const boundKeys = ["x", "y", "width", "height"] as const
-function sameBounds(left: HostPanelBounds, right: HostPanelBounds) {
+export function sameBounds(left: HostPanelBounds, right: HostPanelBounds) {
   return boundKeys.every(key => left[key] === right[key])
 }
 function validBounds(bounds: HostPanelBounds, width: number, height: number) {
@@ -121,7 +121,7 @@ export class HostPanelPresentationProof {
   }
 }
 
-function highlightingComplete(node: Renderable): boolean {
+export function highlightingComplete(node: Renderable): boolean {
   return !(node instanceof CodeRenderable && node.isHighlighting) && node.getChildren().every(highlightingComplete)
 }
 

@@ -1,10 +1,10 @@
 import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
-import { CliRenderEvents, CodeRenderable, ScrollBoxRenderable, type BoxRenderable, type MarkdownRenderable, type Renderable } from "@opentui/core"
+import { CliRenderEvents, ScrollBoxRenderable, type BoxRenderable, type MarkdownRenderable } from "@opentui/core"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { RegisterLayer } from "./host-locations.js"
 import type { HistoryController, HistoryViewState } from "./history-controller.js"
 import { historyLayout, historyMetadata } from "./history-layout.js"
-import { hostPanelOwnsHit, type HostPanelBounds, type HostPanelNode, type HostSidebarAnchor } from "./host-review-panel.js"
+import { highlightingComplete, hostPanelOwnsHit, sameBounds, type HostPanelBounds, type HostPanelNode, type HostSidebarAnchor } from "./host-review-panel.js"
 import { HostReviewDescription } from "./review-description.js"
 import { HostReviewMetadata } from "./host-review-metadata.js"
 import { uiText } from "./ui-text.js"
@@ -30,9 +30,6 @@ export interface HostHistoryProofInput {
 }
 
 const coordinates = ["x", "y", "width", "height"] as const
-function sameBounds(left: HostPanelBounds, right: HostPanelBounds) {
-  return coordinates.every(key => left[key] === right[key])
-}
 function fits(node: HostPanelNode | undefined, parent: HostPanelBounds): node is HostPanelNode {
   return !!node && node.visible && !node.isDestroyed && coordinates.every(key => Number.isFinite(node[key]))
     && node.width > 0 && node.height > 0 && node.x >= parent.x && node.y >= parent.y
@@ -129,10 +126,6 @@ export interface HostHistoryViewProps {
   sidebarOwner(): HostSidebarAnchor | undefined
   sidebarGeometry(): HostPanelBounds | undefined
   input?: HostHistoryInput
-}
-
-function highlightingComplete(node: Renderable): boolean {
-  return !(node instanceof CodeRenderable && node.isHighlighting) && node.getChildren().every(highlightingComplete)
 }
 
 /** Absolute sibling over the live panel. Its enclosing app-slot parent owns the
