@@ -599,6 +599,69 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     const entry = this.entries.get(id)
     return !!entry && !!this.nativeApproval && !entry.approvalRefresh && entry.view.autoApproval?.status === "countdown" && this.approvalEligible(entry)
   }
+
+  /** The transaction calls this guard again after asynchronous native preparation.
+   * The ledger reservation and invocation follow synchronously. */
+  private admissionPolicy(entry: Entry<R>, revision: number, verified: R, decision: NativeDecision, automatic: boolean) {
+    const { id, sessionID } = entry.view.request
+    return {
+      guard: () => {
+        if (!this.approvalEligible(entry) || revision !== this.version) return false
+        if (!isDeepStrictEqual(verified, entry.view.request)) throw requestChanged
+        return true
+      },
+      reserve: () => {
+        try { return !this.reserve || this.reserve(entry.view.request, entry.review) }
+        catch { return false }
+      },
+      dispatch: () => {
+        this.manual.set(id, "failed")
+        entry.approvalDispatched = true
+        if (decision === "reject") {
+          this.steered.set(sessionID, (this.steered.get(sessionID) ?? 0) + 1)
+          for (const other of this.entries.values()) if (other !== entry && other.view.steerable
+            && other.view.request.sessionID === sessionID && !other.decision && this.automatic(other) !== "reject")
+            other.view = { ...other.view, steerable: undefined }
+        }
+        if (this.options.fastMode && automatic) {
+          entry.fastApproval = "pending"
+          entry.view = { ...entry.view, retained: true }
+        }
+      },
+      dispatched: () => {
+        if (this.active(entry) && entry.view.autoApproval?.status === "checking") {
+          entry.view = { ...entry.view, autoApproval: { status: "allowing" } }
+          this.publish()
+        }
+      },
+      confirming: () => {
+        if (entry.fastApproval && this.active(entry)) {
+          entry.fastApproval = "confirmed"
+          entry.retainedResolution = "resolved"
+          entry.view = { ...entry.view, resolved: true, autoApproval: { status: "approved" } }
+        }
+      },
+      confirmed: () => {
+        if (entry.fastApproval && this.active(entry)) { this.publish(); this.finishFast(entry) }
+      },
+    }
+  }
+
+  private async settleManual(entry: Entry<R>) {
+    const id = entry.view.request.id
+    if (entry.fastApproval) {
+      entry.fastApproval = undefined
+      if (entry.retainedResolution) { this.replied(id, true, entry.retainedResolution); return }
+      entry.view = { ...entry.view, retained: undefined }
+    }
+    this.manual.set(id, "failed")
+    entry.view = { ...entry.view, autoApproval: { status: "failed" } }
+    if (entry.root !== undefined && this.modes && !this.modes.enabled(entry.root)) this.suspend(entry)
+    this.publish()
+    // An uncertain outcome can trigger a read, never another write.
+    if (!this.approvalRead) await this.nativeApproval?.recover?.().catch(() => {})
+  }
+
   async approveNow(id: string, automatic = false) {
     const entry = this.entries.get(id)
     if (!entry || !this.nativeApproval || entry.approvalRefresh || !(entry.view.autoApproval?.status === "countdown"
@@ -636,46 +699,9 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           if (!isDeepStrictEqual(current, entry.view.request)) throw requestChanged
           const verified = structuredClone(current)
           if (!this.approvalEligible(entry)) return
-          const write = transaction.submit(signal, this.nativeApproval!, {
-            guard: () => {
-              if (!this.approvalEligible(entry) || revision !== this.version) return false
-              if (!isDeepStrictEqual(verified, entry.view.request)) throw requestChanged
-              return true
-            },
-            ...(this.reserve ? { reserve: () => { try { return this.reserve!(entry.view.request, entry.review) } catch { return false } } } : {}),
-            dispatch: () => {
-              this.manual.set(id, "failed")
-              entry.approvalDispatched = true
-              if (decision === "reject") {
-                const session = entry.view.request.sessionID
-                this.steered.set(session, (this.steered.get(session) ?? 0) + 1)
-                // Reports in this session that can no longer steer fall back to manual attention.
-                for (const other of this.entries.values()) if (other !== entry && other.view.steerable
-                  && other.view.request.sessionID === session && !other.decision && this.automatic(other) !== "reject")
-                  other.view = { ...other.view, steerable: undefined }
-              }
-              if (this.options.fastMode && automatic) {
-                entry.fastApproval = "pending"
-                entry.view = { ...entry.view, retained: true }
-              }
-            },
-            dispatched: () => {
-              if (this.active(entry) && entry.view.autoApproval?.status === "checking") {
-                entry.view = { ...entry.view, autoApproval: { status: "allowing" } }
-                this.publish()
-              }
-            },
-            confirming: () => {
-              if (entry.fastApproval && this.active(entry)) {
-                entry.fastApproval = "confirmed"
-                entry.retainedResolution = "resolved"
-                entry.view = { ...entry.view, resolved: true, autoApproval: { status: "approved" } }
-              }
-            },
-            confirmed: () => {
-              if (entry.fastApproval && this.active(entry)) { this.publish(); this.finishFast(entry) }
-            },
-          }).finally(() => { if (transaction.dispatched) this.approvalTransactions.delete(transaction) })
+          const admission = this.admissionPolicy(entry, revision, verified, decision, automatic)
+          const write = transaction.submit(signal, this.nativeApproval!, admission)
+            .finally(() => { if (transaction.dispatched) this.approvalTransactions.delete(transaction) })
           this.approvalWorkers.add(write)
           void write.then(() => this.approvalWorkers.delete(write), () => this.approvalWorkers.delete(write))
           await write
@@ -711,18 +737,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         await this.recoverApproval(entry, abort)
         return
       }
-      if (entry.fastApproval) {
-        entry.fastApproval = undefined
-        if (entry.retainedResolution) { this.replied(id, true, entry.retainedResolution); return }
-        entry.view = { ...entry.view, retained: undefined }
-      }
-      this.manual.set(id, "failed")
-      entry.view = { ...entry.view, autoApproval: { status: "failed" } }
-      if (entry.root !== undefined && this.modes && !this.modes.enabled(entry.root)) this.suspend(entry)
-      this.publish()
-      // Reconcile an uncertain outcome, without ever retrying the write.
-      if (this.approvalRead) return // Timeout is not physical list settlement.
-      await this.nativeApproval.recover?.().catch(() => {})
+      await this.settleManual(entry)
     } finally {
       if (!transaction.dispatched) {
         transaction.finish()
