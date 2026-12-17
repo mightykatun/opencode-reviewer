@@ -26,7 +26,10 @@ const validID = (value: unknown): value is string => typeof value === "string" &
 const wireExact = (value: unknown): boolean => typeof value === "number" ? !Object.is(value, -0)
   : value !== null && typeof value === "object" ? Object.values(value).every(wireExact) : true
 
-type Capture = { value?: CapturedCall; bytes: number; pending: number; ambiguous?: boolean;
+// A second before hook permanently rules out terminal cleanup for this group,
+// even when a delayed after hook brings its pending count back down to one.
+type Lifetime = { pending: number; terminalEligible: boolean }
+type Capture = Lifetime & { value?: CapturedCall; bytes: number; ambiguous?: boolean;
   codeMode?: { calls: Candidate[]; omitted: number; active: boolean; message: string } }
 
 /** Live observation, never reconstruction from permission arrival or outer code.
@@ -45,7 +48,7 @@ export class InvocationCapture {
   private readonly calls = new Map<string, Capture>()
   /** Running Code Mode captures by session and assistant message. */
   private readonly outers = new Map<string, Set<string>>()
-  private readonly overflow = new Map<string, number>()
+  private readonly overflow = new Map<string, Lifetime>()
   private bytes = 0
   private available = true
   private readonly handshake: CompanionHandshake
@@ -62,56 +65,71 @@ export class InvocationCapture {
     if (!validID(sessionID) || !validID(messageID) || !validID(id) || !validID(tool)) return
     const event = { tool, input: field(hook, "input"), ...(typeof codemode === "boolean" && { codemode }) }
     const key = identity(sessionID, messageID, id)
+    const lifetime = { pending: 1, terminalEligible: tool !== "execute" }
     let observeDistinct = false
     try {
       const rejected = this.overflow.get(key)
-      if (rejected !== undefined) { this.overflow.set(key, rejected + 1); return }
+      if (rejected) { rejected.pending++; rejected.terminalEligible = false; return }
       const existing = this.calls.get(key)
       if (existing) {
         existing.pending++
+        existing.terminalEligible = false
         if (existing.codeMode?.active && tool !== "execute") {
           existing.ambiguous = true
           return this.candidates([key], event)
         }
-        return this.ambiguous(key)
+        return this.unavailable(key, existing)
       }
       observeDistinct = tool !== "execute"
       if (this.calls.size >= maxCalls) {
         // Only exhausting the separate bounded tombstone namespace is terminal.
         // Never replace exact identity tracking with an unowned global counter.
         if (this.overflow.size >= maxOverflow) return this.clear()
-        this.overflow.set(key, 1)
+        this.overflow.set(key, lifetime)
         return
       }
-      if (!event.input || typeof event.input !== "object" || Array.isArray(event.input)) return this.ambiguous(key)
+      if (!event.input || typeof event.input !== "object" || Array.isArray(event.input)) return this.unavailable(key, lifetime)
       const input = boundedHostJSON(event.input)
-      if (!input || !wireExact(input)) return this.ambiguous(key)
+      if (!input || !wireExact(input)) return this.unavailable(key, lifetime)
       const { epoch, location, project } = this.handshake
       const copied = boundedCopy({ sessionID, assistantID: messageID, callID: id, ...event,
         input: input as Record<string, unknown>, scope: { epoch, location }, project }, maxBytes - this.bytes)
       const message = identity(sessionID, messageID, "")
       const codeMode = tool === "execute" && typeof (input as JSONObject).code === "string"
-      this.calls.set(key, { value: copied.value, bytes: copied.bytes, pending: 1,
+      this.calls.set(key, { value: copied.value, bytes: copied.bytes, ...lifetime,
         ...(codeMode ? { codeMode: { calls: [], omitted: 0, active: true, message } } : {}) })
       this.bytes += copied.bytes
       if (codeMode) this.outers.set(message, (this.outers.get(message) ?? new Set<string>()).add(key))
-    } catch { this.ambiguous(key) }
+    } catch { this.unavailable(key, lifetime) }
     finally {
       const groups = observeDistinct && this.outers.get(identity(sessionID, messageID, ""))
       if (groups) this.candidates(groups, event)
     }
   }
 
+  /** Only for this location's session.tool.failed or session.tool.success.
+   * A missing tool or later before-hook refusal can bypass execute.after.
+   * A suspended execute or any shared identity still needs its own hooks. */
+  terminal(event: { sessionID: string; assistantMessageID: string; id: string }): void {
+    const { sessionID, assistantMessageID, id } = event
+    if (![sessionID, assistantMessageID, id].every(validID)) return
+    const key = identity(sessionID, assistantMessageID, id)
+    const lifetime = this.calls.get(key) ?? this.overflow.get(key)
+    if (lifetime?.terminalEligible && lifetime.pending === 1) this.release(key)
+  }
+
   after(event: Pick<HookCall, "sessionID" | "messageID" | "id"> & { tool?: string }): void {
-    const key = identity(event.sessionID, event.messageID, event.id)
+    this.release(identity(event.sessionID, event.messageID, event.id), event.tool)
+  }
+
+  private release(key: string, tool?: string): void {
     const rejected = this.overflow.get(key)
-    if (rejected !== undefined) {
-      if (rejected > 1) this.overflow.set(key, rejected - 1)
-      else this.overflow.delete(key)
+    if (rejected) {
+      if (--rejected.pending === 0) this.overflow.delete(key)
       return
     }
     const found = this.calls.get(key)
-    if (found?.codeMode && event.tool === "execute") {
+    if (found?.codeMode && tool === "execute") {
       found.codeMode.active = false
       this.detach(key, found)
     }
@@ -163,10 +181,10 @@ export class InvocationCapture {
     if (running?.delete(key) && !running.size) this.outers.delete(message)
   }
 
-  private ambiguous(key: string): void {
+  private unavailable(key: string, lifetime: Lifetime): void {
     const found = this.calls.get(key)
     this.bytes -= found?.bytes ?? 0
-    this.calls.set(key, { bytes: 0, pending: found?.pending ?? 1 })
+    this.calls.set(key, { bytes: 0, pending: lifetime.pending, terminalEligible: lifetime.terminalEligible })
     this.detach(key, found)
   }
 
