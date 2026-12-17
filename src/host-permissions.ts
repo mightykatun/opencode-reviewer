@@ -76,7 +76,7 @@ export function permissionClient(ctx: DirectClient, verified: InventoryClient): 
 export interface HostPermissionTransportOptions {
   /** Final asynchronous proof immediately before admission: for example rebinding the
    * running invocation and comparing its fingerprint. False keeps the request manual. */
-  verify?: (snapshot: HostRequestSnapshot, signal: AbortSignal) => Promise<boolean>
+  verify?: (snapshot: HostRequestSnapshot, signal: AbortSignal) => Promise<boolean | (() => boolean)>
 }
 
 export function hostPermissionTransport(client: PermissionClient, at: HostScope, companion: Pick<CompanionAccess, "epoch">,
@@ -129,10 +129,10 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     reservation.cleanup = () => signal.removeEventListener("abort", aborted)
     try {
       signal.throwIfAborted()
+      const proof = transportOptions.verify ? await owned(signal, transportOptions.verify(snapshot, signal)) : true
+      if (proof !== true && typeof proof !== "function") return { status: "unavailable" }
       const current = await get(snapshot.request.sessionID, snapshot.request.id, signal)
       if (!current || manualOnly(current.request) || !sameRequest(current, snapshot)) return { status: "unavailable" }
-      signal.throwIfAborted()
-      if (transportOptions.verify && !await owned(signal, transportOptions.verify(snapshot, signal))) return { status: "unavailable" }
       signal.throwIfAborted()
       // The callback admits and records actual invocation. Nothing fallible or
       // asynchronous may separate it from the fixed native reply call.
@@ -142,7 +142,7 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
       // Allocate the weak receipt before final admission, not in the native
       // callback-to-invocation gap. An unsent reservation removes it below.
       dispatchedSnapshots.add(snapshot)
-      if (!dispatch()) return { status: "unavailable" }
+      if ((typeof proof === "function" && !proof()) || !dispatch()) return { status: "unavailable" }
       reservation.dispatched = true
       await owned(signal, client.permission.reply(input, requestOptions))
       // An ignored abort followed by a late physical ACK is still uncertain.

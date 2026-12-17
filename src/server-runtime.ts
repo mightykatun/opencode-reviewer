@@ -6,10 +6,10 @@ import timers from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
-import { hostPermissionTransport, manualOnly, steeringBlocked, type PermissionClient } from "./host-permissions.js"
+import { hostPermissionTransport, manualOnly, permissionClient, steeringBlocked } from "./host-permissions.js"
 import { evaluateHostReview } from "./host-evaluate.js"
 import { bindPendingInvocation, verifyInvocationAttribution, type ReviewedAttribution } from "./host-reader.js"
-import { serverRequestJSON } from "./host-request.js"
+import { sameRequest } from "./host-request.js"
 import { SteeringFollowUps, followUpCategory } from "./steering-follow-up.js"
 import { PendingRefresh } from "./pending-refresh.js"
 import { SessionModes, SessionModeStore } from "./session-mode.js"
@@ -106,13 +106,20 @@ const MAX_RECENT_DECISIONS = 64
 const MAX_RESOLVED_IDS = 1024
 const MAX_TRACKED_IDS = 16384
 
+function available(value: HostPendingSnapshot): value is HostRequestSnapshot {
+  return !("unavailable" in value.request)
+}
+
 /** Pick named JSON fields, omitting optional properties that have no value. */
 function fields<T extends object, K extends keyof T>(value: T, ...keys: K[]): Pick<T, K> {
   return Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]])) as Pick<T, K>
 }
 
-function viewerReport(view: View<HostPendingRequest>): ReviewerViewProjection["view"] {
-  const { request, assessment, progress, autoApproval } = view
+function viewerReport(view: View<HostPendingRequest>, automation?: AutomationProjection): ReviewerViewProjection["view"] {
+  const { request, assessment, progress } = view
+  // A presentation-only wait keeps Cancel available without arming a clock.
+  const autoApproval = view.autoApproval ?? (automation?.autoApprove && view.status === "complete" && assessment?.safe && !view.resolved
+    ? { status: "checking" as const } : undefined)
   const source = "source" in request ? request.source : undefined
   return {
     ...fields(view, "review", "status", "error", "autoDecision", "steering", "steerable", "approvalPendingConfirmed", "retained", "resolved"),
@@ -280,6 +287,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   lifecycle.addCleanup(() => watcher.dispose())
 
   let engine: ServerEngine | undefined
+  lifecycle.addCleanup(modes.subscribe((root, reason) => {
+    engine?.controller.modeChanged(root, reason)
+    void engine?.refresh.refresh()
+  }))
   /** Native events arriving while a replacement engine is being created. */
   let replacing = false
   const buffered: NativeEvent[] = []
@@ -384,19 +395,11 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const createEngine = (generation: PolicyGeneration, verified: OpenCodeClient, generationID: number): ServerEngine => {
     const config = effectiveConfig(generation.server!.config), prompts = generation.server!.prompts
     const access = directCompanionAccess(companion)
-    // Direct-domain reads may carry own undefined fields that the wire form omits. Normalize
-    // them like the companion does, so identity comparison sees one representation.
-    const normalized = <T extends (...args: never[]) => Promise<unknown>>(read: T) => (async (...args: Parameters<T>) => {
-      const value = await read(...args)
-      return Array.isArray(value) ? value.map(item => serverRequestJSON(item) ?? item) : serverRequestJSON(value) ?? value
-    }) as unknown as T
-    const permissions: PermissionClient = {
-      permission: { get: normalized(ctx.permission.get as never), list: normalized(ctx.permission.list as never), reply: ctx.permission.reply, request: { list: verified.permission.request.list } },
-      session: { get: ctx.session.get },
-    }
+    const permissions = permissionClient(ctx, verified)
     // Evaluation rechecks permission identity through the in-process, location-pinned
     // reads too. Only conversation reads (messages, sessions, projects) use the self-client.
-    const evaluationClient = { ...verified, permission: { ...verified.permission, get: permissions.permission.get, list: permissions.permission.list } } as unknown as OpenCodeClient
+    const evaluationClient = { session: verified.session, message: verified.message, project: verified.project, worktree: verified.worktree,
+      permission: { get: permissions.permission.get } }
     const snapshots = new Map<string, HostRequestSnapshot>()
     let inventory: readonly HostPendingSnapshot[] = []
     const heads = new Map<string, string>()
@@ -434,8 +437,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (!recorded) return false
       const read = await bindPendingInvocation(evaluationClient, snapshot, signal, access)
       signal.throwIfAborted()
-      return !!read && fingerprintOf(read.snapshot, read.invocation, recorded.candidates) === recorded.value
-        && await verifyInvocationAttribution(evaluationClient, read.invocation, recorded, signal)
+      if (!read || fingerprintOf(read.snapshot, read.invocation, recorded.candidates) !== recorded.value
+        || !await verifyInvocationAttribution(evaluationClient, read.invocation, recorded, signal)) return false
+      return await modes.prepare(recorded.root.id, signal) ?? false
     }
     const transport = hostPermissionTransport(permissions, scope, access, { verify })
     /** One consistent publication of a pending inventory: snapshots, event ownership,
@@ -452,7 +456,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       snapshots.clear()
       heads.clear()
       for (const value of values) {
-        if (!("unavailable" in value.request)) snapshots.set(value.request.id, value as HostRequestSnapshot)
+        if (available(value)) snapshots.set(value.request.id, value)
         eventOwners.set(value.request.id, value.request.sessionID)
         if (!heads.has(value.request.sessionID)) heads.set(value.request.sessionID, value.request.id)
       }
@@ -488,9 +492,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         observeEvidence: (evidence, invocation) => {
           let recorded: boolean | undefined
           try { recorded = recordFingerprint(request, evidence, invocation) } catch {}
-          // A missed birth and startup inventory both lack a local decision
-          // record. A foreign or already spent row is a separate refusal (false).
-          if (recorded === undefined && observation && (config.autoApprove || config.autoRejectSteering))
+          // Absent, spent, mismatched and foreign records cannot authorize a write.
+          if (recorded !== true && observation && (config.autoApprove || config.autoRejectSteering))
             controller.failApprovalPreparation(request.id, observation.review)
           if (observation && config.autoRejectSteering) try { followUps.observe(observation.review, evidence) } catch {}
           return observation ? accounting.observation?.(request, evidence.kind, config, observation) : undefined
@@ -541,10 +544,15 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         || (request.action === "edit" && config.reviewEdits) || (request.action === "external_directory" && config.reviewExternalDirectories)
         || (request.action === "skill" && config.reviewSkills) || config.reviewTools),
       nativeApproval: {
-        list: async (signal, request, decision) => {
-          const values = await pending(signal)
+        verify: async (signal, request, decision) => {
+          const snapshot = snapshots.get(request.id)
+          if (!snapshot) return []
+          const values = await permissionReads.track(transport.list(request.sessionID, signal))
+          signal.throwIfAborted()
+          const head = values[0]
+          if (!head || !available(head) || !sameRequest(snapshot, head)) return []
           if (decision === "reject" && steeringBlocked(request, values)) return []
-          return values.map(value => value.request)
+          return [snapshot.request]
         },
         recover: () => refresh.refresh(),
         once: (request, signal, dispatch) => {
@@ -565,7 +573,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       // A failed mode or ancestry read (for example at read capacity) is retried only from
       // an accepted fresh snapshot, so give the periodic refresh a new revision to reconcile.
       void refresh.refresh()
-      modes.refresh(lifecycle.signal, controller.modeRoots(), root => { controller.modeChanged(root); void refresh.refresh() })
+      modes.refresh(lifecycle.signal, controller.modeRoots())
       controller.refreshApprovalEligibility()
     }, 2000)
     const eligibility = (config.autoApprove || config.autoRejectSteering) ? setInterval(() => controller.refreshApprovalEligibility(), 250) : undefined
@@ -586,7 +594,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           eventOwners.delete(data.requestID)
         } else if (event.type === "session.deleted") {
           const id = (event.data as { sessionID: string }).sessionID
-          routes.deleted(id); followUps.deleted(id); ancestry.deleted(id)
+          routes.deleted(id); followUps.deleted(id)
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
         }
@@ -681,7 +689,14 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         for await (const raw of stream) {
           const event = raw as NativeEvent
           if (lifecycle.signal.aborted) return
-          if (event.type === "session.moved") { ancestry.deleted((event.data as { sessionID: string }).sessionID); continue }
+          if (event.type === "session.moved" || event.type === "session.deleted") {
+            const id = (event.data as { sessionID: string }).sessionID
+            modes.deleted(id)
+            if (event.type === "session.moved") {
+              engine?.event(event)
+              continue
+            }
+          }
           if (event.location && !sameLocation(event.location)) continue
           if (event.type === "model.updated" || event.type === "provider.updated") { refreshPricing(); continue }
           if (event.type === "session.step.failed" && (event.data as { error?: { type?: string } }).error?.type !== "aborted") continue
@@ -755,7 +770,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const automation: AutomationProjection | undefined = config ? automationProjection(config) : undefined
     const views: ReviewerViewProjection[] = engine ? engine.controller.views.map(view => {
       const root = engine!.controller.root(view.request.id)
-      return { attempt: view.review ?? "", ...(root ? { root } : {}), head: engine!.heads.get(view.request.sessionID) === view.request.id, view: viewerReport(view) }
+      return { attempt: view.review ?? "", ...(root ? { root } : {}), head: engine!.heads.get(view.request.sessionID) === view.request.id, view: viewerReport(view, automation) }
     }) : []
     const reviewError = publicError(generation?.serverError), tuiError = publicError(generation?.tuiError)
     return { nonce, revision, historyRevision, location, hosting: hostingProjection(), review: reviewProjection(),
@@ -790,9 +805,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         const root = await rootOf(sessionID, call.signal)
         if (set === undefined) { await modes.load(root, call.signal); return { root, enabled: modes.enabled(root) } }
         await modes.load(root, call.signal).catch(() => {})
-        const changedMode = !set || !modes.enabled(root)
         await modes.set(root, set)
-        if (changedMode) { engine?.controller.modeChanged(root); void engine?.refresh.refresh() }
         changed()
         return { root, enabled: set }
       } catch { return call.error("unavailable", "Conversation mode unavailable", {}) }

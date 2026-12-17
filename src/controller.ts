@@ -83,7 +83,8 @@ type ManualReason = "cancelled" | "failed" | "preparation-failed"
 /** Host closures own admitted snapshots/location/epoch. The controller sees only
  * reviewer requests, never snapshot envelopes or projected requests. */
 export interface NativeApproval<R extends RequestIdentity = HostRequest> extends NativeApprovalTransport<R> {
-  list(signal: AbortSignal, request: R, decision: NativeDecision): Promise<R[]>
+  /** Read only the request's session in native order. Never reconcile this result. */
+  verify(signal: AbortSignal, request: R, decision: NativeDecision): Promise<readonly R[]>
   /** Only the inventory owner may commit a global refresh. */
   recover?(): Promise<void>
 }
@@ -154,7 +155,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private admission = new ReviewAdmission()
   private approvalTransactions = new Set<ApprovalTransaction<R>>()
   private approvalWorkers = new Set<Promise<unknown>>()
-  private approvalRead?: Promise<R[]>
+  private approvalRead?: Promise<readonly R[]>
   private reconciliation = 0
   private reconciliationPublished = false
   private options: Options
@@ -250,10 +251,10 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   /** Local state is already switched; invalidate snapshots before any publication. */
-  modeChanged(root: string) {
+  modeChanged(root: string, reason: "mode" | "unavailable" = "mode") {
     if (this.stopped) return
     this.modeChanges.set(root, ++this.version)
-    for (const entry of this.entries.values()) if (entry.root === root) this.suspend(entry)
+    for (const entry of this.entries.values()) if (entry.root === root) this.suspend(entry, reason)
     this.publish()
   }
 
@@ -263,10 +264,12 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     if (entry.fastApproval) return
     const id = entry.view.request.id
     const state = entry.view.autoApproval?.status
-    if (entry.approvalArmed && !this.manual.has(id) && !entry.approvalDispatched)
+    if (reason === "mode" && entry.approvalArmed && !this.manual.has(id) && !entry.approvalDispatched) {
+      try { this.cancelRecord?.(entry.view.request, entry.review) } catch { /* The local checkpoint still fences dispatch. */ }
       this.lifecycleFact({ type: "cancelled", request: entry.view.request, reason: "mode" })
+    }
     const uncertain = state === "failed" || (state === "allowing" && entry.approvalDispatched)
-    if (state || entry.approvalArmed) this.manual.set(id, uncertain ? "failed" : "cancelled")
+    if (uncertain || (reason === "mode" && (state || entry.approvalArmed))) this.manual.set(id, uncertain ? "failed" : "cancelled")
     entry.cancelTimer?.()
     this.clearProgress(entry)
     entry.approvalAbort?.abort()
@@ -544,31 +547,12 @@ export class Controller<R extends RequestIdentity = HostRequest> {
 
   private async recoverApproval(entry: Entry<R>, abort: AbortController) {
     await this.afterApprovalRead(entry, abort, async () => {
-      // Invalidate polls started before actual settlement. One bounded read-only
-      // recovery follows; errors then wait for ordinary fresh reconciliation.
-      const revision = ++this.version
-      if (this.nativeApproval?.recover) {
-        entry.approvalAbort = undefined
-        entry.approvalPaused = false
-        await this.nativeApproval.recover()
-        return
-      }
-      try {
-        // A later rating clear may already have revoked this recovery, too.
-        abort.signal.throwIfAborted()
-        const pending = await withDeadline(AbortSignal.any([entry.abort.signal, abort.signal]), 5000,
-          signal => this.approvalList(signal, entry))
-        if (!this.active(entry) || this.manual.has(entry.view.request.id)) return
-        entry.approvalAbort = undefined
-        entry.approvalPaused = false
-        this.reconcile(pending, revision)
-      } catch {
-        await this.afterApprovalRead(entry, abort, () => {
-          ++this.version
-          entry.approvalAbort = undefined
-          entry.approvalPaused = false
-        })
-      }
+      // Invalidate polls started before physical settlement. The inventory
+      // owner alone reads and commits recovery data.
+      ++this.version
+      entry.approvalAbort = undefined
+      entry.approvalPaused = false
+      await this.nativeApproval?.recover?.().catch(() => {})
     })
   }
 
@@ -602,15 +586,15 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   /** A deadline can stop waiting, but only actual list settlement frees the slot. */
-  private async approvalList(signal: AbortSignal, entry: Entry<R>) {
+  private async verifyHead(signal: AbortSignal, entry: Entry<R>) {
     while (this.approvalRead) {
       await this.approvalRead.catch(() => {})
       reviewStage(signal, "Approval verification")
     }
     reviewStage(signal, "Approval verification")
-    const read = this.nativeApproval!.list(signal, entry.view.request, entry.decision ?? "once")
+    const read = this.nativeApproval!.verify(signal, entry.view.request, entry.decision ?? "once")
     this.approvalRead = read
-    try { return await read }
+    try { return (await read)[0] }
     finally { if (this.approvalRead === read) this.approvalRead = undefined }
   }
 
@@ -644,14 +628,13 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           reviewStage(signal, "Approval verification")
           if (!this.approvalEligible(entry)) return
           const revision = this.version
-          const pending = await this.approvalList(signal, entry)
+          const current = await this.verifyHead(signal, entry)
           reviewStage(signal, "Approval verification")
           if (!this.approvalEligible(entry)) return
           if (revision !== this.version) continue
-          const current = pending.find((request) => request.id === id)
-          if (!current && !this.nativeApproval!.recover) { this.replied(id, true, "reconciled"); return }
-          if (!current || pending.find(request => request.sessionID === current.sessionID)?.id !== id) {
+          if (current?.id !== id) {
             entry.approvalRefresh = true
+            await this.recoverApproval(entry, abort)
             return
           }
           if (!isDeepStrictEqual(current, entry.view.request)) throw requestChanged
@@ -743,12 +726,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       this.publish()
       // Reconcile an uncertain outcome, without ever retrying the write.
       if (this.approvalRead) return // Timeout is not physical list settlement.
-      if (this.nativeApproval.recover) { await this.nativeApproval.recover(); return }
-      const revision = this.version
-      try {
-        const pending = await withDeadline(entry.abort.signal, 5000, (signal) => this.approvalList(signal, entry))
-        this.reconcile(pending, revision)
-      } catch { /* Periodic read-only reconciliation remains active. */ }
+      await this.nativeApproval.recover?.().catch(() => {})
     } finally {
       if (!transaction.dispatched) {
         transaction.finish()
@@ -762,7 +740,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         // Exhausted churn has already settled its reads, but still needs a poll.
         else if (entry.approvalRefresh && entry.approvalAbort === abort && !this.approvalRead) {
           entry.approvalAbort = undefined
-          void this.nativeApproval.recover?.()
+          void this.nativeApproval.recover?.().catch(() => {})
         }
         if (entry.eligibilityPending && !entry.approvalAbort && !entry.approvalRefresh && this.active(entry)
           && !this.manual.has(id) && this.automatic(entry)) {
