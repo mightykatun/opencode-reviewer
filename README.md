@@ -228,9 +228,9 @@ existed show the report only.
 If required evidence can't be read, the panel shows Analysis unavailable. The
 native permission prompt stays open for you to answer.
 
-Below a completed report, the panel shows that report's tokens, retrieval tool
-calls and cost. It also shows your lifetime cost and your lifetime Safe and
-Unsafe counts.
+Below a completed report, the live panel shows the report's tokens and cost,
+your lifetime cost and your lifetime Safe and Unsafe counts. History also
+shows how many retrieval tools the reviewer called.
 
 ### What the reviewer sees
 
