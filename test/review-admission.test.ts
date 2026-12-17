@@ -28,7 +28,7 @@ function fixture(t: TestContext, options: ControllerOptions = {}) {
     try { return await result.promise }
     finally { await cleanup.promise; actual-- }
   }, () => { publications++ }, { candidate: (req, options) => req.action === "shell" ? options.reviewBash : options.reviewEdits,
-    sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id, ...options, onLifecycle: fact => {
+    ...options, onLifecycle: fact => {
     if (fact.type === "accepted") accepted.push(fact.request.id)
     return options.onLifecycle?.(fact)
   } })
@@ -46,18 +46,38 @@ const gate = (root: (session: string) => string, enabled = () => true) => ({
   root: async (session: string) => root(session), load: async () => {}, enabled,
 })
 
+test("a bulk reconciliation projects each row once and removes roots in one pass", async t => {
+  const rows: number[] = [], removed: string[] = [], forgotten: string[] = []
+  const controller = new Controller<HostRequest>(async () => report, views => rows.push(views.length), {
+    candidate: () => true, modes: { ...gate(id => id), forget: root => forgotten.push(root) },
+    onLifecycle: fact => { if (fact.type === "removed") removed.push(fact.request.id) },
+  })
+  t.after(() => controller.dispose())
+  const requests = Array.from({ length: 1000 }, (_, i) => request(id(i), `ses_${i}`))
+  controller.reconcile(requests, controller.revision)
+  assert.deepEqual(rows, [1000])
+  await settle()
+  rows.length = 0
+  const scans = t.mock.method(controller, "modeRoots")
+  controller.reconcile([], controller.revision)
+  assert.deepEqual(rows, [0])
+  assert.equal(scans.mock.callCount(), 1)
+  assert.deepEqual(removed, requests.map(request => request.id))
+  assert.deepEqual(forgotten, requests.map(request => request.sessionID))
+})
+
 for (const children of [false, true]) test(`fanout64 ${children ? "root/child" : "same-root"}: four evaluators, FIFO admission and bounded progress`, async t => {
   const f = fixture(t, { modes: gate(() => "ses_Z_root") })
   const requests = Array.from({ length: 64 }, (_, i) => request(id(i), children && i % 2 ? "ses_A_child" : "ses_Z_root"))
   f.controller.reconcile(requests.toReversed(), f.controller.revision)
-  assert.equal(f.publications(), 65, "native blockers publish synchronously, including reconciliation completion")
+  assert.equal(f.publications(), 1, "one synchronous publication includes all native blockers")
   await settle()
   // Reconciliation supplies reversed arrivals. Admission preserves that order
   // across sessions in the same root, independently of request IDs.
   const order = requests.toReversed()
   assert.deepEqual(f.workers.map(w => w.request.id), order.slice(0, 4).map(r => r.id))
   assert.equal(f.actual(), 4)
-  assert.equal(f.publications(), 69, "waiting entries neither identify nor stream")
+  assert.equal(f.publications(), 5, "waiting entries neither identify nor stream")
   for (let i = 0; i < 64; i++) {
     assert.equal(f.workers[i]?.request.id, order[i]!.id)
     f.finish(i); await settle()
@@ -87,7 +107,7 @@ test("a child arriving behind fanout64 waits its FIFO turn without preempting ac
 
 test("session heads do not reorder FIFO evidence admission within their conversation root", async t => {
   const f = fixture(t, { modes: gate(session => session === "busy" ? "busy" : "ses_Z_root"),
-    sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id,
+    sessionHead: session => session === "ses_A_child" ? "per_z" : "per_a",
     session: session => ({ id: session, ...(session === "ses_A_child" ? { parentID: "ses_Z_root" }
       : session === "ses_0_deep" ? { parentID: "ses_A_child" } : {}) }) })
   for (let i = 0; i < 4; i++) f.controller.asked(request(`busy-${i}`, "busy"))

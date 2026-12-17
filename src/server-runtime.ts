@@ -499,7 +499,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           return observation ? accounting.observation?.(request, evidence.kind, config, observation) : undefined
         },
       })
-    }, () => changed(), {
+    }, { invalidate: changed }, {
       reviewOptions: config, modes, session: id => routes.get(id), checkpoint: continuity,
       unavailable: request => "unavailable" in request ? uiText.review.evidenceUnavailable : undefined,
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.

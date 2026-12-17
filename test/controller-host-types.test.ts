@@ -82,8 +82,8 @@ for (const field of ["resources", "session"] as const) test(`changed ${field} du
 test("per-session heads honor external order and disabled blockers while descendants progress independently", async t => {
   const deep = request("a-deep", "deep"), child = request("a-child", "child"), root = request("z-root"), blocker = request("disabled", "root", "edit")
   const queue = [blocker, root, child, deep], snapshots: HostRequest[][] = [], started: string[] = []
-  const sessionHead: NonNullable<ControllerOptions["sessionHead"]> = (sessionID, pending) => {
-    snapshots.push([...pending])
+  const sessionHead: NonNullable<ControllerOptions["sessionHead"]> = sessionID => {
+    snapshots.push([...queue])
     return queue.find(value => value.sessionID === sessionID)?.id
   }
   const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, session, sessionHead,
@@ -120,7 +120,7 @@ test("controller retains an approved descendant response without making it a pen
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     approvalReady: value => value === deep,
-    sessionHead: (session, pending) => { snapshots.push([...pending]); return queue.find(value => value.sessionID === session)?.id },
+    sessionHead: session => { snapshots.push([...queue]); return queue.find(value => value.sessionID === session)?.id },
     nativeApproval: { verify: async (_signal, req) => queue.filter(value => value.sessionID === req.sessionID),
       once: async (value, _signal, dispatch) => {
         if (!dispatch()) return { status: "unavailable" }

@@ -135,7 +135,7 @@ export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
   /** Native head of one session's own queue, including unreviewed blockers.
    * Other sessions progress independently. Missing, throwing or unavailable
    * observations never grant approval. */
-  sessionHead?: (sessionID: string, pending: readonly R[]) => string | undefined
+  sessionHead?: (sessionID: string) => string | undefined
   /** Durable reservation immediately before the single native write. False means no write. */
   reserve?: (request: R, review: string) => boolean
   /** Durable record of an explicit cancellation before it is acknowledged. */
@@ -158,6 +158,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private approvalRead?: Promise<readonly R[]>
   private reconciliation = 0
   private reconciliationPublished = false
+  private releasedRoots = new Set<string>()
   private options: Options
   private nativeApproval?: NativeApproval<R>
   private time: ApprovalClock
@@ -173,7 +174,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private sessionHead?: ControllerOptions<R>["sessionHead"]
   private reserve?: ControllerOptions<R>["reserve"]
   private cancelRecord?: ControllerOptions<R>["cancelled"]
-  constructor(private evaluate: Evaluate<R>, private changed: (views: View<R>[]) => void,
+  constructor(private evaluate: Evaluate<R>, private changed: ((views: View<R>[]) => void) | { invalidate(): void },
     { reviewOptions = { reviewBash: true, reviewEdits: true }, nativeApproval, clock: time = clock, modes,
       onApproval, onLifecycle, session, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
       sessionHead, reserve, cancelled, manualOnly }: ControllerOptions<R> = {}) {
@@ -212,11 +213,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
   /** The resolved conversation root of a pending request, once its ancestry read completed. */
   root(requestID: string): string | undefined { return this.entries.get(requestID)?.root }
-  /** Whether a request waits on a failed saved-mode or ancestry read. Only an accepted fresh snapshot retries it. */
-  suspendedUnavailable(): boolean {
-    for (const entry of this.entries.values()) if (entry.view.status === "suspended" && entry.suspension === "unavailable") return true
-    return false
-  }
   get pendingViews() { return this.views.filter(view => !view.resolved) }
   modeRoots() {
     const roots = new Set<string>()
@@ -227,14 +223,18 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     return roots
   }
   private releaseMode(root?: string) {
-    if (root && !this.modeRoots().has(root)) this.modes?.forget?.(root)
+    if (!root || !this.modes?.forget) return
+    if (this.reconciling) this.releasedRoots.add(root)
+    else if (!this.modeRoots().has(root)) this.modes.forget(root)
   }
   checkpoint(): ControllerCheckpoint {
     return { manual: new Map(this.manual), steered: new Map(this.steered) }
   }
   private publish() {
-    if (this.reconciling) this.reconciliationPublished = true
-    if (!this.stopped) this.changed(this.views)
+    if (this.stopped) return
+    if (this.reconciling) { this.reconciliationPublished = true; return }
+    if (typeof this.changed === "function") this.changed(this.views)
+    else this.changed.invalidate()
   }
   private approvalFact(fact: ApprovalFact<R>) {
     if (this.stopped) return
@@ -245,8 +245,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   /** Automatic replies require the head of this request's own session. */
-  private headFor(entry: Entry<R>, pending = this.pendingViews.map(view => view.request)) {
-    try { return this.sessionHead?.(entry.view.request.sessionID, pending) }
+  private headFor(entry: Entry<R>) {
+    try { return this.sessionHead?.(entry.view.request.sessionID) }
     catch { return undefined }
   }
 
@@ -290,11 +290,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     if (this.stopped || !this.approvalReady) return
     // One head observation per session is only a wake-up filter. Final eligibility
     // rechecks the head, so publication or reentrancy cannot admit a stale owner.
-    const pending = this.pendingViews.map(view => view.request), heads = new Map<string, string | undefined>()
+    const heads = new Map<string, string | undefined>()
     for (const entry of this.entries.values()) {
       if (!this.automatic(entry) || this.manual.has(entry.view.request.id)) continue
       const session = entry.view.request.sessionID
-      if (!heads.has(session)) heads.set(session, this.headFor(entry, pending))
+      if (!heads.has(session)) heads.set(session, this.headFor(entry))
       if (heads.get(session) !== entry.view.request.id) continue
       this.startApproval(entry)
       if (entry.view.autoApproval?.status === "waiting" && !entry.approvalAbort && !entry.approvalRefresh && this.eligible(entry)) {
@@ -975,6 +975,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       }
     } finally {
       this.reconciliation--
+      if (!this.reconciling && this.releasedRoots.size) {
+        const active = this.modeRoots()
+        for (const root of this.releasedRoots) if (!active.has(root)) this.modes?.forget?.(root)
+        this.releasedRoots.clear()
+      }
       if (!this.reconciling && this.reconciliationPublished) {
         this.reconciliationPublished = false
         this.publish()

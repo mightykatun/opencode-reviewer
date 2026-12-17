@@ -11,7 +11,7 @@ import { monotonicTimers } from "./reviewer-clock.js"
 const request = (id: string, sessionID = "root", action = "shell"): HostRequest => ({ id, sessionID, action,
   resources: [id], source: { assistantID: "assistant", id: "shared-call" } })
 const safe: ReviewResult = { safe: true, desc: "Counts fruit." }
-const options: ControllerOptions = { candidate: () => true, sessionHead: (session, pending) => pending.find(req => req.sessionID === session)?.id }
+const options: ControllerOptions = { candidate: () => true }
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: Error) => void
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
@@ -259,7 +259,7 @@ test("a mode refresh deadline cancels an armed approval while the store still ho
   const gate = modes(async () => blocked ? held.promise : true)
   const req = request("a")
   const controller = new Controller(async () => safe, () => {}, {
-    ...options, modes: gate, approvalReady: () => true,
+    ...options, modes: gate, approvalReady: () => true, sessionHead: () => req.id,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 10 },
     nativeApproval: { verify: async () => [req], once: async () => { writes++; return { status: "uncertain" } } },
   })
@@ -396,7 +396,7 @@ for (const stage of ["countdown", "checking", "failed", "allowing"] as const) te
   const gate = modes(), read = deferred<HostRequest[]>(), ack = deferred<{ status: "uncertain" }>()
   let unavailable = false, reads = 0, writes = 0
   const controller = new Controller(async () => safe, () => {}, { ...options,
-    reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true,
+    reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true, sessionHead: () => "a",
     clock: { now: () => 0, after: () => () => {} }, nativeApproval: {
       verify: () => ++reads === 1 && stage === "checking" ? read.promise : Promise.resolve([request("a")]),
       once: async (_req, _signal, dispatch) => {
