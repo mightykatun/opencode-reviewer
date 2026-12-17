@@ -46,7 +46,7 @@ Focused checks are `smoke-v2-review.mjs` scenarios unless another file is named:
 | --- | --- |
 | Viewer lifecycle (cold startup against an existing advisory, attach and detach, viewer settings and custom sounds) | `smoke-v2-lifecycle.mjs` `cold-startup`, `viewer-attach-detach`, `viewer-settings-sounds` |
 | Server engine on the managed service (policy file, ledger, history, no terminal) | `smoke-v2-headless.mjs` `advisory`, `once`, `steering`, `unconfigured` |
-| Server decision lifecycle (reply arbitration, same-step steering, session heads, policy edits, restart, 2.8 state) | `smoke-v2-headless-lifecycle.mjs` `human-reply-race`, `same-step-steering`, `root-blocker-child-progress`, `policy-edit-pending`, `policy-directory-replaced`, `restart-shared-stats`, `server-state-upgrade` |
+| Server decision lifecycle (reply arbitration, managed permissions, same-step steering, session heads, policy edits, restart, 2.8 state) | `smoke-v2-headless-lifecycle.mjs` `human-reply-race`, `managed-required`, `same-step-steering`, `root-blocker-child-progress`, `policy-edit-pending`, `overlapping-edit`, `policy-directory-replaced`, `restart-shared-stats`, `server-state-upgrade` |
 | Viewer reconnect and stalls | `viewer-reconnect-idle`, `viewer-reconnect-countdown`, `viewer-stalled-stream` |
 | Review modes | `advisory`, `normal`, `fast` |
 | Steering rejection and steered notifications | `smoke-v2-steering.mjs` `normal-steering`, `fast-steering`, `normal-steering-cap` |
@@ -60,7 +60,7 @@ Focused checks are `smoke-v2-review.mjs` scenarios unless another file is named:
 | Native replies in history | `advisory-history-once`, `advisory-history-always`, `advisory-history-reject` |
 | Session instructions | `normal-instructions` |
 | Subagents | `child-route-progress`, `fast-descendant` |
-| Subagents in another location (live and removed worktrees) | `smoke-v2-worktree.mjs` `normal-worktree-descendant`, `normal-removed-worktree` |
+| Subagents in another location (live and removed worktrees) | `smoke-v2-worktree.mjs` `normal-worktree-descendant`, `normal-removed-worktree`, `disable-during-verification` |
 | Routes, dialogs and highlighted choices | `normal-home-route`, `normal-location-tab`, `normal-highlighted-choice`, `fast-highlighted-choice`, `normal-dialog`, `fast-dialog`, `normal-hide`, `normal-resize`, `normal-hidden-complete` |
 | Mouse, Cancel and the native keyboard during a running review | `normal-mouse-off`, `normal-cancel`, `normal-native-enter`, `normal-native-enter-click` |
 | Pinned native prompt (sidebar follows the shown request across later root arrivals) | `normal-native-pin`, and `smoke-v2-native-queue.mjs` for stock OpenCode's prompt order |
@@ -121,6 +121,8 @@ UI, history and notifications:
 
 ## Approval
 
+- Read `metadata.required` from the original request and again at dispatch. Only absence or boolean false permits automation. Leave required requests in native order and review them for manual attention. Native Reject can settle still-pending siblings of the same session and assistant message. Defer steering if the batch is uncertain or includes a required sibling.
+- Only `commitInventory` publishes a location-wide inventory. Use the session list for read-only verification of the exact native head. Preserve identity-only blockers. Before reservation, check the durable root mode proof and the native event revision. Subscribed runtimes in the same managed service revoke mode proofs together.
 - The server engine decides. The viewer never evaluates, writes or gates. Review is independent of attached clients and continues on child routes or with no viewer.
 - The plugin is advisory unless `autoApprove` or `autoRejectSteering` is on. It only sends native `once`, or with `autoRejectSteering` a native `reject` with the steering message, in the captured invocation's host scope, never the tool workdir. Never add `always`, a reject without steering, permission-rule writes, command execution or edit application.
 - Every automatic reply needs, immediately before the single write: the current server-policy generation, verified hosting, a live native event stream, the root's enabled mode, the request as the native head of its own session's queue (asked order from the latest inventory), no cancellation and a committed ledger reservation. The decision ledger (`decision-ledger.ts`, `decisions-v1.sqlite`) is a positive record: the runtime observes each birth from the location's `permission.asked` event (`observed`, owner is the runtime nonce), records the fingerprint of the bound running invocation when evidence validates, and `reserve` succeeds only for this owner's observed row with the same fingerprint. An absent row never dispatches, so a request pending before the runtime watched stays manual. `cancelled`, `reserved` and `sent` rows stay manual forever. A row resolves only when its request left the latest inventory or its native reply arrived. Every transition is one conditional `BEGIN IMMEDIATE` transaction. The transport rebinds the running tool item and compares its fingerprint before admission. No ledger means advisory only: the engine runs with `autoApprove`, `autoRejectSteering` and `fastMode` off (`effectiveConfig`) and, when the policy requests automatic replies, the snapshot's `automation.unavailable` is `ledger`. The ledger refuses SQLite BUSY at once (`busy_timeout=0`) and recovers through a backed-off check. A capacity or storage failure makes it unhealthy, which also replaces the engine as advisory until recovery. A file with another schema (columns or states) is unavailable and never reset.
@@ -156,6 +158,7 @@ Mandatory evidence must be exact. Otherwise the review shows Analysis unavailabl
 
 ## Retrieval
 
+- `retrieval-limits.ts` bounds serialized results and individual retrieval POSTs at 32 MiB each, total retrieval POSTs at 128 MiB including retries, and trace metadata at 2 MiB. A limit ends retrieval with a factual note. Preserve bounded successes, valid finish selections, the original deadline and physical cleanup.
 Only the agentic retrieval loop chooses files. Never parse commands to pick files. Keep this code short and simple.
 
 - `retrievalBaseURL` and `retrievalModel` optionally override the verdict connection. Both stages run in the server with the policy file's credentials. Credentials inherit as a pair only at the same normalized endpoint and only when neither `retrievalApiKey` nor `retrievalApiKeyEnv` is supplied. An explicit retrieval credential replaces the pair. Missing retrieval environment credentials produce a factual retrieval limitation and no retrieval POST. Disabled or unavailable retrieval never resolves them. Pricing and OpenRouter caching follow each stage's own endpoint and model. `ask_context` still uses the root conversation's model.
@@ -189,14 +192,14 @@ Only the agentic retrieval loop chooses files. Never parse commands to pick file
 - One location-filtered native event loop per runtime feeds every engine generation. Births are observed into the ledger at the runtime level. The loop resubscribes with backoff when the stream ends and fences automatic writes until a fresh subscription reconciled an inventory. `session.moved` invalidates cached ancestry, `session.deleted` drops routes, follow-ups, ancestry and accounting facts, and an aborted `session.step.failed` only refreshes.
 - A conversation is reviewed by the runtime at its root's location for root requests and by the runtime at the request's own location for descendants, each through its own in-process companion. Ancestry reads are session-addressed and may cross locations. Mode and instruction records are keyed by the root.
 - The viewer subscribes per watched location through the public client and refetches a snapshot on every `changed` revision. A reconnect gap takes a fresh snapshot: no replay, no re-review, no fallback engine. Without a reachable server reviewer the viewer shows the fixed unavailable copy and still provides manual attention from its own native observations.
-- Snapshots carry only identity, status, reports, automation flags, nonsecret `tui` settings with a sound generation and recent confirmed decisions. Policy error text containing a path separator is replaced by fixed copy. Evidence, prompts, credentials and paths never cross the RPC.
+- Snapshots carry only identity, status, reports, automation flags, nonsecret `tui` settings with a sound generation and recent confirmed decisions. Policy errors use fixed copy. Only allowlisted review errors and safe HTTP statuses reach the panel. Evidence, prompts, credentials and paths never cross the RPC.
 
 ## UI
 
 - Never change the UI unless asked to. That covers layout, copy, colors and footer contents.
 - Observe `sidebar.content` and render through `app`. Keep one stable slot root with live and history siblings. Key the live panel by request ID. Changing fragment or view keys remounts Markdown and resets scrolling.
 - Show the reviewer panel (live, retained and history) only on the top-level conversation route. Descendant routes show nothing at any terminal width.
-- Exactly one location presents each route and answers each command: the home of a session route's conversation (the session's own location while its root is unknown), otherwise the current host location (`routeAtLocation`). Every keymap layer a composition registers is gated by that ownership in `locationContext`. Each composition anchors only sidebars of its own sessions.
+- Exactly one location presents each route and answers each command: the home of a session route's conversation (the session's own location while its root is unknown), otherwise the current host location (`routeAtLocation`). `locationLayer` gates each layer by that ownership and the location lifecycle. Register global commands inside the visible app slot where OpenCode provides `Keymap.Provider`. Each composition anchors only sidebars of its own sessions.
 - Reveal a hidden sidebar only after an explicit approval-notification click, through the public native command. Never force mouse or sidebar visibility.
 - FRAME geometry and hit ownership serve UI behavior and fixture observations only. Never fabricate visible IDs, FRAME events or hit-test proof.
 - Sanitize report text and streamed prefixes through `displayText`.
