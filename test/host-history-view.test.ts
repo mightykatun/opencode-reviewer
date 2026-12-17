@@ -315,6 +315,7 @@ test("statistics palette opens the actual selected session and stale dialog clos
     ui: { router: { current: () => route }, dialog: { show(_render: unknown, close: () => void) { callbacks.push(close) } } },
   } as unknown as Plugin.Context
   const tracker = setupHostStatistics(context, context.keymap.layer, controller, () => state, () => enabled)
+  tracker.register()
   const command = factory!().commands![0]!
   assert.equal(command.id, "reviewer.lifetime")
   assert.equal(command.palette, true)

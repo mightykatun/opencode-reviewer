@@ -34,6 +34,7 @@ function fixture(read: (root: string, signal: AbortSignal) => Promise<string>,
     read(id, signal) { reads.push(id); signals.push(signal); return read(id, signal) },
     write,
   })
+  ui.register()
   return { life, ui, closes, reads, signals, toasts, layer: () => layer(), clears: () => clears,
     route(value: typeof route) { route = value }, root(value: string | undefined) { root = value }, mode(value: string) { mode = value } }
 }

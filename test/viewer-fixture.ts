@@ -66,6 +66,7 @@ export function viewerFixture(dependencies: PluginDependencies = {}) {
         return () => { slots.delete(value) } } },
   } as unknown as Plugin.Context
   const runtime = setupHostRuntime(ctx, life, dependencies, home, () => home)
+  runtime.registerCommands()
   const command = (id: string) => layers.flatMap(layer => layer.commands ?? []).find(command => command.id === id)!
   const refresh = async () => {
     for (const listener of listeners) listener({ details: { type: "permission.asked", data: { sessionID: "root" } } })

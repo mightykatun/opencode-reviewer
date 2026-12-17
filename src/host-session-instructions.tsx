@@ -160,7 +160,7 @@ export function setupHostSessionInstructions(context: Plugin.Context,
   }
   // Discovery must survive the palette's modal mode. Keyboard dispatch receives
   // an event and falls through outside base mode; palette/slash dispatch does not.
-  options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
+  const register = () => options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
     id: "reviewer.instructions", title: uiText.commands.instructions, group: uiText.commands.category,
     palette: true, slash: { name: "reviewer-instructions" }, bind: "alt+i", run: (_input, event) => {
       if (event && context.keymap.mode.current() !== "base") return false
@@ -178,5 +178,5 @@ export function setupHostSessionInstructions(context: Plugin.Context,
     stop()
     return work.settled()
   }, false)
-  return { open, close, apply: (text: string) => { const draft = active(); if (draft) apply(draft, text) } }
+  return { register, open, close, apply: (text: string) => { const draft = active(); if (draft) apply(draft, text) } }
 }

@@ -98,13 +98,13 @@ export function setupHostStatistics(context: Plugin.Context, layer: RegisterLaye
       return <HostStatisticsView context={context} layer={layer} controller={controller} state={state} token={token} />
     }, () => { controller.close(token); if (activeToken === token) activeToken = undefined })
   }
-  layer(() => ({ mode: "global", commands: [{ id: "reviewer.lifetime", title: uiText.commands.lifetime,
+  const register = () => layer(() => ({ mode: "global", commands: [{ id: "reviewer.lifetime", title: uiText.commands.lifetime,
     group: uiText.commands.category, palette: true, slash: { name: "reviewer-stats" }, enabled, run: () => {
       const route = context.ui.router.current()
       open(route.type === "session" ? route.sessionID : undefined)
     } }] }))
   return {
-    open,
+    register, open,
     close: () => { if (activeToken !== undefined && controller.current(activeToken)) context.ui.dialog.clear() },
     text: () => state().unavailable ? uiText.lifetime.inlineUnavailable : state().totals?.requests
       ? [lifetimeCost(state().totals!), uiText.lifetime.ratings(state().totals!.safe, state().totals!.unsafe)].join("\n") : undefined,
