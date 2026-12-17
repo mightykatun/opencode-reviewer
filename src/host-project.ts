@@ -5,6 +5,11 @@ import { transportOwnership } from "./transport-ownership.js"
 import type { HostInvocation } from "./host-types.js"
 
 type Project = HostInvocation["project"]
+export interface ProjectReader {
+  project: Pick<OpenCodeClient["project"], "list">
+  worktree: Pick<OpenCodeClient["worktree"], "list">
+}
+
 const absolute = (value: unknown): value is string => typeof value === "string" && path.isAbsolute(value)
   && !value.includes("\0") && path.normalize(value) === value
 const contains = (root: string, directory: string) => {
@@ -16,7 +21,7 @@ const contains = (root: string, directory: string) => {
  * location, inspect the filesystem, initialize a project, or use tool.workdir.
  * A session can acquire a Git project ID while its plugin location remains global.
  * Keep this current attribution separate from the immutable captured invocation. */
-export async function registeredInvocationProject(client: OpenCodeClient, invocation: HostInvocation,
+export async function registeredInvocationProject(client: ProjectReader, invocation: HostInvocation,
   projectID: string, signal: AbortSignal): Promise<Project> {
   const unavailable = () => new Error("Registered invocation project metadata unavailable or ambiguous")
   const owned = <T>(work: Promise<T>) => transportOwnership(signal)?.track(work) ?? work

@@ -1,7 +1,7 @@
-import type { OpenCodeClient } from "@opencode/client"
 import type { Config } from "./config.js"
 import type { PromptSet } from "./prompts.js"
 import { readHostEvidence } from "./host-evidence-reader.js"
+import type { HostReaderClient } from "./host-reader.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import { review, type ReviewerDependencies } from "./reviewer.js"
 import { ownedReview, type ReviewEvaluation } from "./review-admission.js"
@@ -14,7 +14,7 @@ import { waitForCompanionCapacity, type CompanionAccess } from "./companion-acce
 import { boundedHostJSON } from "./host-request.js"
 import { RetrievalCompletionError, type RetrievalExecutor } from "./retrieval.js"
 import { DeadlineError, remainingTime } from "./deadline.js"
-import { sessionContextAsker } from "./clarification.js"
+import { sessionContextAsker, type SessionGenerator } from "./clarification.js"
 import type { HostRequest, JSONObject } from "./host-types.js"
 import { readSteeringFollowUp, type SteeringRecord } from "./steering-follow-up.js"
 
@@ -32,7 +32,7 @@ export interface HostReviewerDependencies extends ReviewerDependencies {
  * responsibilities, and no permission write is available at this boundary.
  * Physical evidence, POSTs, retries and cleanup share one evaluator lease/budget.
  */
-export function evaluateHostReview(client: OpenCodeClient, snapshot: HostRequestSnapshot, config: Config,
+export function evaluateHostReview(client: HostReaderClient & SessionGenerator, snapshot: HostRequestSnapshot, config: Config,
   prompts: PromptSet, parent: AbortSignal, onIdentified: () => void, dependencies: HostReviewerDependencies): ReviewEvaluation<ReviewResult | null> {
   return ownedReview(parent, config.timeoutMs, async signal => {
     const { loadSessionInstructions, steeringRecord, access, ...captured } = dependencies

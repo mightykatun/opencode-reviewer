@@ -14,8 +14,10 @@ export interface ContextAsker {
   ask(prompt: string, signal: AbortSignal): Promise<string>
 }
 
+export type SessionGenerator = { session: Pick<OpenCodeClient["session"], "generate"> }
+
 /** Bind generation to the review's captured connection and root session. */
-export function sessionContextAsker(client: Pick<OpenCodeClient, "session">, sessionID: string): ContextAsker {
+export function sessionContextAsker(client: SessionGenerator, sessionID: string): ContextAsker {
   return { async ask(prompt, signal) {
     signal.throwIfAborted()
     const pending = client.session.generate({ sessionID, prompt }, { signal })

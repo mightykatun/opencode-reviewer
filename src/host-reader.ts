@@ -1,11 +1,11 @@
 import type { OpenCodeClient } from "@opencode/client"
 import { sameHostJSON, sameRequest, snapshotRequest } from "./host-request.js"
 import { bindHostInvocation } from "./host-invocation.js"
-import { loadHostConversationContext, type HostConversationContext } from "./host-context.js"
+import { loadHostConversationContext, type HostContextReader, type HostConversationContext } from "./host-context.js"
 import { transportOwnership } from "./transport-ownership.js"
 import type { CompanionAccess } from "./companion-access.js"
 import type { HostInvocation, HostRequestSnapshot } from "./host-types.js"
-import { registeredInvocationProject } from "./host-project.js"
+import { registeredInvocationProject, type ProjectReader } from "./host-project.js"
 import { SessionAncestry } from "./session-ancestry.js"
 
 export interface HostInvocationRead {
@@ -16,13 +16,18 @@ export interface HostInvocationRead {
   registeredProject?: HostInvocation["project"]
 }
 
-/** Conversation reads the binding needs from the verified client. */
-export type HostReaderClient = Pick<OpenCodeClient, "session" | "message" | "permission" | "project" | "worktree">
+type InvocationReader = { session: { message: Pick<OpenCodeClient["session"]["message"], "get"> } }
+type AttributionReader = ProjectReader & Pick<HostContextReader, "session">
+type PreparationReader = InvocationReader & HostContextReader & ProjectReader
+type FinalizationReader = AttributionReader & {
+  permission: { get(...args: Parameters<OpenCodeClient["permission"]["get"]>): Promise<unknown> }
+}
+export type HostReaderClient = PreparationReader & FinalizationReader
 
 /** Bind the exact pending request to its captured direct or outer Code Mode invocation.
  * No conversation history is read.
  */
-export async function bindPendingInvocation(client: HostReaderClient, snapshot: HostRequestSnapshot,
+export async function bindPendingInvocation(client: InvocationReader, snapshot: HostRequestSnapshot,
   signal: AbortSignal, access: CompanionAccess): Promise<{ snapshot: HostRequestSnapshot; invocation: HostInvocation } | undefined> {
   if (!snapshot?.request.source) return
   const { scope, request } = snapshot
@@ -45,7 +50,7 @@ export interface ReviewedAttribution {
 
 /** Dispatch needs fresh session metadata up to the reviewed root. A review-mode
  * ancestry cache or the transcript cannot prove the current parent chain. */
-export async function verifyInvocationAttribution(client: HostReaderClient, invocation: HostInvocation,
+export async function verifyInvocationAttribution(client: AttributionReader, invocation: HostInvocation,
   reviewed: ReviewedAttribution, signal: AbortSignal): Promise<boolean> {
   const ancestry = new SessionAncestry(async (id, bounded) => {
     const read = client.session.get({ sessionID: id }, { signal: bounded })
@@ -64,7 +69,7 @@ export async function verifyInvocationAttribution(client: HostReaderClient, invo
   } finally { await chain.settled }
   signal.throwIfAborted()
   const project = invocation.project.id === reviewed.project.id ? invocation.project
-    : await registeredInvocationProject(client as OpenCodeClient, invocation, reviewed.project.id, signal)
+    : await registeredInvocationProject(client, invocation, reviewed.project.id, signal)
   signal.throwIfAborted()
   return sameHostJSON(project, reviewed.project)
 }
@@ -72,7 +77,7 @@ export async function verifyInvocationAttribution(client: HostReaderClient, invo
 /** Bind the invocation, then load the conversation evidence the verdict needs, before
  * any server filesystem collection. The caller owns the enclosing transaction deadline.
  */
-export async function preparePendingInvocation(client: HostReaderClient, snapshot: HostRequestSnapshot,
+export async function preparePendingInvocation(client: PreparationReader, snapshot: HostRequestSnapshot,
   signal: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
   const bound = await bindPendingInvocation(client, snapshot, signal, access)
   if (!bound) return
@@ -80,7 +85,7 @@ export async function preparePendingInvocation(client: HostReaderClient, snapsho
   const conversation = await loadHostConversationContext({ sessionID: request.sessionID, location: scope.location }, client, signal)
   signal.throwIfAborted()
   const registeredProject = conversation.current.projectID === invocation.project.id ? undefined
-    : await registeredInvocationProject(client as OpenCodeClient, invocation, conversation.current.projectID, signal)
+    : await registeredInvocationProject(client, invocation, conversation.current.projectID, signal)
   signal.throwIfAborted()
   return { snapshot, invocation, conversation, ...(registeredProject ? { registeredProject } : {}) }
 }
@@ -88,7 +93,7 @@ export async function preparePendingInvocation(client: HostReaderClient, snapsho
 /** Recheck native identity and the connected companion epoch once all reads and
  * evidence validation have finished, without extending the caller's deadline.
  */
-export async function finalizePendingInvocation(client: HostReaderClient, current: HostInvocationRead,
+export async function finalizePendingInvocation(client: FinalizationReader, current: HostInvocationRead,
   signal: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
   signal.throwIfAborted()
   const { snapshot } = current, { scope, request } = snapshot
@@ -102,7 +107,7 @@ export async function finalizePendingInvocation(client: HostReaderClient, curren
     signal.throwIfAborted()
     if (session.id !== request.sessionID || session.location.directory !== scope.location.directory
       || session.projectID !== current.registeredProject.id) return
-    const registered = await registeredInvocationProject(client as OpenCodeClient, current.invocation, current.registeredProject.id, signal)
+    const registered = await registeredInvocationProject(client, current.invocation, current.registeredProject.id, signal)
     signal.throwIfAborted()
     if (!sameHostJSON(registered, current.registeredProject)) return
   }
