@@ -14,6 +14,7 @@ import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { installedDriver } from "./smoke-driver.mjs"
 
 // Read-only public native cache observations, shared by the two independent
 // observers. No cache writes, synthetic events, forms, controllers or FRAMEs.
@@ -240,15 +241,10 @@ const notifications = Object.fromEntries(["main", "invalid", "no-policy"].map(ph
 const archiveFiles = ["dist/server.js", "dist/tui.js", "package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"].sort()
 const reminderMs = 8000
 const script = 'import sys\nfrom pathlib import Path\nwith Path("executed").open("a") as output:\n    output.write(sys.argv[1] + "\\n")\nprint("NATIVE_NOTIFICATION_EXECUTED", sys.argv[1])\n'
-const publishers = new Map(), calls = [], errors = [], negativeWindows = [], transactions = [], evidence = []
+const calls = [], errors = [], negativeWindows = [], transactions = [], evidence = []
 const mainRequests = new Map()
-let version, server, cli, config, phase = scenario === "unavailable-review" ? "invalid" : "main", sequence = 0
+let version, server, cli, config, phase = scenario === "unavailable-review" ? "invalid" : "main"
 let sessionID, backgroundChildID, expectedReplies = 0, allowedManual = 0, expectedReviews = scenario === "manual-handoff" ? 2 : 0
-const publish = async (file, value) => {
-  let publisher = publishers.get(file)
-  if (!publisher) { publisher = observationPublisher(file); publishers.set(file, publisher) }
-  await publisher.publish(value); await publisher.flush()
-}
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "v2-notifications")
 const saveCapture = async name => {
   await writeFile(path.join(artifacts, name + ".txt"), capture())
@@ -291,20 +287,7 @@ const attention = async () => {
   return value
 }
 const shows = value => value?.events.filter(event => event.type === "show") ?? []
-const until = async (label, predicate, timeout = 60000) => {
-  const end = performance.now() + timeout
-  do {
-    const record = await observation(), value = await predicate(record)
-    if (value) return value
-    await sleep(60)
-  } while (performance.now() < end)
-  throw Error(`Timed out waiting for ${scenario}/${label}`)
-}
-const command = async (input, timeout = 60000) => {
-  const id = ++sequence
-  await publish(controlPath, { ...input, sequence: id, timeoutMs: timeout })
-  return (await until("monitor " + input.type, record => record?.replies[id], timeout)).value
-}
+const { publishers, publish, until, command } = installedDriver(controlPath, scenario, observation)
 const snapshot = () => command({ type: "snapshot", sessionID })
 const quiet = async (label, count, duration = 1500, check = () => {}) => {
   const at = performance.now(), end = at + duration

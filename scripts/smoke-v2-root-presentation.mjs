@@ -10,6 +10,7 @@ import { transformAsync } from "@babel/core"
 import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { nativeDriver } from "./smoke-driver.mjs"
 
 const { scenario } = runtimeArguments("smoke-v2-root-presentation.mjs")
 assert.ok(["mouse-on", "mouse-off"].includes(scenario))
@@ -257,23 +258,13 @@ const check = async record => {
       assert.equal(sample.rootFrameProof, false, "no descendant/non-root frame proof")
   }
 }
-const until = async (label, predicate, timeout = 45000) => {
-  const end = Date.now() + timeout
-  do {
-    const record = await data(); await check(record)
-    if (record && predicate(record, capture())) return record
-    await sleep(100)
-  } while (Date.now() < end)
-  throw Error(`Timed out waiting for ${scenario}/${label}`)
-}
-let sequence = 0, lastFrame = -1
-const command = async (type, fields = {}) => {
-  const id = ++sequence
-  await controlsPublisher.publish({ sequence: id, type, ...fields })
-  await controlsPublisher.flush()
-  const record = await until(`control ${type}/${id}`, record => record.commands.some(item => item.sequence === id))
-  return record.commands.find(item => item.sequence === id)
-}
+const { until, command: sendControl } = nativeDriver(controlsPublisher, async () => {
+  const record = await data()
+  await check(record)
+  return record
+}, { interval: 100, scenario, capture })
+let lastFrame = -1
+const command = (type, fields = {}) => sendControl({ type, ...fields })
 const rootShown = (record, screen) => record.asked.length === 1 && [record.sample, record.frame].every(sample =>
   sample && sample.route.type === "session" && sample.route.sessionID === record.root && sample.mode === "base"
   && sample.matchingGeometry && sample.highlightReady && sample.fullscreenCommand

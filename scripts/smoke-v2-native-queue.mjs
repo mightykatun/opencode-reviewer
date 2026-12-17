@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { nativeDriver } from "./smoke-driver.mjs"
 
 function cliSetup(ctx) {
   const publisher = observationPublisher(ctx.options.observation), abort = new AbortController()
@@ -117,22 +118,8 @@ const observe = async () => {
   await assert.rejects(readFile(path.join(project, "executed")), { code: "ENOENT" })
   return value
 }
-const until = async (label, predicate) => {
-  const end = Date.now() + 45000
-  do {
-    const value = await observe()
-    if (value && await predicate(value)) return value
-    await sleep(80)
-  } while (Date.now() < end)
-  throw Error(`Timed out: ${label}`)
-}
-let sequence = 0
-const control = async command => {
-  const id = ++sequence
-  await controlPublisher.publish({ ...command, sequence: id }); await controlPublisher.flush()
-  const value = await until(command.type, value => value.commands.some(item => item.sequence === id))
-  return value.commands.find(item => item.sequence === id).value
-}
+const { until, command } = nativeDriver(controlPublisher, observe, { interval: 80 })
+const control = async input => (await command(input)).value
 // Only inspect the native permission prompt region, excluding message text and titles.
 const prompted = screen => {
   const index = screen.indexOf("Permission required")

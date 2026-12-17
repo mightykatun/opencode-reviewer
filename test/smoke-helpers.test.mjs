@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process"
 import { setImmediate as turn } from "node:timers/promises"
 import { observationPublisher, readObservation } from "../scripts/smoke-observations.mjs"
 import { permissionReadBarrier } from "../scripts/smoke-permission-read.mjs"
+import { installedDriver, nativeDriver, terminalDriver } from "../scripts/smoke-driver.mjs"
 import { selectedPaletteResult, activatePalette } from "../scripts/smoke-ui.mjs"
 import { smokeGitInit, smokeGit } from "../scripts/smoke-runtime.mjs"
 import { runtimeInventory } from "../scripts/runtime-inventory.mjs"
@@ -95,6 +96,44 @@ test("every inventoried Git fixture uses the bounded isolated initialization hel
     }
     assert.match(source, /smokeGitInit\(temp, project\)/, file)
   }
+})
+
+test("installed controls flush before observation, preserve probe budgets and select exact replies", async t => {
+  const control = await fixture(t), seen = []
+  const driver = installedDriver(control, "fixture", async () => {
+    seen.push(await readObservation(control))
+    return { replies: { 1: { value: false }, 2: { value: null } } }
+  })
+  t.after(() => Promise.all([...driver.publishers.values()].map(publisher => publisher.close())))
+  assert.equal(await driver.command({ type: "connection-probe" }, 8500), false)
+  assert.equal(await driver.command({ type: "remove-probe" }), null)
+  assert.deepEqual(seen, [{ type: "connection-probe", sequence: 1, timeoutMs: 8500 }, { type: "remove-probe", sequence: 2, timeoutMs: 60000 }])
+  assert.equal(driver.publishers.size, 1)
+  await assert.rejects(driver.until("missing", () => false, 0), /Timed out waiting for fixture\/missing/)
+})
+
+test("terminal driver preserves caller fields and reports both sides' failures", async t => {
+  const monitor = await fixture(t), control = monitor + ".control", errors = []
+  const driver = terminalDriver({ control, monitor }, errors)
+  t.after(() => Promise.all([...driver.publishers.values()].map(publisher => publisher.close())))
+  await writeFile(monitor, JSON.stringify({ replies: { 1: { value: "done" } } }))
+  assert.equal(await driver.command({ type: "start", timeoutMs: 250 }), "done")
+  assert.deepEqual(await readObservation(control), { type: "start", sequence: 1, timeoutMs: 250 })
+  await writeFile(monitor, JSON.stringify({ errors: ["observer error"] }))
+  await assert.rejects(driver.until("failure", () => true), /observer error/)
+  errors.push("driver error")
+  await assert.rejects(driver.until("failure", () => true), /driver error/)
+})
+
+test("stock host commands require a flushed control, the matching log entry and live capture", async () => {
+  const calls = [], reply = { sequence: 1, type: "route", value: "ok" }
+  const publisher = { publish: value => calls.push(value), flush: () => calls.push("flush") }
+  const driver = nativeDriver(publisher, () => {
+    calls.push("observe")
+    return { commands: [{ sequence: 0 }, reply] }
+  }, { scenario: "mouse-on", interval: 100, capture: () => calls.push("capture") })
+  assert.equal(await driver.command({ type: "route", route: "root" }), reply)
+  assert.deepEqual(calls, [{ sequence: 1, type: "route", route: "root" }, "flush", "observe", "capture"])
 })
 
 test("generated server wrapper holds one scoped read through abort and returns the actual result", async t => {

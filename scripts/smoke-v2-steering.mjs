@@ -12,6 +12,7 @@ import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mj
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { terminalDriver } from "./smoke-driver.mjs"
 
 async function monitorSetup(ctx) {
   const publisher = observationPublisher(fixture.monitor), abort = new AbortController()
@@ -117,34 +118,11 @@ const fixture = { project, cancelHeld, monitor: path.join(artifacts, "monitor.js
   verification: path.join(artifacts, "verification.json"),
   gapControl: path.join(artifacts, "gap-control.json"), gapState: path.join(artifacts, "gap-state.json"),
   notifications: path.join(artifacts, "notifications.json") }
-const publishers = new Map()
-const publish = async (file, value) => {
-  let publisher = publishers.get(file)
-  if (!publisher) { publisher = observationPublisher(file); publishers.set(file, publisher) }
-  await publisher.publish(value); await publisher.flush()
-}
 const errors = [], reviews = [], mains = [], results = []
-let sequence = 0, sessionID, server, service, completed = 0
+let sessionID, server, service, completed = 0
 let correctedTurn
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "steering")
-const observe = () => readObservation(fixture.monitor, { optional: true })
-const until = async (label, check, timeout = 20000) => {
-  const start = performance.now()
-  while (performance.now() - start < timeout) {
-    assert.deepEqual(errors, [])
-    const record = await observe()
-    assert.deepEqual(record?.errors ?? [], [])
-    const value = await check(record)
-    if (value) return value
-    await sleep(40)
-  }
-  throw Error("Timed out: " + label)
-}
-const command = async value => {
-  const id = ++sequence
-  await publish(fixture.control, { ...value, sequence: id })
-  return (await until(value.type, record => record?.replies[id])).value
-}
+const { publishers, publish, observe, until, command } = terminalDriver(fixture, errors)
 const marker = () => readFile(path.join(project, "executed"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error })
 const notifications = async () => await readObservation(fixture.notifications, { optional: true }) ?? []
 const sse = (res, delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`)

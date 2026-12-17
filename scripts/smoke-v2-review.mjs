@@ -36,6 +36,7 @@ import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { smokeEnvironment, smokeGitInit, smokeGit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { installedDriver } from "./smoke-driver.mjs"
 import { activatePalette, renditionRows, selectedPaletteResult } from "./smoke-ui.mjs"
 import { readProductionHistory, assertWriteInspection, assertWriteEvidence, assertEvidenceRequest,
   savedStageHistory } from "./smoke-v2-review-support.mjs"
@@ -551,8 +552,8 @@ const toolCall = codeModeTool ? { id: "v2-production-review-code-mode", name: "e
      command: "python3 fixture.py", workdir: "inputs" } }
 const pinCalls = ["PIN_CHILD", "PIN_ROOT"].map(marker => ({ ...toolCall, input: {
   ...toolCall.input, command: `python3 fixture.py ${marker}` } }))
-const publishers = new Map(), calls = [], errors = [], negativeWindows = []
-let version, reviewerVersion, modelServer, retrievalServer, mainResponse, reviewResponse, sessionID, childSession, request, inspection, service, identity, startupProject, sequence = 0
+const calls = [], errors = [], negativeWindows = []
+let version, reviewerVersion, modelServer, retrievalServer, mainResponse, reviewResponse, sessionID, childSession, request, inspection, service, identity, startupProject
 let networkProxy, networkBlocked = false, networkEvidence
 const eventResponses = new Set()
 const serviceReplies = [], servicePermissionEvents = []
@@ -568,11 +569,6 @@ let instructionsEvidence
 const requests = [], inspections = [], reviewerTransactions = []
 const editStages = []
 const markerLine = "V2_REVIEW_EXECUTED\n"
-const publish = async (file, value) => {
-  let publisher = publishers.get(file)
-  if (!publisher) { publisher = observationPublisher(file); publishers.set(file, publisher) }
-  await publisher.publish(value); await publisher.flush()
-}
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "v2-review")
 const saveCapture = async name => {
   await writeFile(path.join(artifacts, name + ".txt"), capture())
@@ -623,21 +619,7 @@ const observations = async () => {
    else assert.ok(marker === null || allowWrites && Array.from({ length: allowedReplies + 1 }, (_, count) => markerLine.repeat(count)).includes(marker), "No unexpected or duplicate execution")
   return record
 }
-const until = async (label, predicate, timeout = 60000) => {
-  const end = performance.now() + timeout
-  do {
-    const record = await observations(), value = await predicate(record)
-    if (value) return value
-    await sleep(60)
-  } while (performance.now() < end)
-  throw Error(`Timed out waiting for ${scenario}/${label}`)
-}
-const command = async (input, timeout = 60000) => {
-  const id = ++sequence
-  await publish(controlPath, { ...input, sequence: id, timeoutMs: timeout })
-  const reply = await until("monitor " + input.type, record => record?.replies[id], timeout)
-  return reply.value
-}
+const { publishers, publish, until, command } = installedDriver(controlPath, scenario, observations)
 const negativeWindow = async (label, expectedPending, expectedReplies, expectedExecution, expectedReviewPOSTs,
   durationMs = 1500, check = () => {}, pendingSessionID = sessionID) => {
   const start = performance.now(), end = start + durationMs
