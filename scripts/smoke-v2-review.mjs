@@ -37,6 +37,7 @@ import { connectionProbe } from "./smoke-connection.mjs"
 import { smokeEnvironment, smokeGitInit, smokeGit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
 import { installedDriver } from "./smoke-driver.mjs"
+import { monitorSource } from "./smoke-monitor.mjs"
 import { activatePalette, renditionRows, selectedPaletteResult } from "./smoke-ui.mjs"
 import { readProductionHistory, assertWriteInspection, assertWriteEvidence, assertEvidenceRequest,
   savedStageHistory } from "./smoke-v2-review-support.mjs"
@@ -81,30 +82,17 @@ async function serverSetup(ctx) {
   }
 }
 
-async function monitorSetup(ctx) {
+async function reviewMonitor(ctx, { record, location, options, save }) {
   const { CliRenderEvents } = await import("@opentui/core")
-  const publisher = observationPublisher(fixture.monitor), abort = new AbortController()
-  // Keep real observations and consumed controls across public CLI hot reloads.
-  const [memory, update] = ctx.storage.memory("review-monitor", { initial: { sequence: 0,
-    record: { version: ctx.app.version, ready: true, connectionBirths: [], connectionDeletes: [], errors: [], asked: [], replied: [], interrupted: [], replies: {}, cleaned: false } } })
-  const record = JSON.parse(JSON.stringify(memory.record))
-  record.cleaned = false
   const unregisterDashboard = ctx.ui.router.register({ name: "fixture.dashboard", render: () => null })
-  const location = { directory: fixture.initial }
-  const options = () => ({ location, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]) })
-  // Startup reconciliation can reload this monitor after a native probe write
-  // committed but before its reply arrived. Drain that exact prompt-free call
-  // within its existing RPC budget; cleanup owns it and reload never replays it.
-  const probeOptions = command => ({ location, signal: AbortSignal.timeout(Math.min(15000, command.timeoutMs ?? 15000)) })
   let statisticsFrames = false
-  const save = (painted = false) => {
+  const sample = painted => {
     record.route = JSON.parse(JSON.stringify(ctx.ui.router.current()))
     if (fixture.routeWait || fixture.locationTab) record.tabs = ctx.ui.tabs.list().map(tab => ({ sessionID: tab.sessionID, active: tab.active }))
     // The host's current location follows the focused conversation once synced.
     if (fixture.locationTab) record.hostLocation = (ctx.location ?? ctx.data.location.default()).directory
     record.mouse = ctx.renderer.useMouse
     record.mode = ctx.keymap.mode.current()
-    record.controlSequence = memory.sequence
     record.choices = {}
     record.metadata = {}
     record.rejectEditing = false
@@ -155,8 +143,6 @@ async function monitorSetup(ctx) {
     record.terminal = { width: ctx.renderer.width, height: ctx.renderer.height }
     const sidebar = ctx.keymap.commands().find(item => item.id === "session.sidebar.toggle")
     record.sidebarCommand = sidebar && { id: sidebar.id, title: sidebar.title }
-    update(draft => { draft.record = JSON.parse(JSON.stringify(record)) })
-    return publisher.publish(record)
   }
   // Read genuine native frames only. Never request, suppress or synthesize paint.
   const frame = () => {
@@ -164,26 +150,15 @@ async function monitorSetup(ctx) {
       mode: ctx.keymap.mode.current(), route: JSON.parse(JSON.stringify(ctx.ui.router.current())) }
     void save(true)
   }
-  ctx.renderer.on(CliRenderEvents.FRAME, frame)
-  const off = ctx.data.listen(({ details }) => {
+  const event = details => {
     if (details.type === "server.connected") (record.connections ??= []).push({ id: details.id })
-    if (details.type === "session.created") record.connectionBirths.push(JSON.parse(JSON.stringify(details)))
-    if (details.type === "session.deleted") record.connectionDeletes.push(JSON.parse(JSON.stringify(details)))
-    if (details.type === "permission.asked") record.asked.push(details.data)
-    if (details.type === "permission.replied") record.replied.push(details.data)
     if (details.type === "session.step.failed" && details.data.error.type === "aborted") record.interrupted.push(details.data)
-    void save()
-  })
-  const loop = (async () => {
-    while (!abort.signal.aborted) {
-      const command = await readObservation(fixture.control, { optional: true })
-      abort.signal.throwIfAborted()
-      if (command && command.sequence > memory.sequence) {
-        const sequence = command.sequence
-         const readonly = ["status", "pending", "inspect", "message", "runtime-ready", "project-metadata"].includes(command.type)
-          || (command.type === "keymap" && !command.dispatch)
-        if (!readonly) update(draft => { draft.sequence = sequence })
-        record.control = { sequence, type: command.type, state: "started" }
+  }
+  return {
+    sample, event,
+    listen() { ctx.renderer.on(CliRenderEvents.FRAME, frame) },
+    dispose() { unregisterDashboard(); ctx.renderer.off(CliRenderEvents.FRAME, frame) },
+    async run(command) {
         let value
         if (command.type === "status") {
           value = { plugins: await ctx.client.plugin.list({ location }, options()) }
@@ -200,12 +175,7 @@ async function monitorSetup(ctx) {
            const worktrees = await ctx.client.worktree.list({ projectID: session.projectID }, options())
            value = { discovered, session, projects, worktrees }
          }
-         else if (command.type === "connection-probe") {
-          value = await ctx.client.session.create({ title: "Review connection probe", location,
-            model: { providerID: "fixture", id: "fixture" } }, probeOptions(command))
-        } else if (command.type === "remove-probe") {
-          await ctx.client.session.remove({ sessionID: command.sessionID }, probeOptions(command))
-        } else if (command.type === "statistics-frames") {
+        else if (command.type === "statistics-frames") {
           statisticsFrames = command.enabled
           if (statisticsFrames) record.statisticsFrames = []
           value = record.statisticsFrames
@@ -279,21 +249,8 @@ async function monitorSetup(ctx) {
          }
          else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
         else throw Error("Unknown V2 review fixture control: " + command.type)
-        record.replies[sequence] = { value: value ?? null }
-        update(draft => { draft.sequence = sequence })
-        record.control = { sequence, type: command.type, state: "settled" }
-         await save(); await publisher.flush()
-       }
-       // Observe native keyboard modal transitions as well as server events.
-       await save()
-       await sleep(40, undefined, { signal: abort.signal })
-    }
-  })().catch(error => { if (!abort.signal.aborted) { record.errors.push(error instanceof Error ? String(error.stack) : JSON.stringify(error)); void save() } })
-  await save(); await publisher.flush()
-  return async () => {
-    off(); unregisterDashboard(); ctx.renderer.off(CliRenderEvents.FRAME, frame); abort.abort(); await loop
-    record.cleaned = true
-    await save(); await publisher.flush(); await publisher.close()
+        return value
+    },
   }
 }
 
@@ -1549,14 +1506,11 @@ try {
     : archived("tui")))
   await Promise.all([observer, monitor].map(directory => mkdir(directory)))
   const helpers = await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
-  const prelude = helpers + '\nimport assert from "node:assert/strict"\n'
-    + 'import {setTimeout as sleep} from "node:timers/promises"\nconst fixture=' + JSON.stringify(fixture) + "\n"
   await publish(path.join(observer, "package.json"), { name: "v2-review-title-observer", type: "module", exports: { ".": "./index.mjs" } })
   await writeFile(path.join(observer, "index.mjs"), helpers + '\nconst fixture=' + JSON.stringify({ ...fixture, longSession,
     warmup: path.join(artifacts, "warmup.json") }) + '\n' + serverSetup + '\nexport default {id:"fixture.review.title",setup:serverSetup}\n')
   await publish(path.join(monitor, "package.json"), { name: "v2-review-independent-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
-  await writeFile(path.join(monitor, "tui.mjs"), prelude + monitorSetup
-    + '\nexport default {id:"fixture.review.monitor",setup:monitorSetup}\n')
+  await writeFile(path.join(monitor, "tui.mjs"), monitorSource("review", fixture, reviewMonitor))
   for (const file of [path.join(observer, "index.mjs"), path.join(monitor, "tui.mjs"), path.join(reviewer, "tui.mjs")])
     execFileSync(process.execPath, ["--check", file], { env, timeout: 10000 })
   const mcpFile = path.join(temp, "registered-tool.mjs")

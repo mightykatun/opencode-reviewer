@@ -18,73 +18,46 @@ import { reviewerRpc } from "./smoke-v2-headless-support.mjs"
 import { permissionReadBarrier } from "./smoke-permission-read.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
 import { terminalDriver } from "./smoke-driver.mjs"
+import { monitorSource } from "./smoke-monitor.mjs"
 
-async function monitorSetup(ctx) {
-  const publisher = observationPublisher(fixture.monitor), abort = new AbortController()
-  const [memory, update] = ctx.storage.memory("worktree-monitor", { initial: { sequence: 0,
-    record: { connectionBirths: [], connectionDeletes: [], moves: [], asked: [], replied: [], replies: {}, errors: [] } } })
-  const record = JSON.parse(JSON.stringify(memory.record)), location = { directory: fixture.project }
-  const options = (at = location) => ({ location: at, signal: AbortSignal.timeout(15000) })
-  const save = () => {
-    record.route = JSON.parse(JSON.stringify(ctx.ui.router.current()))
-    update(draft => { draft.record = JSON.parse(JSON.stringify(record)) })
-    return publisher.publish(record)
-  }
-  const off = ctx.data.listen(({ details }) => {
-    if (details.type === "session.created") record.connectionBirths.push(details)
-    if (details.type === "session.deleted") record.connectionDeletes.push(details)
-    if (details.type === "session.moved") record.moves.push(details.data)
-    if (details.type === "permission.asked") record.asked.push({ ...details.data, location: details.location })
-    if (details.type === "permission.replied") record.replied.push(details.data)
-    void save()
-  })
-  const loop = (async () => {
-    while (!abort.signal.aborted) {
-      const command = await readObservation(fixture.control, { optional: true })
-      abort.signal.throwIfAborted()
-      if (command && command.sequence > memory.sequence) {
-        update(draft => { draft.sequence = command.sequence })
-        let value
-        if (command.type === "connection-probe" || command.type === "start") {
-          value = await ctx.client.session.create({ title: "Worktree fixture", location,
-            model: { providerID: "fixture", id: "fixture" } }, options())
-          if (command.type === "start") {
-            ctx.ui.router.navigate({ type: "session", sessionID: value.id })
-            await ctx.client.session.prompt({ sessionID: value.id, text: fixture.rootPrompt }, options())
-          }
-        } else if (command.type === "remove-probe") await ctx.client.session.remove({ sessionID: command.sessionID }, options())
-        else if (command.type === "ready") value = ctx.keymap.commands().some(item => item.id === "reviewer.disable")
-        else if (command.type === "child") {
-          value = await ctx.client.session.create({ title: "Worktree subagent", parentID: command.sessionID, location,
-            model: { providerID: "fixture", id: "fixture" } }, options())
-        } else if (command.type === "worktree") {
-          // Native worktree creation, exactly what an agent's worktree tool does.
-          const session = await ctx.client.session.get({ sessionID: command.sessionID }, options())
-          value = await ctx.client.worktree.create({ projectID: session.projectID, name: "fixture-subagent" }, options())
-        } else if (command.type === "move") {
-          await ctx.client.session.move({ sessionID: command.sessionID, directory: command.directory }, options())
-        } else if (command.type === "family") {
-          await ctx.data.session.sync(command.sessionID)
-          const root = ctx.data.session.root(command.sessionID)
-          value = { session: ctx.data.session.get(command.sessionID), root, family: ctx.data.session.family(root) }
-        } else if (command.type === "prompt") {
-          await ctx.client.session.prompt({ sessionID: command.sessionID, text: command.text }, options())
-        } else if (command.type === "pending") {
-          value = await ctx.client.permission.list({ sessionID: command.sessionID }, options(command.location ?? location))
-        } else if (command.type === "evict-worktree") {
-          await ctx.client.debug.location.evict({ location: { directory: command.directory } }, options())
-        } else if (command.type === "child-queue") {
-          ctx.data.session.permission.invalidate(command.sessionID)
-          try { await ctx.data.session.permission.sync(command.sessionID); value = "readable" }
-          catch { value = "unreadable" }
-        } else throw Error("Unknown worktree control")
-        record.replies[command.sequence] = { value: value ?? null }
+function worktreeMonitor(ctx, { record, location, options }) {
+  return {
+    sample() { record.route = JSON.parse(JSON.stringify(ctx.ui.router.current())) },
+    event(details) { if (details.type === "session.moved") record.moves.push(details.data) },
+    async run(command) {
+      if (command.type === "start") {
+        const session = await ctx.client.session.create({ title: "Worktree fixture", location,
+          model: { providerID: "fixture", id: "fixture" } }, options())
+        ctx.ui.router.navigate({ type: "session", sessionID: session.id })
+        await ctx.client.session.prompt({ sessionID: session.id, text: fixture.rootPrompt }, options())
+        return session
       }
-      await save(); await publisher.flush()
-      await sleep(40, undefined, { signal: abort.signal })
-    }
-  })().catch(error => { if (!abort.signal.aborted) { record.errors.push(String(error.stack)); void save() } })
-  return async () => { abort.abort(); off(); await loop; await save(); await publisher.close() }
+      if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.disable")
+      if (command.type === "child") return ctx.client.session.create({ title: "Worktree subagent", parentID: command.sessionID, location,
+        model: { providerID: "fixture", id: "fixture" } }, options())
+      if (command.type === "worktree") {
+        const session = await ctx.client.session.get({ sessionID: command.sessionID }, options())
+        return ctx.client.worktree.create({ projectID: session.projectID, name: "fixture-subagent" }, options())
+      }
+      if (command.type === "move") {
+        await ctx.client.session.move({ sessionID: command.sessionID, directory: command.directory }, options())
+      } else if (command.type === "family") {
+        await ctx.data.session.sync(command.sessionID)
+        const root = ctx.data.session.root(command.sessionID)
+        return { session: ctx.data.session.get(command.sessionID), root, family: ctx.data.session.family(root) }
+      } else if (command.type === "prompt") {
+        await ctx.client.session.prompt({ sessionID: command.sessionID, text: command.text }, options())
+      } else if (command.type === "pending") {
+        return ctx.client.permission.list({ sessionID: command.sessionID }, options(command.location ?? location))
+      } else if (command.type === "evict-worktree") {
+        await ctx.client.debug.location.evict({ location: { directory: command.directory } }, options())
+      } else if (command.type === "child-queue") {
+        ctx.data.session.permission.invalidate(command.sessionID)
+        try { await ctx.data.session.permission.sync(command.sessionID); return "readable" }
+        catch { return "unreadable" }
+      } else throw Error("Unknown worktree control")
+    },
+  }
 }
 
 async function reviewerSetup(ctx) {
@@ -171,7 +144,7 @@ try {
   for (const directory of [monitor, reviewer, title]) await mkdir(directory)
   const bundle = pathToFileURL(path.join(root, "dist/tui.js")).href
   await publish(path.join(monitor, "package.json"), { name: "worktree-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
-  await writeFile(path.join(monitor, "tui.mjs"), prelude + monitorSetup + '\nexport default {id:"fixture.worktree.monitor",setup:monitorSetup}\n')
+  await writeFile(path.join(monitor, "tui.mjs"), monitorSource("worktree", fixture, worktreeMonitor))
   await publish(path.join(reviewer, "package.json"), { name: "worktree-production", type: "module", exports: { ".": "./index.mjs", "./tui": "./tui.mjs" } })
   const serverFile = path.join(root, "dist/server.js")
   await writeFile(path.join(reviewer, "index.mjs"), barrier ? barrier.serverSource(serverFile)

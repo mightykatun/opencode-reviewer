@@ -15,6 +15,7 @@ import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
 import { installedDriver } from "./smoke-driver.mjs"
+import { monitorSource } from "./smoke-monitor.mjs"
 
 // Read-only public native cache observations, shared by the two independent
 // observers. No cache writes, synthetic events, forms, controllers or FRAMEs.
@@ -34,54 +35,24 @@ async function titleSetup(ctx) {
   return () => registration.dispose()
 }
 
-async function monitorSetup(ctx) {
-  const publisher = observationPublisher(fixture.monitor), abort = new AbortController()
-  // CLI config activation can reload every plugin. Preserve actual observations
-  // and the consumed control boundary so reload cannot replay create/remove.
-  const [memory, update] = ctx.storage.memory("notification-monitor", { initial: { sequence: 0,
-    record: { ready: true, version: ctx.app.version, connections: [], connectionBirths: [], connectionDeletes: [], events: [], replies: {}, manual: [], errors: [], cleaned: false } } })
-  const record = JSON.parse(JSON.stringify(memory.record))
-  record.cleaned = false
-  const location = { directory: fixture.project }
-  const options = () => ({ location, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]) })
-  // Keep the exact prompt-free native write owned through startup reload. An
-  // aborted HTTP reply cannot safely be replayed after the server committed it.
-  const probeOptions = command => ({ location, signal: AbortSignal.timeout(Math.min(15000, command.timeoutMs ?? 15000)) })
-  const save = () => {
+function notificationMonitor(ctx, { record, location, options }) {
+  const sample = () => {
     record.route = JSON.parse(JSON.stringify(ctx.ui.router.current()))
     record.mode = ctx.keymap.mode.current()
-    record.controlSequence = memory.sequence
-    update(draft => { draft.record = JSON.parse(JSON.stringify(record)) })
-    return publisher.publish(record)
   }
-  const off = ctx.data.listen(({ details }) => {
+  const event = details => {
     if (details.type === "server.connected") record.connections.push(JSON.parse(JSON.stringify(details)))
-    if (details.type === "session.created") record.connectionBirths.push(JSON.parse(JSON.stringify(details)))
-    if (details.type === "session.deleted") record.connectionDeletes.push(JSON.parse(JSON.stringify(details)))
     if (details.type.startsWith("permission.") || details.type.startsWith("form.")
       || details.type.startsWith("session.execution.") || details.type.startsWith("session.step.")
       || details.type.startsWith("shell.") || details.type.startsWith("persistent-pty.")) {
       record.events.push(JSON.parse(JSON.stringify(details)))
     }
-    void save()
-  })
-  const loop = (async () => {
-    while (!abort.signal.aborted) {
-      const command = await readObservation(fixture.control, { optional: true })
-      abort.signal.throwIfAborted()
-      if (command && command.sequence > memory.sequence) {
-        const sequence = command.sequence
-        const readonly = ["plugins", "snapshot", "message", "form"].includes(command.type)
-        // A reloaded monitor can repeat an interrupted read, never a write.
-        if (!readonly) update(draft => { draft.sequence = sequence })
-        record.control = { sequence, type: command.type, state: "started" }
+  }
+  return {
+    sample, event,
+    async run(command) {
         let value
-        if (command.type === "connection-probe") {
-          value = await ctx.client.session.create({ title: "Notification connection probe", location,
-            model: { providerID: "fixture", id: "fixture" } }, probeOptions(command))
-        } else if (command.type === "remove-probe") {
-          await ctx.client.session.remove({ sessionID: command.sessionID }, probeOptions(command))
-        } else if (command.type === "start") {
+        if (command.type === "start") {
           value = await ctx.client.session.create({ title: "V2 notification fixture", location,
             model: { providerID: "fixture", id: "fixture" } }, options())
           await ctx.data.session.sync(value.id)
@@ -143,23 +114,9 @@ async function monitorSetup(ctx) {
           assert.equal(registered.slash.name, command.id.replace(".", "-"))
           value = { id: registered.id, title: registered.title, slash: registered.slash.name, palette: registered.palette }
           ctx.keymap.dispatch(command.id)
-        } else if (command.type === "plugins") {
-          value = await ctx.client.plugin.list({ location }, options())
         } else throw Error("Unknown notification monitor control: " + command.type)
-        record.replies[sequence] = { value: value ?? null }
-        update(draft => { draft.sequence = sequence })
-        record.control = { sequence, type: command.type, state: "settled" }
-        await save(); await publisher.flush()
-      }
-      await save()
-      await sleep(40, undefined, { signal: abort.signal })
-    }
-  })().catch(error => { if (!abort.signal.aborted) { record.errors.push(String(error.stack ?? error)); void save() } })
-  await save(); await publisher.flush()
-  return async () => {
-    off(); abort.abort(); await loop // Retain every actual client call through settlement.
-    record.cleaned = true
-    await save(); await publisher.flush(); await publisher.close()
+        return value
+    },
   }
 }
 
@@ -462,7 +419,7 @@ try {
   await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(moduleURL)}\n`
     + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
   await publish(path.join(monitor, "package.json"), { name: "v2-notification-independent-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
-  await writeFile(path.join(monitor, "tui.mjs"), prelude + monitorSetup + '\nexport default {id:"fixture.notifications.monitor",setup:monitorSetup}\n')
+  await writeFile(path.join(monitor, "tui.mjs"), monitorSource("notifications", fixture, notificationMonitor, nativeSnapshot))
   await publish(path.join(title, "package.json"), { name: "v2-notification-title-observer", type: "module", exports: { ".": "./index.mjs" } })
   await writeFile(path.join(title, "index.mjs"), titleSetup + '\nexport default {id:"fixture.notifications.title",setup:titleSetup}\n')
   for (const file of [path.join(reviewer, "tui.mjs"), path.join(monitor, "tui.mjs"), path.join(title, "index.mjs")])

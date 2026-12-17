@@ -13,14 +13,10 @@ import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
 import { terminalDriver } from "./smoke-driver.mjs"
+import { monitorSource } from "./smoke-monitor.mjs"
 
-async function monitorSetup(ctx) {
-  const publisher = observationPublisher(fixture.monitor), abort = new AbortController()
-  const [memory, update] = ctx.storage.memory("steering-monitor", { initial: { sequence: 0,
-    record: { connectionBirths: [], connectionDeletes: [], asked: [], replied: [], replies: {}, errors: [] } } })
-  const record = JSON.parse(JSON.stringify(memory.record)), location = { directory: fixture.project }
-  const options = () => ({ location, signal: AbortSignal.timeout(15000) })
-  const save = () => {
+function steeringMonitor(ctx, { record, location, options, save }) {
+  const sample = () => {
     if (fixture.cancelHeld) {
       record.route = JSON.parse(JSON.stringify(ctx.ui.router.current()))
       record.mouse = ctx.renderer.useMouse
@@ -35,52 +31,30 @@ async function monitorSetup(ctx) {
       }
       visit(ctx.renderer.root)
     }
-    update(draft => { draft.record = JSON.parse(JSON.stringify(record)) })
-    return publisher.publish(record)
   }
   const frame = () => { record.frame = ctx.renderer.frameId; void save() }
-  if (fixture.cancelHeld) ctx.renderer.on(CliRenderEvents.FRAME, frame)
-  const off = ctx.data.listen(({ details }) => {
-    if (details.type === "session.created") record.connectionBirths.push(details)
-    if (details.type === "session.deleted") record.connectionDeletes.push(details)
-    if (details.type === "permission.asked") record.asked.push(details.data)
-    if (details.type === "permission.replied") record.replied.push(details.data)
-    void save()
-  })
-  const loop = (async () => {
-    while (!abort.signal.aborted) {
-      const command = await readObservation(fixture.control, { optional: true })
-      abort.signal.throwIfAborted()
-      if (command && command.sequence > memory.sequence) {
-        update(draft => { draft.sequence = command.sequence })
-        let value
-        if (command.type === "connection-probe" || command.type === "start") {
-          value = await ctx.client.session.create({ title: "Steering fixture", location,
-            model: { providerID: "fixture", id: "fixture" } }, options())
-          if (command.type === "start") {
-            ctx.ui.router.navigate({ type: "session", sessionID: value.id })
-            await ctx.client.session.prompt({ sessionID: value.id, text: "Run the fixture command." }, options())
-          }
-        } else if (command.type === "remove-probe") await ctx.client.session.remove({ sessionID: command.sessionID }, options())
-        else if (command.type === "prompt") await ctx.client.session.prompt({ sessionID: command.sessionID, text: "Run the fixture command again." }, options())
-        else if (command.type === "ready") value = ctx.keymap.commands().some(item => item.id === "reviewer.disable")
-        else if (command.type === "pending") value = await ctx.client.permission.list({ sessionID: command.sessionID }, options())
-        else if (command.type === "history") ctx.keymap.dispatch("reviewer.history")
-        else if (command.type === "statistics") ctx.keymap.dispatch("reviewer.lifetime")
-        else if (command.type === "away") ctx.ui.router.navigate({ type: "home" })
-        else if (command.type === "navigate") ctx.ui.router.navigate({ type: "session", sessionID: command.sessionID })
-        else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
-        else throw Error("Unknown steering control")
-        record.replies[command.sequence] = { value: value ?? null }
+  return {
+    sample,
+    listen() { if (fixture.cancelHeld) ctx.renderer.on(CliRenderEvents.FRAME, frame) },
+    dispose() { if (fixture.cancelHeld) ctx.renderer.off(CliRenderEvents.FRAME, frame) },
+    async run(command) {
+      if (command.type === "start") {
+        const session = await ctx.client.session.create({ title: "Steering fixture", location,
+          model: { providerID: "fixture", id: "fixture" } }, options())
+        ctx.ui.router.navigate({ type: "session", sessionID: session.id })
+        await ctx.client.session.prompt({ sessionID: session.id, text: "Run the fixture command." }, options())
+        return session
       }
-      await save(); await publisher.flush()
-      await sleep(40, undefined, { signal: abort.signal })
-    }
-  })().catch(error => { if (!abort.signal.aborted) { record.errors.push(String(error.stack)); void save() } })
-  return async () => {
-    abort.abort(); off()
-    if (fixture.cancelHeld) ctx.renderer.off(CliRenderEvents.FRAME, frame)
-    await loop; await save(); await publisher.close()
+      if (command.type === "prompt") await ctx.client.session.prompt({ sessionID: command.sessionID, text: "Run the fixture command again." }, options())
+      else if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.disable")
+      else if (command.type === "pending") return ctx.client.permission.list({ sessionID: command.sessionID }, options())
+      else if (command.type === "history") ctx.keymap.dispatch("reviewer.history")
+      else if (command.type === "statistics") ctx.keymap.dispatch("reviewer.lifetime")
+      else if (command.type === "away") ctx.ui.router.navigate({ type: "home" })
+      else if (command.type === "navigate") ctx.ui.router.navigate({ type: "session", sessionID: command.sessionID })
+      else if (command.type === "interrupt") await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
+      else throw Error("Unknown steering control")
+    },
   }
 }
 
@@ -198,7 +172,7 @@ try {
   for (const directory of [monitor, reviewer, title]) await mkdir(directory)
   const bundle = pathToFileURL(path.join(root, "dist/tui.js")).href
   await publish(path.join(monitor, "package.json"), { name: "steering-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
-  await writeFile(path.join(monitor, "tui.mjs"), prelude + monitorSetup + '\nexport default {id:"fixture.steering.monitor",setup:monitorSetup}\n')
+  await writeFile(path.join(monitor, "tui.mjs"), monitorSource("steering", fixture, steeringMonitor, 'import {CliRenderEvents} from "@opentui/core"'))
   await publish(path.join(reviewer, "package.json"), { name: "steering-production", type: "module", exports: { ".": "./index.mjs", "./tui": "./tui.mjs" } })
   const serverBundle = JSON.stringify(pathToFileURL(path.join(root, "dist/server.js")).href)
   await writeFile(path.join(reviewer, "index.mjs"), cancelHeld ? helpers + `
