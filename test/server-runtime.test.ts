@@ -34,13 +34,13 @@ function assertWireOutput(method: "identity" | "snapshot", output: unknown) {
 }
 
 /** A fake hosting server and plugin context around one location. */
-function fakeHost(echoReplies = false) {
+function fakeHost(echoReplies = false, home = location) {
+  const location = home
   const handlers: Record<string, any> = {}
   const pending: any[] = []
   const hooks = new Map<string, (event: any) => void>()
-  const events: any[] = []
-  let wake: (() => void) | undefined
-  const push = (event: any) => { events.push(event); wake?.() }
+  const events = new EventEmitter()
+  const push = (event: unknown) => events.emit("native", event)
   const replies: any[] = []
   const sessions = new Map<string, any>([["ses_root", { id: "ses_root", location, projectID: project.id }]])
   /** Assistant messages by ID, in the public message.get shape with running tool parts. */
@@ -68,11 +68,7 @@ function fakeHost(echoReplies = false) {
     },
     session: { get: async ({ sessionID }: { sessionID: string }) => { const found = sessions.get(sessionID); if (!found) throw new Error("Session not found"); return found } },
     event: { subscribe: (options: { signal: AbortSignal }) => ({ async *[Symbol.asyncIterator]() {
-      let index = 0
-      while (!options.signal.aborted) {
-        if (index < events.length) { yield events[index++]; continue }
-        await new Promise<void>(resolve => { wake = resolve; options.signal.addEventListener("abort", () => resolve(), { once: true }) })
-      }
+      for await (const [event] of on(events, "native", options)) yield event
     } }) },
   } as unknown as Plugin.Context
   const call = { signal: new AbortController().signal, error: (type: string, message: string, data: unknown) => { throw Object.assign(new Error(message), { type, data }) } }
@@ -89,7 +85,7 @@ function fakeHost(echoReplies = false) {
   return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory }
 }
 
-async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { policy?: object; hosting?: boolean; echoReplies?: boolean; history?: ServerRuntimeDependencies["history"]; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
+async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { stateRoot?: string; policy?: object; hosting?: boolean; echoReplies?: boolean; history?: ServerRuntimeDependencies["history"]; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
   const dir = await mkdtemp(path.join(tmpdir(), "reviewer-server-runtime-"))
   chmodSync(dir, 0o700)
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -99,7 +95,7 @@ async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { 
   t.after(() => life.stop())
   let runtime!: ServerRuntime
   await life.start(async () => {
-    runtime = await setupServerRuntime(host.ctx, life, { policyFile: policy, registrationFile: path.join(dir, "service.json"), stateRoot: dir, ledger: options.ledger ? options.ledger(dir) : null, accounting: options.history ? undefined : null, history: options.history,
+    runtime = await setupServerRuntime(host.ctx, life, { policyFile: policy, registrationFile: path.join(dir, "service.json"), stateRoot: options.stateRoot ?? dir, ledger: options.ledger ? options.ledger(dir) : null, accounting: options.history ? undefined : null, history: options.history,
       hosting: { discover: async () => options.hosting === false ? undefined : { url: "http://fake", auth: undefined }, makeClient: () => host.client as never, pid: process.pid } })
   })
   return { ...host, runtime, life, policy, dir }
@@ -707,15 +703,20 @@ test("pending permissions reach the controller with per-session heads, and contr
   assert.equal(fixture.runtime.snapshot().views[0]!.head, true, "the remaining request became its session's head")
 })
 
-async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] = []) {
-  // A loopback judge: every verdict is Safe.
+async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] = [], safe = true) {
   const judge = createServer((req, res) => {
     let text = ""
     req.on("data", chunk => { text += chunk })
     req.on("end", () => {
       posts.push(JSON.parse(text).messages.at(-1).content)
+      const content = JSON.stringify({ safe, reason: "Review.", desc: "Prints text.", ...(!safe && { steering: "Ask first." }) })
+      if (JSON.parse(text).stream) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" })
+        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`)
+        return
+      }
       res.writeHead(200, { "Content-Type": "application/json" })
-      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({ safe: true, reason: "Fine.", desc: "Prints text." }) }, finish_reason: "stop" }],
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }],
         usage: { prompt_tokens: 1, completion_tokens: 1 } }))
     })
   })
@@ -730,6 +731,114 @@ function captureShell(f: ReturnType<typeof fakeHost>, request: ReturnType<typeof
   f.messages.set(messageID, { id: messageID, type: "assistant", content: [{ type: "tool", id, name: "shell", state: { status: "running", input } }] })
   f.hooks.get("execute.before")!({ sessionID: request.sessionID, messageID, id, tool: "shell", input })
 }
+
+for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibling", "unknown sibling"]) {
+  test(`managed decisions stay manual: ${mode}`, async t => {
+    const steering = mode === "steering" || mode.includes("sibling")
+    const baseURL = await safeJudge(t, [], !steering)
+    const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+    const reserve = t.mock.method(ledger, "reserve")
+    const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: { ...serverPolicy, baseURL, retrieval: false,
+      autoApproveDelaySeconds: ["normal", "expedite"].includes(mode) ? 60 : 0, autoRejectSteering: steering,
+      stream: mode === "fast", fastMode: mode === "fast" } } })
+    const request = { ...shellRequest("managed"), metadata: { required: mode === "normal" ? "unexpected" : !mode.includes("sibling") } }
+    captureShell(f, request)
+    f.pending.push(request)
+    if (mode.includes("sibling")) f.pending.push({ ...request, id: "sibling", metadata: { required: true },
+      ...(mode === "unknown sibling" && { resources: null }) })
+    f.push(birth(request.id))
+    const engine = f.runtime.engine()!
+    await until("advisory assessment", () => engine.controller.views[0]?.status === "complete")
+    await engine.refresh.refresh()
+    const view = engine.controller.views[0]!
+    assert.equal(view.assessment?.safe, !steering)
+    assert.equal(engine.controller.expeditable(request.id), false)
+    if (mode === "expedite") assert.deepEqual(await f.handlers["opencode-reviewer"].control({ sessionID: request.sessionID,
+      permissionID: request.id, attempt: view.review, action: "expedite" }), { result: "unavailable" })
+    assert.equal(reserve.mock.callCount(), 0)
+    assert.equal(ledger.read(key(request.id))?.state, "observed")
+    assert.deepEqual(f.replies, [])
+    assert.deepEqual(f.runtime.snapshot().recent, [])
+    assert.equal(view.autoApproval?.status, "failed")
+    assert.equal(view.approvalPendingConfirmed, true)
+  })
+}
+
+test("superseded policy starts no intermediate inventory while disposal drains", async t => {
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy } })
+  const first = f.runtime.engine()!
+  const hold = holdNextInventory(f)
+  void first.refresh.refresh()
+  await hold.started
+  const reads = t.mock.method(f.inventory, "read")
+  try {
+    for (const model of ["B", "C"]) {
+      await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, model } }))
+      await until("desired " + model, () => f.runtime.policy()?.server?.config.model === model && !f.runtime.engine())
+    }
+  } finally { hold.release() }
+  await until("latest engine", () => !!f.runtime.engine())
+  assert.equal(reads.mock.callCount(), 1)
+  assert.equal(f.runtime.engine()!.generation, first.generation + 2)
+  assert.deepEqual(f.replies, [])
+})
+
+test("an older verification cannot republish a displaced head or consume the new inventory", async t => {
+  const baseURL = await safeJudge(t)
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApproveDelaySeconds: 60 } } })
+  const request = shellRequest("old"), engine = f.runtime.engine()!
+  captureShell(f, request)
+  f.pending.push(request)
+  f.push(birth(request.id))
+  await until("armed", () => engine.controller.expeditable(request.id))
+  const hold = holdNextInventory(f)
+  const write = engine.controller.approveNow(request.id)
+  await hold.started
+  try {
+    f.pending.unshift(manualRequest("front"))
+    f.push(birth("front"))
+    await until("new inventory", () => engine.heads.get(request.sessionID) === "front")
+    f.inventory.read = async () => { throw Error("Later reads unavailable") }
+  } finally { hold.release() }
+  await write
+  assert.equal(engine.heads.get(request.sessionID), "front")
+  assert.ok(engine.snapshots.has("front"))
+  assert.equal(ledger.read(key(request.id))?.state, "observed")
+  assert.deepEqual(f.replies, [])
+})
+
+for (const reenable of [false, true]) test(`cross-location disable during verification fences the child, reenable ${reenable}`, async t => {
+  const root = await runtimeFixture(t)
+  const other = { directory: "/server/project/child" }
+  const host = fakeHost(true, other)
+  host.sessions.get("ses_root").location = location
+  const sessionID = "ses_child"
+  host.sessions.set(sessionID, { id: sessionID, parentID: "ses_root", projectID: project.id, location: other })
+  const baseURL = await safeJudge(t)
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const child = await runtimeFixture(t, { stateRoot: root.dir, ledger: () => ledger,
+    policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApproveDelaySeconds: 60 } } }, host)
+  const request = { ...shellRequest("remote"), sessionID }
+  captureShell(child, request)
+  child.pending.push(request)
+  child.push({ type: "permission.asked", location: other, data: request })
+  const engine = child.runtime.engine()!
+  await until("child armed", () => engine.controller.expeditable(request.id))
+  const hold = holdNextInventory(child)
+  const write = engine.controller.approveNow(request.id)
+  await hold.started
+  try {
+    for (const set of reenable ? [false, true] : [false]) {
+      const mode = await root.handlers["opencode-reviewer"].mode({ sessionID: "ses_root", set }, root.call)
+      assert.equal(mode.enabled, set)
+    }
+  } finally { hold.release() }
+  await write
+  assert.deepEqual(child.replies, [])
+  assert.equal(engine.controller.expeditable(request.id), false)
+  assert.equal(engine.controller.checkpoint().manual.get(request.id), "cancelled")
+})
 
 test("a committed Cancel for a startup inventory request resolves on disappearance without a reply", async t => {
   const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
