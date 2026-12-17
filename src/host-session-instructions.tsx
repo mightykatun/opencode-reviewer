@@ -2,12 +2,14 @@ import { createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import { CliRenderEvents, type TextareaRenderable } from "@opentui/core"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
+import type { RegisterLayer } from "./host-locations.js"
 import { HostButton } from "./host-button.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { uiText } from "./ui-text.js"
 import { withDeadline } from "./deadline.js"
 
 export interface HostSessionInstructionsOptions {
+  layer: RegisterLayer
   root(): string | undefined
   /** Effective byte limit. A getter follows the server's current limit. */
   maxBytes: number | (() => number)
@@ -34,6 +36,7 @@ interface Draft {
 
 function SessionInstructionsView(props: {
   context: Plugin.Context
+  layer: RegisterLayer
   draft: Draft
   current(): boolean
   close(): void
@@ -57,7 +60,7 @@ function SessionInstructionsView(props: {
     // This read initializes exactly one draft, never a live metadata subscription.
     untrack(() => { if (props.current()) { input?.setText(draft.initial); focus() } })
   })
-  context.keymap.layer(() => ({ priority: 110, mode: "modal", enabled: props.current, commands: [
+  props.layer(() => ({ priority: 110, mode: "modal", enabled: props.current, commands: [
     { bind: "escape", run: props.close },
     { bind: "ctrl+s", run: apply },
     { bind: "return", run: () => insert("\n") },
@@ -132,7 +135,7 @@ export function setupHostSessionInstructions(context: Plugin.Context,
     setActive(draft)
     context.ui.dialog.show(() => {
       context.ui.dialog.set({ size: "large", centered: true })
-      return <SessionInstructionsView context={context} draft={draft} current={() => current(draft)} close={close}
+      return <SessionInstructionsView context={context} layer={options.layer} draft={draft} current={() => current(draft)} close={close}
         apply={text => apply(draft, text)} dismissed={() => dismissed(draft)} />
     }, () => dismissed(draft))
     const signal = AbortSignal.any([lifecycle.signal, draft.abort.signal])
@@ -157,7 +160,7 @@ export function setupHostSessionInstructions(context: Plugin.Context,
   }
   // Discovery must survive the palette's modal mode. Keyboard dispatch receives
   // an event and falls through outside base mode; palette/slash dispatch does not.
-  context.keymap.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
+  options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
     id: "reviewer.instructions", title: uiText.commands.instructions, group: uiText.commands.category,
     palette: true, slash: { name: "reviewer-instructions" }, bind: "alt+i", run: (_input, event) => {
       if (event && context.keymap.mode.current() !== "base") return false

@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { CliRenderEvents } from "@opentui/core"
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
 import { setupViewerPrompt, viewerFront } from "./viewer-front.js"
+import { viewerCache } from "./viewer-cache.js"
 import { viewerHistory } from "./viewer-history.js"
 import type { ViewerChange, ViewerFeed, ViewerRow, ViewerSnapshot } from "./viewer-feed.js"
 import type { RequestIdentity, View } from "./controller.js"
@@ -17,7 +18,7 @@ import type { BundledSound } from "./notification-audio.js"
 import { PluginLifecycle } from "./plugin-lifecycle.js"
 import type { PluginDependencies } from "./plugin-dependencies.js"
 import { conversationRoot } from "./route-approval.js"
-import { reviewLocation, sessionAtLocation, type ReviewLocation } from "./host-locations.js"
+import { locationLayer, reviewLocation, sessionAtLocation, type ReviewLocation } from "./host-locations.js"
 import { uiText } from "./ui-text.js"
 
 export interface ViewerLocation {
@@ -26,8 +27,9 @@ export interface ViewerLocation {
 }
 export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dependencies: PluginDependencies,
   home: ViewerLocation, lookup: (location: ReviewLocation) => ViewerLocation | undefined,
-  prompt = setupViewerPrompt(ctx, life), previousNotifications?: HostNotificationCheckpoint) {
+  prompt = setupViewerPrompt(ctx, life), previousNotifications?: HostNotificationCheckpoint, cache = viewerCache(ctx)) {
   const { location, rpc } = home.feed
+  const layer = locationLayer(ctx, location, life.signal)
   const options = { location, signal: life.signal }
   const session = (id: string) => ctx.data.session.get(id)
   const rootRoute = () => {
@@ -38,9 +40,9 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
   const available = () => !life.signal.aborted && !!home.snapshot()
   const { sidebar, geometry } = setupHostSidebar(ctx, life, rootRoute, id => sessionAtLocation(ctx, id, location))
   const history = viewerHistory(home.feed, available)
-  const records = setupHostHistory(ctx, life, { rootRoute, available, reader: history.reader, historyProbe: dependencies.historyProbe,
+  const records = setupHostHistory(ctx, life, { layer, rootRoute, available, reader: history.reader, historyProbe: dependencies.historyProbe,
     sidebarOwner: sidebar, sidebarGeometry: geometry })
-  const front = viewerFront(ctx, rootRoute, life, prompt)
+  const front = viewerFront(ctx, rootRoute, life, prompt, cache)
   const owner = (sessionID: string) => {
     const location = reviewLocation(session(sessionID)?.location)
     return location && lookup(location)
@@ -91,9 +93,9 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
       .then(value => { if ((value as { result: string }).result === "unavailable") failed() }, failed)
       .finally(() => { void feed.refresh() })
   }
-  setupHostModeCommands(ctx, available, (sessionID, set) => rpc.mode({ sessionID, set }, options))
+  setupHostModeCommands(ctx, layer, available, (sessionID, set) => rpc.mode({ sessionID, set }, options))
   let instructionLimit = 131072
-  setupHostSessionInstructions(ctx, life, { root: () => available() ? rootRoute() : undefined, maxBytes: () => instructionLimit,
+  setupHostSessionInstructions(ctx, life, { layer, root: () => available() ? rootRoute() : undefined, maxBytes: () => instructionLimit,
     read: async (sessionID, signal) => {
       const result = await rpc.instructions({ sessionID }, { location, signal }) as { root: string
         text: string; limit?: number }
@@ -190,7 +192,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
             automation: sessionID => owner(sessionID)?.snapshot()?.automation,
             sound: customSounds === true ? async (kind, signal, format) =>
               await rpc.sound({ kind, format }, { location, signal }) as BundledSound | null : undefined }, desktop, {
-            location, checkpoint, openHistory, nativeQueue: front.nativeQueue,
+            location, cache, checkpoint, openHistory, nativeQueue: front.nativeQueue,
             project: request => {
               const row = find(request.sessionID, request.id)
               if (row) return { ...row.view, request }

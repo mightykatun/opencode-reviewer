@@ -38,6 +38,8 @@ export interface HostNotificationCheckpoint {
 }
 
 export interface HostNotificationOptions {
+  client: Plugin.Context["client"]
+  location: LocationRef
   resolveRoot: AncestryReader
   /** The mounted root's pinned prompt, or the first request on opening another root. */
   nativeQueue(root: string): HostQueueSnapshot
@@ -93,14 +95,14 @@ export class HostNotifications {
   constructor(private context: Plugin.Context, state: ViewerNotifications, private options: HostNotificationOptions) {
     const config = state.notificationConfig
     this.clock = options.clock ?? notificationClock
-    this.location = context.location ?? context.data.location.default()
+    this.location = options.location
     const click: NotificationClick = (sessionID, target) => this.beginClick(sessionID, target).commit()
     click.begin = (sessionID, target) => this.beginClick(sessionID, target)
     const backend = state.dependencies.notifications?.(click, config)
       ?? new LinuxNotifications(config, click, state.dependencies.notificationProcesses?.(), undefined, undefined, state.sound, state.dependencies.notificationMixer)
     this.policy = new NotificationPolicy<RequestIdentity>(config, state.automation, backend, this.clock)
     const previous = options.checkpoint
-    if (previous?.client === context.client && atLocation(previous.location, this.location)) {
+    if (previous?.client === options.client && atLocation(previous.location, this.location)) {
       const copy = (values: ReadonlyMap<string, Birth>) => new Map([...values].map(([id, birth]) => [id, {
         sessionID: birth.sessionID, received: birth.received, root: birth.root, announced: [...(birth.announced ?? [])],
       }]))
@@ -296,7 +298,7 @@ export class HostNotifications {
       && JSON.stringify(this.familyLocations(family)) === JSON.stringify(locations)
     let worker: Promise<boolean> | undefined
     const read = withDeadline(AbortSignal.any([this.abort.signal, this.options.signal]), 5000, signal => {
-      worker = hostBackgroundIdle(this.context.client, locations, family, signal)
+      worker = hostBackgroundIdle(this.options.client, locations, family, signal)
       return worker
     }).then(idle => this.guard(() => {
       if (!idle || !current() || this.executions.get(root) !== execution || execution.done
@@ -539,7 +541,7 @@ export class HostNotifications {
       sessionID: birth.sessionID, received: birth.received, root: birth.target?.root ?? birth.root,
       announced: birth.target ? this.policy.announced(kind, id) : birth.announced,
     }]))
-    return { client: this.context.client, location: { ...this.location }, sequence: this.sequence,
+    return { client: this.options.client, location: { ...this.location }, sequence: this.sequence,
       roots: new Map(this.roots), visits: new Map(this.visits), permissions: births("permission", this.permissions),
       forms: births("question", this.forms), closed: new Set(this.closed), deleted: new Set(this.deletedSessions) }
   }

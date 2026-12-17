@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createSignal, Show, untrack } from "solid-js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
+import type { RegisterLayer } from "./host-locations.js"
 import type { HostPanelBounds, HostSidebarAnchor } from "./host-review-panel.js"
 import { HistoryController, type HistoryViewState } from "./history-controller.js"
 import { StatisticsController, type StatisticsState } from "./statistics-controller.js"
@@ -11,6 +12,7 @@ import type { HistoryRenderProbe } from "./embedding-types.js"
 import { uiText } from "./ui-text.js"
 
 export interface HostHistoryRuntimeOptions {
+  layer: RegisterLayer
   rootRoute(): string | undefined
   sidebarOwner(): HostSidebarAnchor | undefined
   sidebarGeometry(): HostPanelBounds | undefined
@@ -29,14 +31,14 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
     open: false, view: "lifetime", unavailable: false, ancestry: "none",
   })
   const statistics = new StatisticsController(options.reader, setStatisticsState)
-  const statisticsUI = setupHostStatistics(context, statistics, statisticsState, connected)
+  const statisticsUI = setupHostStatistics(context, options.layer, statistics, statisticsState, connected)
   lifecycle.addCleanup(() => {
     statisticsUI.close()
     statistics.dispose()
     browser.dispose()
   })
   const selected = () => connected() ? options.rootRoute() : undefined
-  context.keymap.layer(() => ({ mode: "global", commands: [{
+  options.layer(() => ({ mode: "global", commands: [{
     id: "reviewer.history", title: uiText.commands.history, group: uiText.commands.category,
     slash: { name: "reviewer-history" }, enabled: () => !!selected(),
     run: () => {
@@ -44,7 +46,7 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
       if (session) browser.open(session)
     },
   }] }))
-  context.keymap.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
+  options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
     id: "reviewer.history.toggle", title: uiText.commands.history, group: uiText.commands.category,
     bind: "alt+h", palette: true,
     run: (_input, event) => {
@@ -62,7 +64,7 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
       untrack(() => browser.route(session))
     })
     return <Show when={state().open && selected()} keyed>{session =>
-      <HostHistoryView context={context} controller={browser} state={state} session={session}
+      <HostHistoryView context={context} layer={options.layer} controller={browser} state={state} session={session}
         rootSession={selected} sidebarOwner={options.sidebarOwner} sidebarGeometry={options.sidebarGeometry}
         input={historyInput} />
     }</Show>

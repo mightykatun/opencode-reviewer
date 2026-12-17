@@ -12,6 +12,8 @@ import { NativePrompt } from "../src/host-queue.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { PendingRefresh } from "../src/pending-refresh.js"
 import { parseNotificationConfig } from "../src/notification-config.js"
+import { viewerCache } from "../src/viewer-cache.js"
+import { monotonicTimers } from "./reviewer-clock.js"
 
 const location = { directory: "/server/project", workspaceID: "workspace" }
 const permission = (id: string, sessionID = "root"): PermissionRequest => ({ id, sessionID,
@@ -25,6 +27,33 @@ function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(yes => { resolve = yes })
   return { promise, resolve }
+}
+
+// A completed key suppresses loads. Invalidating active work queues one fresh
+// load behind it, and callers joining that queued load share its promise.
+function cachedLoads(load: (id: string) => Promise<void>) {
+  const done = new Set<string>(), pending = new Map<string, Promise<void>>(), dirty = new Set<string>()
+  const running = new Set<string>()
+  return {
+    invalidate(id: string) {
+      done.delete(id)
+      if (running.has(id)) dirty.add(id)
+    },
+    sync(id: string): Promise<void> {
+      if (done.has(id)) return Promise.resolve()
+      const previous = pending.get(id)
+      if (previous && !dirty.delete(id)) return previous
+      running.delete(id)
+      const start = () => { running.add(id); return load(id) }
+      const work = (previous ? previous.then(start, start) : start()).then(() => {
+        if (pending.get(id) === work && !dirty.has(id)) done.add(id)
+      }).finally(() => {
+        if (pending.get(id) === work) { running.delete(id); pending.delete(id); dirty.delete(id) }
+      })
+      pending.set(id, work)
+      return work
+    },
+  }
 }
 
 function contextFixture(unavailable: "configuration" | "companion" = "configuration", initial: PermissionRequest[] = [],
@@ -46,11 +75,26 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
   let listener: ((event: { details: OpenCodeEvent }) => void) | undefined
   let native: ((event: OpenCodeEvent) => void) | undefined
   let current = "root", serial = 0, backendDisposed = 0
-  const hooks = { sync: async (_id: string) => {}, form: async (_id: string) => {}, ancestry: (async (id: string) => {
+  const hooks = { sync: async (_id: string) => {}, form: async (_id: string) => {}, permission: async (_id: string) => {}, ancestry: (async (id: string) => {
     const value = sessions.get(id)
     if (!value) throw Error("Ancestry unavailable")
     return value.parentID ? "root" : id
   }) as AncestryReader }
+  const cachedPermissions = new Map<string, PermissionRequest[] | undefined>(), cachedForms = new Map<string, FormInfo[] | undefined>()
+  const metadata = cachedLoads(async id => { syncs.push(`session:${id}`); await hooks.sync(id) })
+  const queues = cachedLoads(async id => {
+    syncs.push(`permission:${id}`)
+    const values = permissions.has(id) ? permissions.get(id) : []
+    await hooks.permission(id)
+    cachedPermissions.set(id, values)
+  })
+  const questions = cachedLoads(async id => {
+    syncs.push(`form:${id}`)
+    const values = forms.has(id) ? forms.get(id) : []
+    await hooks.form(id)
+    cachedForms.set(id, values)
+  })
+  const scopeFor = (id: string) => id === "global" ? location : undefined
   const ctx = {
     location,
     client: { event: { async *subscribe({ signal }: { signal: AbortSignal }) {
@@ -68,19 +112,15 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
         list: () => [...sessions.values()], get: (id: string) => sessions.get(id),
         family: (root: string) => root === "root" ? ["deep", "child", ...family] : [],
         status: (id: string) => background.active.has(id) ? "running" : "idle",
-        sync: async (id: string) => { syncs.push(`session:${id}`); await hooks.sync(id) },
+        ...metadata,
         permission: {
-          list: (id: string) => permissions.has(id) ? permissions.get(id) : [],
-          invalidate: (id: string) => { syncs.push(`invalidate:${id}`) },
-          sync: async (id: string) => { syncs.push(`permission:${id}`) },
+          ...queues,
+          list: (id: string) => cachedPermissions.get(id),
         },
         form: {
-          list: (id: string) => forms.has(id) ? forms.get(id) : [],
-          sync: async (id: string, scope?: typeof location) => {
-            if (id === "global") assert.deepEqual(scope, location)
-            syncs.push(`form:${id}`)
-            await hooks.form(id)
-          },
+          list: (id: string, scope?: typeof location) => { assert.deepEqual(scope, scopeFor(id)); return cachedForms.get(id) },
+          invalidate: (id: string, scope?: typeof location) => { assert.deepEqual(scope, scopeFor(id)); questions.invalidate(id) },
+          sync: (id: string, scope?: typeof location) => { assert.deepEqual(scope, scopeFor(id)); return questions.sync(id) },
         },
       },
     },
@@ -96,7 +136,7 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
     }) } }
   const prompt = new NativePrompt({ session: id => ctx.data.session.get(id), family: id => ctx.data.session.family(id),
     permissions: id => ctx.data.session.permission.list(id) }, () => current)
-  const records = { location, nativeQueue: (root: string) => prompt.front(root), root: (id: string, signal: AbortSignal) => hooks.ancestry(id, signal),
+  const records = { location, cache: viewerCache(ctx), nativeQueue: (root: string) => prompt.front(root), root: (id: string, signal: AbortSignal) => hooks.ancestry(id, signal),
     project: (request: HostRequest) => ({ request, status: unavailable === "configuration" ? "unavailable" as const : "suspended" as const }) }
   let runtime: NonNullable<ReturnType<typeof setupHostNotificationOnly>>
   const compose = (pluginState: ViewerNotifications) => {
@@ -121,7 +161,7 @@ function contextFixture(unavailable: "configuration" | "companion" = "configurat
     emit("form.replied", { id: value.id, sessionID: value.sessionID, answer: {} })
   }
   const flush = async () => { await tick(); await runtime.refresh.refresh(); await tick() }
-  return { life, compose, state, ctx, sessions, family, permissions, forms, background, banners, signals, syncs, unexpected, hooks,
+  return { life, compose, state, ctx, cache: records.cache, sessions, family, permissions, forms, background, banners, signals, syncs, unexpected, hooks,
     emit, ask, reply, formReply, flush, listening: () => !!listener, backendDisposed: () => backendDisposed,
     route: (id: string) => { current = id; runtime.visit(id) } }
 }
@@ -131,6 +171,110 @@ function fixture(unavailable: "configuration" | "companion" = "configuration", i
   const f = contextFixture(unavailable, initial, notificationOptions)
   return { ...f, runtime: f.compose(f.state) }
 }
+
+test("a missed form settlement stops reminders and unblocks an observed execution end", async t => {
+  const clock = monotonicTimers(t, true)
+  const f = fixture("configuration", [], { staleReminderSeconds: 3 })
+  t.after(() => f.life.stop())
+  await f.flush()
+  f.emit("session.execution.started", { sessionID: "root" })
+  const question = form("lost-reply", "deep")
+  f.forms.set("deep", [question])
+  f.emit("form.created", { form: question })
+  await f.flush()
+  f.emit("session.execution.succeeded", { sessionID: "root" })
+  await f.flush()
+  assert.deepEqual(f.banners.map(m => m.title), ["Agent has a question"])
+  f.forms.set("deep", [])
+  f.syncs.length = 0
+  await f.ctx.data.session.form.sync("deep")
+  assert.deepEqual(f.syncs, [], "sync alone leaves the completed key untouched")
+  assert.deepEqual(f.ctx.data.session.form.list("deep"), [question])
+  clock.tick(2000)
+  await tick()
+  assert.deepEqual(f.ctx.data.session.form.list("deep"), [])
+  assert.equal(f.syncs.filter(value => value === "form:deep").length, 1)
+  assert.equal(f.signals[0]!.aborted, true)
+  clock.tick(4000)
+  await tick()
+  assert.deepEqual(f.banners.map(m => m.title), ["Agent has a question", "Session ended"])
+})
+
+test("matching permission observers share one load and native changes fence its result", async t => {
+  const f = contextFixture(), held = deferred<void>()
+  t.after(async () => { held.resolve(); await f.life.stop() })
+  const a = permission("A"), b = permission("B")
+  f.permissions.set("root", [a])
+  f.hooks.permission = () => held.promise
+  const old = f.cache.permissions("root")
+  assert.equal(f.cache.permissions("root"), old)
+  f.permissions.set("root", [b, a])
+  f.cache.invalidate({ type: "permission.asked", data: b, id: "event", created: 1, location })
+  const fresh = f.cache.permissions("root")
+  assert.notEqual(fresh, old)
+  assert.equal(f.cache.permissions("root"), fresh)
+  assert.deepEqual(f.syncs, ["permission:root"], "the invalidated native load still owns its physical slot")
+  held.resolve()
+  await assert.rejects(old, /Native queues unavailable/)
+  assert.deepEqual(await fresh, [b, a], "retain public cache order")
+  assert.deepEqual(f.syncs, ["permission:root", "permission:root"])
+})
+
+test("a client swap cannot join an old permission read or transfer its notification checkpoint", async t => {
+  const f = fixture(), held = deferred<void>()
+  t.after(async () => { held.resolve(); await f.life.stop() })
+  await f.flush()
+  const previous = f.ctx.client
+  f.permissions.set("root", [permission("old")])
+  f.hooks.permission = () => held.promise
+  const old = f.cache.permissions("root")
+  Object.defineProperty(f.ctx, "client", { value: { ...previous } })
+  const cache = viewerCache(f.ctx)
+  assert.equal(f.runtime.notifications.checkpoint().client, previous)
+  f.permissions.set("root", [permission("replacement")])
+  const next = cache.permissions("root")
+  held.resolve()
+  await assert.rejects(old, /Native queues unavailable/)
+  assert.deepEqual(await next, [permission("replacement")])
+})
+
+test("retiring a notification observer leaves a shared permission load usable until settlement", async t => {
+  const f = fixture(), started = deferred<void>(), held = deferred<void>()
+  t.after(async () => { held.resolve(); await f.life.stop() })
+  await f.flush()
+  f.syncs.length = 0
+  const value = permission("shared")
+  f.permissions.set("root", [value])
+  f.hooks.permission = async () => { started.resolve(); await held.promise }
+  f.ask(value)
+  await started.promise
+  const shared = f.cache.permissions("root")
+  let settled = false
+  const disposal = f.runtime.dispose().then(() => { settled = true })
+  await tick()
+  assert.equal(settled, false)
+  held.resolve()
+  assert.deepEqual(await shared, [value])
+  await disposal
+  assert.deepEqual(f.syncs, ["permission:root"])
+  assert.deepEqual(f.banners, [])
+})
+
+test("a moved member and a replacement connection refresh completed metadata keys", async t => {
+  const f = fixture()
+  t.after(() => f.life.stop())
+  await f.flush()
+  f.syncs.length = 0
+  const moved = { ...location, directory: "/server/other" }
+  f.hooks.sync = async id => { if (id === "child") f.sessions.get(id)!.location = moved }
+  f.emit("session.moved", { sessionID: "child", location: moved, projectID: "project" })
+  await f.flush()
+  assert.deepEqual(f.sessions.get("child")?.location, moved)
+  assert.deepEqual(f.syncs.filter(value => value.startsWith("session:")), ["session:child"])
+  const replacement = viewerCache(f.ctx)
+  await replacement.sync("child")
+  assert.equal(f.syncs.filter(value => value === "session:child").length, 2)
+})
 
 test("one accepted permission epoch shares metadata across forms and services a fresh blocker after idle families", async t => {
   const f = fixture()
@@ -150,7 +294,7 @@ test("one accepted permission epoch shares metadata across forms and services a 
   t.diagnostic(JSON.stringify({ families: 41, members: permissions.length, metadata: metadata.length, forms: forms.length }))
   assert.equal(permissions.length, 43)
   assert.equal(forms.length, 43)
-  assert.equal(metadata.length, 43, "forms reuse the accepted metadata instead of syncing every member again")
+  assert.equal(metadata.length, 0, "unchanged metadata keys stay complete across permission and form refreshes")
   const fresh = permission("fresh-after-idle", "idle-39")
   f.permissions.set("idle-39", [fresh])
   f.ask(fresh)
@@ -558,6 +702,7 @@ test("full-family metadata synchronization handles a deep member listed before i
   const f = fixture(); t.after(() => f.life.stop()); await f.flush()
   const child = f.sessions.get("child")!
   f.sessions.delete("child")
+  f.ctx.data.session.invalidate("child")
   f.hooks.sync = async id => { if (id === "child") f.sessions.set("child", child) }
   const fresh = permission("fresh", "deep")
   f.permissions.set("deep", [fresh]); f.ask(fresh); await f.flush()
@@ -600,6 +745,7 @@ test("server.connected permanently shuts down the old notification generation", 
 test("shutdown owns non-cooperative native synchronization through actual settlement", async () => {
   const f = fixture(); await f.flush()
   const late = deferred<void>(), entered = deferred<void>()
+  f.ctx.data.session.invalidate("root")
   f.hooks.sync = async () => { entered.resolve(); await late.promise }
   const refresh = f.runtime.refresh.refresh(); await entered.promise
   let disposed = false
@@ -646,7 +792,7 @@ test("descendant failures and interrupted/aborted executions do not produce term
 test("notification backend setup failure does not acquire listeners, polling or UI", async t => {
   const f = fixture(); t.after(() => f.life.stop()); await f.runtime.dispose()
   f.state.dependencies.notifications = () => { throw Error("Desktop unavailable") }
-  const records = { location, nativeQueue: () => ({ state: "unknown" as const }), root: async (id: string) => id,
+  const records = { location, cache: f.cache, nativeQueue: () => ({ state: "unknown" as const }), root: async (id: string) => id,
     project: (request: HostRequest) => ({ request, status: "unavailable" as const }) }
   assert.equal(setupHostNotificationOnly(f.ctx, f.state, f.life, records), undefined)
   assert.equal(f.listening(), false)

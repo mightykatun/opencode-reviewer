@@ -54,7 +54,7 @@ export function viewerFixture(dependencies: PluginDependencies = {}) {
     location,
     get options() { throw Error("Terminal options read") },
     client: { permission: { list: async ({ sessionID }: { sessionID: string }) => pending.get(sessionID) ?? [] } },
-    data: { session: { get: (id: string) => sessions.get(id), family: () => ["child"], sync: async () => {},
+    data: { session: { get: (id: string) => sessions.get(id), family: () => ["child"], invalidate() {}, sync: async () => {},
       permission: { invalidate() {}, sync: async () => {}, list: (id: string) => native.get(id) ?? [] } },
       listen: (fn: (e: unknown) => void) => { listeners.add(fn)
         return () => { listeners.delete(fn) } } },

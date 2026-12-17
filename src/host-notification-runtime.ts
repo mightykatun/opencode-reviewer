@@ -13,6 +13,7 @@ import { conversationRoot } from "./route-approval.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { SessionAncestry, type AncestryReader } from "./session-ancestry.js"
 import { notificationEvent, notificationSession, notificationWorkEvent } from "./host-background-work.js"
+import type { ViewerCache } from "./viewer-cache.js"
 
 /** Native cache data supplies notification identity, not review provenance. */
 function request(value: PermissionRequest): HostRequest {
@@ -23,13 +24,14 @@ function request(value: PermissionRequest): HostRequest {
 /** Merge scoped reviewer views with this viewer's native queues and event births. */
 export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNotifications, life: PluginLifecycle,
   records: { location: ReviewLocation
+    cache: ViewerCache
     nativeQueue: HostNotificationOptions["nativeQueue"]
     root?: AncestryReader
     project(request: HostRequest): View<HostRequest>
     openHistory?: HostNotificationOptions["openHistory"]
     checkpoint?: HostNotificationOptions["checkpoint"]
   }) {
-  const location = records.location
+  const { location, cache } = records
   const abort = new AbortController()
   const signal = AbortSignal.any([life.signal, abort.signal])
   const reads = new TransportOwnership()
@@ -58,19 +60,16 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     const root = conversationRoot(id, session), value = root ? session(root) : undefined
     return atLocation(value ? value.location : observed, location)
   }
-  const permissions = (id: string) => {
-    return hostPermissionIdentities(id, ctx.data.session.permission.list(id))
-  }
-  const ancestry = new SessionAncestry((id, signal) => owned(ctx.client.session.get({ sessionID: id }, { signal })))
+  const ancestry = new SessionAncestry((id, signal) => owned(cache.client.session.get({ sessionID: id }, { signal })))
   const resolveRoot: AncestryReader = records.root ?? ((id, parent) => ancestry.root(id, parent))
   const notifications = setupHostNotifications(ctx, state, {
-    signal, nativeQueue: records.nativeQueue, resolveRoot, openHistory: records.openHistory, checkpoint: records.checkpoint,
+    location, client: cache.client, signal, nativeQueue: records.nativeQueue, resolveRoot, openHistory: records.openHistory, checkpoint: records.checkpoint,
   })
   // Failed/disabled desktop setup is isolated from the read-only history owner.
   if (!notifications) return
 
   const publish = (healthy: boolean | ReadonlySet<string>) => {
-    if (performance.now() - healthAt >= 5000) healthy = false
+    if (!cache.current() || performance.now() - healthAt >= 5000) healthy = false
     if (healthy === false) healthyRoots = new Set()
     else if (healthy !== true) healthyRoots = healthy
     notifications.snapshot(views, healthy, healthAt + 5000,
@@ -94,11 +93,12 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   }
   const familyReader = {
     resolveRoot: root, session, family: (id: string) => ctx.data.session.family(id),
-    sync: (id: string) => ctx.data.session.sync(id), owned,
+    sync: cache.sync, owned,
   }
   const syncForms = async (id: string, parent: AbortSignal) => {
     parent.throwIfAborted()
     const scope = id === "global" ? location : undefined
+    ctx.data.session.form.invalidate(id, scope)
     await owned(ctx.data.session.form.sync(id, scope))
     parent.throwIfAborted()
     if (!hostPermissionIdentities(id, ctx.data.session.form.list(id, scope))) throw Error("Native forms unavailable")
@@ -177,11 +177,9 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     // complete native family without a second lifetime inventory of old visits.
     const roots = await refreshNativeFamilies(notifications.trackedSessions(), familyReader, parent, async (id, root) => {
       parent.throwIfAborted()
-      ctx.data.session.permission.invalidate(id)
-      await owned(ctx.data.session.permission.sync(id))
+      if (!atLocation(session(root)?.location, location)) throw Error("Native family moved")
+      const pending = await owned(cache.permissions(id))
       parent.throwIfAborted()
-      const pending = permissions(id)
-      if (!pending) throw Error("Native queues unavailable")
       const members = families.get(root) ?? []
       members.push(id); families.set(root, members)
       for (const value of pending) {
@@ -243,6 +241,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   off = ctx.data.listen(({ details: event }) => {
     // Connection revocation belongs to the supervisor, after its checkpoint.
     if (stopped || signal.aborted || event.type === "server.connected") return
+    cache.invalidate(event)
     if (event.type === "session.deleted" || event.type === "session.moved") ancestry.deleted(event.data.sessionID)
     if (!notificationEvent(event)) return
     try {
@@ -251,7 +250,12 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
       if (id && id !== "global") {
         if (deleted.has(id)) return
         // A session event belongs to the home of its conversation, wherever it occurred.
-        if (!here(id, session(id)?.location ?? event.location)) return
+        if (!here(id, session(id)?.location ?? event.location)) {
+          if (event.type === "session.moved" || event.type === "session.deleted") {
+            revision++; invalidate(notifications.activityRoot(event)); void refresh.refresh()
+          }
+          return
+        }
       } else if (event.location && !atLocation(event.location, location)) return
       observeRoute()
       // Revoke stale native ownership before publishing births or terminal facts.

@@ -30,7 +30,7 @@ function fixture(read: (root: string, signal: AbortSignal) => Promise<string>,
       clear() { clears++; closes.at(-1)?.() },
     } },
   } as unknown as Plugin.Context
-  const ui = setupHostSessionInstructions(context, life, { root: () => root, maxBytes: 1024,
+  const ui = setupHostSessionInstructions(context, life, { layer: context.keymap.layer, root: () => root, maxBytes: 1024,
     read(id, signal) { reads.push(id); signals.push(signal); return read(id, signal) },
     write,
   })

@@ -1,6 +1,7 @@
 import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
 import { CliRenderEvents, CodeRenderable, ScrollBoxRenderable, type BoxRenderable, type MarkdownRenderable, type Renderable } from "@opentui/core"
 import type { Plugin } from "@opencode/plugin/tui"
+import type { RegisterLayer } from "./host-locations.js"
 import type { HistoryController, HistoryViewState } from "./history-controller.js"
 import { historyLayout, historyMetadata } from "./history-layout.js"
 import { hostPanelOwnsHit, type HostPanelBounds, type HostPanelNode, type HostSidebarAnchor } from "./host-review-panel.js"
@@ -96,13 +97,13 @@ export interface HostHistoryInput {
 }
 
 /** Shared production registration seam: mounted state alone never owns input. */
-export function setupHostHistoryBrowsing(context: Plugin.Context, input: () => HostHistoryProofInput,
+export function setupHostHistoryBrowsing(context: Plugin.Context, layer: RegisterLayer, input: () => HostHistoryProofInput,
   actions: { navigate(direction: "older" | "newer"): void; scroll(amount: number, page: boolean): void }) {
   const proof = new HostHistoryPresentationProof()
   const interactive = () => proof.keyboard(input())
   const navigate = (direction: "older" | "newer") => { if (interactive()) actions.navigate(direction) }
   const scroll = (amount: number, page: boolean) => { if (interactive()) actions.scroll(amount, page) }
-  context.keymap.layer(() => ({ priority: 100, mode: "base", enabled: interactive, commands: [
+  layer(() => ({ priority: 100, mode: "base", enabled: interactive, commands: [
     { bind: "left", run: () => navigate("older") }, { bind: "right", run: () => navigate("newer") },
     { bind: "up", run: () => scroll(-1, false) }, { bind: "down", run: () => scroll(1, false) },
     { bind: "pageup", run: () => scroll(-1, true) }, { bind: "pagedown", run: () => scroll(1, true) },
@@ -119,6 +120,7 @@ export function setupHostHistoryBrowsing(context: Plugin.Context, input: () => H
 }
 export interface HostHistoryViewProps {
   context: Plugin.Context
+  layer: RegisterLayer
   controller: HistoryController
   state(): HistoryViewState
   /** Stable root identity for this history mount, including exact-request opens. */
@@ -166,14 +168,14 @@ export function HostHistoryView(props: HostHistoryViewProps) {
     // Do not replace a saved offset with the collapsed loading/Markdown extent.
     if (restored) controller.recordScroll(scroll.scrollTop)
   }
-  const browsing = setupHostHistoryBrowsing(context, proofInput,
+  const browsing = setupHostHistoryBrowsing(context, props.layer, proofInput,
     { navigate: direction => controller.navigate(direction), scroll: scrollBy })
   const { interactive, navigate } = browsing
   if (props.input) { props.input.interactive = interactive; props.input.scroll = browsing.scroll }
   const close = () => { if (rootRoute() && context.keymap.mode.current() === "base") controller.close() }
   // Explicit close remains available with mouse:false; it grants no browsing
   // proof and cannot consume Escape from an unrelated native modal.
-  context.keymap.layer(() => ({ priority: 100, mode: "base", enabled: rootRoute,
+  props.layer(() => ({ priority: 100, mode: "base", enabled: rootRoute,
     commands: [{ bind: "escape", run: close }] }))
   createEffect(() => {
     if (reset === props.state().reset) return

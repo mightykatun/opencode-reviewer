@@ -1,5 +1,6 @@
 import { createSignal, For, onCleanup } from "solid-js"
 import type { Plugin } from "@opencode/plugin/tui"
+import type { RegisterLayer } from "./host-locations.js"
 import { empty, lifetimeCost, lifetimeReport, lifetimeReportParts, type LifetimeReportPart } from "./lifetime.js"
 import type { StatisticsController, StatisticsScope, StatisticsState } from "./statistics-controller.js"
 import { uiText } from "./ui-text.js"
@@ -27,6 +28,7 @@ const reportLines = lifetimeReport(empty()).split("\n").length
 
 export interface HostStatisticsViewProps {
   context: Plugin.Context
+  layer: RegisterLayer
   controller: StatisticsController
   state(): StatisticsState
   token: number
@@ -40,7 +42,7 @@ function HostStatisticsView(props: HostStatisticsViewProps) {
   const current = () => controller.current(token)
   const select = (scope: StatisticsScope) => { if (current()) controller.select(scope) }
   const close = () => { if (current()) context.ui.dialog.clear() }
-  context.keymap.layer(() => ({ priority: 110, mode: "modal", enabled: current, commands: [
+  props.layer(() => ({ priority: 110, mode: "modal", enabled: current, commands: [
     { bind: "tab", title: uiText.lifetime.switchScope, run: () => select(props.state().view === "lifetime" ? "conversation" : "lifetime") },
     { bind: "escape", title: uiText.lifetime.close, run: () => {
       if (context.renderer.getSelection()) { context.renderer.clearSelection(); return }
@@ -83,7 +85,7 @@ function HostStatisticsView(props: HostStatisticsViewProps) {
 
 /** The caller owns the statistics controller and persistence lifecycle. Call from
  * plugin setup or a stable component so native keymap cleanup follows its owner. */
-export function setupHostStatistics(context: Plugin.Context, controller: StatisticsController,
+export function setupHostStatistics(context: Plugin.Context, layer: RegisterLayer, controller: StatisticsController,
   state: () => StatisticsState, enabled: () => boolean = () => true) {
   let activeToken: number | undefined
   const open = (session?: string) => {
@@ -93,10 +95,10 @@ export function setupHostStatistics(context: Plugin.Context, controller: Statist
     activeToken = token
     context.ui.dialog.show(() => {
       context.ui.dialog.set({ size: "large", centered: true })
-      return <HostStatisticsView context={context} controller={controller} state={state} token={token} />
+      return <HostStatisticsView context={context} layer={layer} controller={controller} state={state} token={token} />
     }, () => { controller.close(token); if (activeToken === token) activeToken = undefined })
   }
-  context.keymap.layer(() => ({ mode: "global", commands: [{ id: "reviewer.lifetime", title: uiText.commands.lifetime,
+  layer(() => ({ mode: "global", commands: [{ id: "reviewer.lifetime", title: uiText.commands.lifetime,
     group: uiText.commands.category, palette: true, slash: { name: "reviewer-stats" }, enabled, run: () => {
       const route = context.ui.router.current()
       open(route.type === "session" ? route.sessionID : undefined)

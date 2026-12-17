@@ -83,10 +83,10 @@ function fixture(options: Record<string, unknown> = {}, resolveRoot: AncestryRea
     const value = queue.family.flatMap(id => permissions.get(id) ?? []).find(value => value.id === nativeOverride)
     return value ? { state: "front", family: queue.family, request: { id: value.id, sessionID: value.sessionID } } : { state: "unknown" }
   }
-  const host = new HostNotifications(context, state, { resolveRoot, nativeQueue, signal: abort.signal, clock,
+  const host = new HostNotifications(context, state, { location: context.location!, client: context.client, resolveRoot, nativeQueue, signal: abort.signal, clock,
     openHistory: (sessionID, target) => { opened.push({ sessionID, target }) } })
   const resume = (checkpoint: HostNotificationCheckpoint, current = context) => new HostNotifications(current, state,
-    { resolveRoot, nativeQueue, signal: abort.signal, clock, checkpoint })
+    { location: current.location!, client: current.client, resolveRoot, nativeQueue, signal: abort.signal, clock, checkpoint })
   function emit<T extends OpenCodeEvent["type"]>(type: T, data: EventOf<T>["data"], seq = ++serial, eventID = `event-${serial}`) {
     const sessionID = (data as { sessionID?: string }).sessionID
     const event = { type, id: eventID, created: serial, data, location: { directory: "/project" },
@@ -767,10 +767,10 @@ test("a failed public metadata observer revokes attention without throwing into 
 test("optional notification factory failures and disabled config cannot stop runtime setup", () => {
   const f = fixture()
   f.state.dependencies.notifications = () => { throw new Error("observer failure") }
-  assert.equal(setupHostNotifications(f.context, f.state, { resolveRoot: async id => id, nativeQueue: () => ({ state: "unknown" }),
+  assert.equal(setupHostNotifications(f.context, f.state, { location: f.context.location!, client: f.context.client, resolveRoot: async id => id, nativeQueue: () => ({ state: "unknown" }),
     signal: f.abort.signal }), undefined)
   f.state.notificationConfig.notify = false
-  assert.equal(setupHostNotifications(f.context, f.state, { resolveRoot: async id => id, nativeQueue: () => ({ state: "unknown" }),
+  assert.equal(setupHostNotifications(f.context, f.state, { location: f.context.location!, client: f.context.client, resolveRoot: async id => id, nativeQueue: () => ({ state: "unknown" }),
     signal: f.abort.signal }), undefined)
   void f.host.dispose()
 })

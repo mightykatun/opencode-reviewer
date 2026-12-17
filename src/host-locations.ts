@@ -103,3 +103,14 @@ export function routeAtLocation(context: Plugin.Context, location: ReviewLocatio
   const root = conversationRoot(route.sessionID, id => context.data.session.get(id))
   return sessionAtLocation(context, root ?? route.sessionID, location)
 }
+
+export type RegisterLayer = Plugin.Context["keymap"]["layer"]
+
+/** Register on the caller's Solid owner, including components in native dialogs. */
+export function locationLayer(ctx: Plugin.Context, location: ReviewLocation, signal: AbortSignal): RegisterLayer {
+  return factory => ctx.keymap.layer(() => {
+    const layer = factory()
+    return { ...layer, enabled: () => !signal.aborted && routeAtLocation(ctx, location)
+      && (typeof layer.enabled === "function" ? layer.enabled() : layer.enabled ?? true) }
+  })
+}

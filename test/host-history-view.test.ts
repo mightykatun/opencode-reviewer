@@ -135,7 +135,7 @@ function browsing(value: HostHistoryProofInput) {
   const renderer = new EventEmitter(), layers: (() => KeymapLayer)[] = []
   const navigations: string[] = [], scrolls: [number, boolean][] = []
   const context = { renderer, keymap: { layer(factory: () => KeymapLayer) { layers.push(factory) } } } as unknown as Plugin.Context
-  const owner = setupHostHistoryBrowsing(context, () => value, {
+  const owner = setupHostHistoryBrowsing(context, context.keymap.layer, () => value, {
     navigate: direction => navigations.push(direction), scroll: (amount, page) => scrolls.push([amount, page]),
   })
   const layer = layers[0]!()
@@ -314,7 +314,7 @@ test("statistics palette opens the actual selected session and stale dialog clos
   const context = { keymap: { layer(value: () => KeymapLayer) { factory = value } },
     ui: { router: { current: () => route }, dialog: { show(_render: unknown, close: () => void) { callbacks.push(close) } } },
   } as unknown as Plugin.Context
-  const tracker = setupHostStatistics(context, controller, () => state, () => enabled)
+  const tracker = setupHostStatistics(context, context.keymap.layer, controller, () => state, () => enabled)
   const command = factory!().commands![0]!
   assert.equal(command.id, "reviewer.lifetime")
   assert.equal(command.palette, true)

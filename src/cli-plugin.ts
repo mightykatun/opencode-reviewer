@@ -1,45 +1,17 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createRoot, createSignal, untrack } from "solid-js"
 import { setupHostRuntime, type ViewerLocation } from "./host-runtime.js"
-import { hostLocation, locationKey, MAX_REVIEW_LOCATIONS, reviewHomes, routeAtLocation, type ReviewLocation } from "./host-locations.js"
+import { hostLocation, locationKey, MAX_REVIEW_LOCATIONS, reviewHomes, type ReviewLocation } from "./host-locations.js"
 import type { HostNotificationCheckpoint } from "./host-notifications.js"
 import { PluginLifecycle } from "./plugin-lifecycle.js"
 import type { PluginDependencies } from "./plugin-dependencies.js"
 import { viewerFeed, type ViewerSnapshot } from "./viewer-feed.js"
 import { setupViewerPrompt } from "./viewer-front.js"
-import type { NativePrompt } from "./host-queue.js"
-
-type Layer = Parameters<Plugin.Context["keymap"]["layer"]>[0]
-
-function install(ctx: Plugin.Context, life: PluginLifecycle, dependencies: PluginDependencies, home: ViewerLocation,
-  lookup: (location: ReviewLocation) => ViewerLocation | undefined, prompt: NativePrompt, checkpoint?: HostNotificationCheckpoint) {
-  const location = home.feed.location
-  const client = ctx.client
-  const layers: Layer[] = []
-  let collecting = true
-  const keymap = new Proxy(ctx.keymap, { get: (target, key) => key !== "layer" ? Reflect.get(target, key) : (factory: Layer) => {
-    const scoped = () => {
-      const layer = factory()
-      return { ...layer, enabled: () => !life.signal.aborted && routeAtLocation(ctx, location)
-        && (typeof layer.enabled === "function" ? layer.enabled() : layer.enabled ?? true) }
-    }
-    if (collecting) layers.push(scoped)
-    else target.layer(scoped)
-  } })
-  const scoped = new Proxy(ctx, { get: (target, key) =>
-    key === "keymap" ? keymap : key === "location" ? location : key === "client" ? client : Reflect.get(target, key) })
-  const runtime = setupHostRuntime(scoped, life, dependencies, home, lookup, prompt, checkpoint)
-  collecting = false
-  life.addCleanup(ctx.ui.slot({ append: "app", render() {
-    for (const layer of layers) ctx.keymap.layer(layer)
-    return null
-  } }))
-  return runtime
-}
+import { viewerCache } from "./viewer-cache.js"
 
 export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencies: PluginDependencies) {
   type Scope = ViewerLocation & { life: PluginLifecycle
-    runtime?: ReturnType<typeof install> }
+    runtime?: ReturnType<typeof setupHostRuntime> }
   const scopes = new Map<string, Scope>()
   const prompt = setupViewerPrompt(ctx, life)
   const notifications = new Map<string, HostNotificationCheckpoint>()
@@ -49,7 +21,7 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
     membership()
     return scopes.get(locationKey(location))
   }
-  let client = ctx.client
+  let cache = viewerCache(ctx)
   const retire = (key: string, scope: Scope) => {
     scopes.delete(key)
     void scope.life.stop()
@@ -60,13 +32,13 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
   const sync = (homes = reviewHomes(ctx), reconnect = false) => {
     if (life.signal.aborted) return
     const locations = new Map(homes.flatMap(home => [home.location, ...home.members]).map(at => [locationKey(at), at]))
-    const replaced = reconnect || ctx.client !== client
-    client = ctx.client
+    const replaced = reconnect || ctx.client !== cache.client
+    if (replaced) cache = viewerCache(ctx)
     let changed = false
     for (const [key, scope] of scopes) {
       if (!replaced && locations.has(key)) continue
       const checkpoint = scope.runtime?.checkpoint()
-      if (checkpoint && checkpoint.client === client) {
+      if (checkpoint && checkpoint.client === cache.client) {
         notifications.delete(key)
         if (notifications.size >= MAX_REVIEW_LOCATIONS) notifications.delete(notifications.keys().next().value!)
         notifications.set(key, checkpoint)
@@ -78,7 +50,7 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
       if (scopes.has(key)) continue
       const child = new PluginLifecycle()
       const [snapshot, setSnapshot] = createSignal<ViewerSnapshot>()
-      const feed = viewerFeed(client, location, child, (data, change) => {
+      const feed = viewerFeed(cache.client, location, child, (data, change) => {
         const scope = scopes.get(key)
         if (!scope || scope.life !== child) return
         setSnapshot(data)
@@ -86,7 +58,10 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
       }, dependencies.observer)
       const scope: Scope = { feed, snapshot, life: child }
       scopes.set(key, scope)
-      scope.runtime = install(ctx, child, dependencies, scope, lookup, prompt, notifications.get(key))
+      scope.runtime = createRoot(dispose => {
+        child.addCleanup(dispose)
+        return setupHostRuntime(ctx, child, dependencies, scope, lookup, prompt, notifications.get(key), cache)
+      })
       notifications.delete(key)
       changed = true
     }

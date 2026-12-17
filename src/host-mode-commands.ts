@@ -1,7 +1,8 @@
 import type { Plugin } from "@opencode/plugin/tui"
+import type { RegisterLayer } from "./host-locations.js"
 import { uiText } from "./ui-text.js"
 
-export function setupHostModeCommands(context: Plugin.Context, active: () => boolean,
+export function setupHostModeCommands(context: Plugin.Context, layer: RegisterLayer, active: () => boolean,
   set: (sessionID: string, enabled: boolean) => Promise<unknown>) {
   const switchMode = async (enabled: boolean) => {
     const route = context.ui.router.current()
@@ -13,7 +14,7 @@ export function setupHostModeCommands(context: Plugin.Context, active: () => boo
       if (active()) context.ui.toast.show({ message: uiText.sessionMode.saveFailed, variant: "error" })
     }
   }
-  context.keymap.layer(() => ({ mode: "global", enabled: active, commands: [
+  layer(() => ({ mode: "global", enabled: active, commands: [
     { id: "reviewer.enable", title: uiText.commands.enable, group: uiText.commands.category, palette: true,
       slash: { name: "reviewer-enable" }, run: () => switchMode(true) },
     { id: "reviewer.disable", title: uiText.commands.disable, group: uiText.commands.category, palette: true,

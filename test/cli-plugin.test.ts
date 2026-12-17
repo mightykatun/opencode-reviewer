@@ -3,10 +3,13 @@ import { test } from "node:test"
 import { setImmediate as tick } from "node:timers/promises"
 import { EventEmitter, on } from "node:events"
 import type { Plugin } from "@opencode/plugin/tui"
+import type { KeymapLayer } from "@opencode/plugin/tui/context"
+import { getOwner, onCleanup } from "solid-js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { viewerFeed } from "../src/viewer-feed.js"
 import { setupCli } from "../src/cli-plugin.js"
 import { viewerFixture } from "./viewer-fixture.js"
+import { monotonicTimers } from "./reviewer-clock.js"
 
 test("each subscription filters location, fences old snapshots and recovers from a restarted reviewer", async t => {
   const life = new PluginLifecycle()
@@ -218,4 +221,69 @@ test("same-route reconnect replaces location subscriptions and verifies the term
   const reloaded = setupCli(ctx, next, {})
   await tick()
   assert.equal(reloaded.runtime?.selected()?.view.request.id, "R", "plugin disposal drops the pin")
+})
+
+test("tab churn and reconnect dispose each location's commands and leave one owner for the real route", async t => {
+  const clock = monotonicTimers(t, true), f = viewerFixture(), life = new PluginLifecycle()
+  t.after(() => Promise.all([life.stop(), f.life.stop()]))
+  const layers = new Set<KeymapLayer>(), slots = new Set<string>()
+  let connected!: () => void, tab = false
+  const ctx = {
+    location: f.ctx.location, renderer: f.ctx.renderer,
+    client: { ...f.ctx.client, rpc: () => ({
+      events: { async *subscribe(_name: string, { signal }: { signal: AbortSignal }) {
+        yield* on(new EventEmitter(), "changed", { signal })
+      } },
+      statistics: async () => null,
+      snapshot: async (_input: unknown, { location }: { location: unknown }) =>
+        ({ ...f.snapshot, location, nonce: "10000000-1000-4000-8000-100000000000", historyRevision: 0 }),
+    }) },
+    data: { ...f.ctx.data, on: (_name: string, cb: typeof connected) => { connected = cb; return () => {} } },
+    keymap: { ...f.ctx.keymap, layer(factory: () => KeymapLayer) {
+      assert.ok(getOwner(), "a timer or reconnect must install layers inside the location's Solid root")
+      const layer = factory()
+      layers.add(layer)
+      onCleanup(() => layers.delete(layer))
+    } },
+    ui: { ...f.ctx.ui, tabs: { enabled: () => true, list: () => tab ? [{ sessionID: "other" }] : [] },
+      slot(value: { prepend?: string; append?: string }) {
+        const id = `${value.append ?? value.prepend}:${slots.size}`
+        slots.add(id)
+        return () => slots.delete(id)
+      } },
+  } as unknown as Plugin.Context
+  setupCli(ctx, life, {})
+  const active = () => [...layers].filter(layer => typeof layer.enabled === "function" && layer.enabled())
+  const assertOwners = (count: number) => {
+    assert.equal(slots.size, count * 2, "one app and one sidebar slot per location")
+    assert.equal(layers.size, count * 5)
+    assert.deepEqual(active().flatMap(layer => layer.commands?.map(c => c.id)).sort(),
+      ["reviewer.disable", "reviewer.enable", "reviewer.history", "reviewer.history.toggle", "reviewer.instructions", "reviewer.lifetime"])
+  }
+  await tick()
+  assertOwners(1)
+  for (let i = 0; i < 3; i++) {
+    tab = true
+    clock.tick(2000)
+    await tick()
+    assertOwners(2)
+    const previous = active()
+    f.route({ type: "session", sessionID: "other" })
+    assertOwners(2)
+    assert.ok(active().every(layer => !previous.includes(layer)))
+    f.route({ type: "home" })
+    assert.ok(active().every(layer => previous.includes(layer)))
+    f.route({ type: "session", sessionID: "root" })
+    connected()
+    await tick()
+    assertOwners(2)
+    assert.ok(previous.every(layer => !layers.has(layer) && typeof layer.enabled === "function" && !layer.enabled()))
+    tab = false
+    clock.tick(2000)
+    await tick()
+    assertOwners(1)
+  }
+  await life.stop()
+  assert.equal(layers.size, 0)
+  assert.equal(slots.size, 0)
 })

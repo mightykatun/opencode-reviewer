@@ -6,6 +6,7 @@ import { PendingRefresh } from "./pending-refresh.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { conversationRoot } from "./route-approval.js"
+import type { ViewerCache } from "./viewer-cache.js"
 
 export function setupViewerPrompt(ctx: Plugin.Context, life: PluginLifecycle) {
   const prompt = new NativePrompt({
@@ -23,7 +24,7 @@ export function setupViewerPrompt(ctx: Plugin.Context, life: PluginLifecycle) {
   return prompt
 }
 
-export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undefined, life: PluginLifecycle, prompt: NativePrompt) {
+export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undefined, life: PluginLifecycle, prompt: NativePrompt, cache: ViewerCache) {
   const session = ctx.data.session
   const reader = { session: (id: string) => session.get(id), family: (id: string) => session.family(id) }
   const work = new TransportOwnership()
@@ -32,9 +33,8 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
   let revision = 0
   const verify = async (id: string, signal: AbortSignal, identities: Set<string>) => {
     signal.throwIfAborted()
-    await work.track(session.permission.sync(id))
+    const pending = hostPermissionIdentities(id, await work.track(cache.client.permission.list({ sessionID: id }, { signal })), identities)
     signal.throwIfAborted()
-    const pending = hostPermissionIdentities(id, await work.track(ctx.client.permission.list({ sessionID: id }, { signal })), identities)
     if (!pending) throw Error("Native permissions unavailable")
     const ids = new Set(pending.map(value => value.id))
     const agrees = () => {
@@ -44,8 +44,8 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
     if (!agrees()) {
       signal.throwIfAborted()
       setVerified(undefined)
-      session.permission.invalidate(id)
-      await work.track(session.permission.sync(id))
+      await work.track(cache.permissions(id))
+      signal.throwIfAborted()
       if (!agrees()) throw Error("Native permissions unavailable")
     }
     return ids
@@ -56,10 +56,10 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
   }, async signal => {
     const root = rootRoute()
     if (!root) return
+    const family = await refreshNativeFamily([root], { ...reader, resolveRoot: async () => root,
+      sync: cache.sync, owned: p => work.track(p) }, signal)
     const shown = prompt.front(root)
-    const members = shown.state === "front" ? [shown.request.sessionID]
-      : await refreshNativeFamily([root], { ...reader, resolveRoot: async () => root,
-        sync: id => session.sync(id), owned: p => work.track(p) }, signal)
+    const members = shown.state === "front" ? [shown.request.sessionID] : family
     const identities = new Set<string>(), pending = new Map<string, Set<string>>()
     for (const id of members) pending.set(id, await verify(id, signal, identities))
     const queue = prompt.front(root)
@@ -72,7 +72,8 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
     void refresh.refresh()
   }
   life.addCleanup(ctx.data.listen(({ details }) => {
-    if (details.type === "session.moved" || details.type === "session.deleted") invalidate()
+    cache.invalidate(details)
+    if (details.type === "session.moved" || details.type === "session.deleted") { setVerified(undefined); invalidate() }
     if (details.type === "permission.asked" || details.type === "permission.replied") {
       const routed = rootRoute()
       const root = conversationRoot(details.data.sessionID, reader.session)
@@ -88,7 +89,7 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
   void refresh.refresh()
   return { invalidate, nativeQueue: (root: string) => prompt.front(root), current(root: string) {
     const value = verified()
-    if (!value || value.root !== root) return
+    if (!cache.current() || !value || value.root !== root) return
     const queue = prompt.front(root)
     if (queue.state === "empty" && !value.front) return value
     if (queue.state === "front" && queue.request.id === value.front?.id && queue.request.sessionID === value.front.sessionID) return value
