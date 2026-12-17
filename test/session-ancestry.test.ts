@@ -108,6 +108,17 @@ test("ancestry cache stays bounded and deletion invalidates distance-aware recor
   assert.equal(calls, before + 2)
 })
 
+test("an eviction while extending a cached suffix retains the proven root home", async () => {
+  const ancestry = new SessionAncestry(async id => id === "child"
+    ? { id, parentID: "root", location: { directory: "/child" } }
+    : { id, location: { directory: "/home" } })
+  const parent = signal()
+  await ancestry.root("root", parent)
+  for (let i = 1; i < 4096; i++) await ancestry.root(`other-${i}`, parent)
+  assert.equal(await ancestry.root("child", parent), "root")
+  assert.deepEqual(ancestry.location("root"), { directory: "/home" })
+})
+
 function ancestryFixture(t: import("node:test").TestContext) {
   const calls: { id: string; signal: AbortSignal; value: ReturnType<typeof deferred<{ id: string; parentID?: string }>>;
     cleanup: ReturnType<typeof deferred<void>> }[] = []

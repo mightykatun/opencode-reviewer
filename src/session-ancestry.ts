@@ -20,7 +20,12 @@ export class SessionAncestry {
   private ancestryRevision = 0
   constructor(private session: (id: string, signal: AbortSignal) => Promise<Session | undefined>) {}
   private remember(visited: ReadonlySet<string>, root: string, edges: number, location?: SessionLocation) {
-    if (this.roots.size + visited.size > 4096) { this.roots.clear(); this.homes.clear() }
+    if (this.roots.size + visited.size > 4096) {
+      this.roots.clear()
+      this.homes.clear()
+      // A cached suffix may have supplied the root without visiting it again.
+      this.roots.set(root, { root, edges: 0 })
+    }
     for (const child of visited) this.roots.set(child, { root, edges: edges-- })
     if (location) this.homes.set(root, location)
     return root
@@ -28,6 +33,17 @@ export class SessionAncestry {
   /** The location a resolved root was read at, while its ancestry stays cached. */
   location(root: string): SessionLocation | undefined {
     return this.roots.get(root)?.root === root ? this.homes.get(root) : undefined
+  }
+  /** A saved mode must still belong to this exact root after cache eviction. */
+  async confirmRoot(root: string, signal: AbortSignal, requireHome: boolean) {
+    if (this.roots.get(root)?.root === root) {
+      if (!requireHome || this.location(root)?.directory) return
+      this.roots.delete(root)
+    }
+    const read = this.root(root, signal)
+    try {
+      if (await read !== root) throw Error("Session root unavailable")
+    } finally { await read.settled }
   }
   root(sessionID: string, parent: AbortSignal): AncestryRead {
     if (parent.aborted) return Promise.reject(parent.reason)

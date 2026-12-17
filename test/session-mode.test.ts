@@ -72,7 +72,7 @@ test("atomic mode records survive restart, serialize toggles and isolate host/ro
 test("refresh applies another terminal's shared switch, suspends unreadable records and lets local switches win", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "reviewer-mode-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const ancestry = { root: async (id: string) => id, deleted() {} } as any
+  const ancestry = new SessionAncestry(async id => ({ id }))
   const a = new SessionModes(new SessionModeStore(directory, "/host"), ancestry)
   const b = new SessionModes(new SessionModeStore(directory, "/host"), ancestry)
   const refresh = async () => {
