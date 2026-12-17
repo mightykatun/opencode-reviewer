@@ -37,7 +37,7 @@ async function fixture(options: { stream?: boolean; identify?: boolean; modes?: 
     if (options.identify !== false) identify()
   }), () => { publications++ }, { candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
   reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, stream: options.stream ?? true }, nativeApproval: {
-    list: async () => { reads++; return [request] }, once: async (_request, _signal, dispatch) => {
+    verify: async () => { reads++; return [request] }, once: async (_request, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes++
       controller.permissionReplied({ sessionID: request.sessionID, requestID: request.id, decision: "once" })
       return { status: "submitted" }

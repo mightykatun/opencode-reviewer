@@ -60,7 +60,7 @@ for (const field of ["resources", "session"] as const) test(`changed ${field} du
   const controller = new Controller<HostRequest>((_request, _signal, identify) => { identify(); return result }, () => {}, {
     candidate, session, sessionHead: sessionID => sessionID === native.sessionID ? native.id : undefined,
     approvalReady: () => true, reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true },
-    nativeApproval: { list: async () => [native], once: async () => { writes++; return { status: "uncertain" } } },
+    nativeApproval: { verify: async () => [native], once: async () => { writes++; return { status: "uncertain" } } },
   })
   t.after(async () => { finish(safe); await controller.dispose() })
   const view = () => controller.views[0]
@@ -89,7 +89,8 @@ test("per-session heads honor external order and disabled blockers while descend
   const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, session, sessionHead,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true }, approvalReady: () => true,
-    nativeApproval: { list: async () => queue, once: async () => { assert.fail("No approval was expedited") } } })
+    nativeApproval: { verify: async (_signal, req) => queue.filter(value => value.sessionID === req.sessionID),
+      once: async () => { assert.fail("No approval was expedited") } } })
   t.after(() => controller.dispose()); for (const value of [deep, child, root, blocker]) controller.asked(value)
   await settle(); assert.deepEqual(started, [deep.id, child.id, root.id]); assert.ok(snapshots.some(values => values.includes(blocker)))
   const expeditable = () => controller.pendingViews.filter(view => controller.expeditable(view.request.id)).map(view => view.request)
@@ -120,12 +121,13 @@ test("controller retains an approved descendant response without making it a pen
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     approvalReady: value => value === deep,
     sessionHead: (session, pending) => { snapshots.push([...pending]); return queue.find(value => value.sessionID === session)?.id },
-    nativeApproval: { list: async () => queue, once: async (value, _signal, dispatch) => {
-      if (!dispatch()) return { status: "unavailable" }
-      queue.shift()
-      controller.permissionReplied({ sessionID: value.sessionID, requestID: value.id, decision: "once" })
-      return { status: "submitted" }
-    } },
+    nativeApproval: { verify: async (_signal, req) => queue.filter(value => value.sessionID === req.sessionID),
+      once: async (value, _signal, dispatch) => {
+        if (!dispatch()) return { status: "unavailable" }
+        queue.shift()
+        controller.permissionReplied({ sessionID: value.sessionID, requestID: value.id, decision: "once" })
+        return { status: "submitted" }
+      } },
   })
   t.after(async () => { finish(safe); await controller.dispose() })
   controller.asked(deep)
@@ -148,7 +150,7 @@ for (const observation of ["missing", "throwing"] as const) test(`${observation}
   const controller = new Controller(async () => safe, () => {}, { candidate, session,
     sessionHead: observation === "missing" ? undefined : () => { throw Error("unavailable") },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true,
-    nativeApproval: { list: async () => [root], once: async () => { writes++; return { status: "submitted" } } },
+    nativeApproval: { verify: async () => [root], once: async () => { writes++; return { status: "submitted" } } },
   })
   t.after(() => controller.dispose())
   controller.asked(root)

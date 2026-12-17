@@ -261,7 +261,7 @@ test("a mode refresh deadline cancels an armed approval while the store still ho
   const controller = new Controller(async () => safe, () => {}, {
     ...options, modes: gate, approvalReady: () => true,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 10 },
-    nativeApproval: { list: async () => [req], once: async () => { writes++; return { status: "uncertain" } } },
+    nativeApproval: { verify: async () => [req], once: async () => { writes++; return { status: "uncertain" } } },
   })
   t.after(async () => { held.resolve(true); await controller.dispose() })
   controller.asked(req)
@@ -398,7 +398,7 @@ for (const stage of ["countdown", "checking", "failed", "allowing"] as const) te
   const controller = new Controller(async () => safe, () => {}, { ...options,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true,
     clock: { now: () => 0, after: () => () => {} }, nativeApproval: {
-      list: () => ++reads === 1 && stage === "checking" ? read.promise : Promise.resolve([request("a")]),
+      verify: () => ++reads === 1 && stage === "checking" ? read.promise : Promise.resolve([request("a")]),
       once: async (_req, _signal, dispatch) => {
         if (!dispatch()) return { status: "unavailable" }; writes++
         if (stage === "failed") throw Error("uncertain invoked write")
@@ -425,7 +425,8 @@ for (const stage of ["countdown", "checking", "failed", "allowing"] as const) te
 
 test("policy replacement tombstones require tracked session ownership before native resolution can release them", async () => {
   const pending = [request("permission", "session"), request("other", "elsewhere")]
-  const controller = new Controller<HostRequest>(async () => null, () => {}, { nativeApproval: { list: async () => [], once: async () => ({ status: "unavailable" }) }, checkpoint: {
+  const controller = new Controller<HostRequest>(async () => null, () => {}, { nativeApproval: {
+    verify: async (_signal, req) => pending.filter(value => value.sessionID === req.sessionID), once: async () => ({ status: "unavailable" }) }, checkpoint: {
     manual: new Map([["permission", "cancelled" as const], ["other", "cancelled" as const]]),
   } })
   controller.permissionReplied({ sessionID: "session", requestID: "permission", decision: "once" })

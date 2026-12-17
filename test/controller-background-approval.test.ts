@@ -56,7 +56,7 @@ async function fixture(fast = false, heldPreparation = false, heldVerification =
     modes: { root: async () => "root", load: async () => {}, enabled: () => state.enabled },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: fast, stream: true, autoApproveDelaySeconds: delay },
     nativeApproval: {
-      list: async () => { if (state.listErrors-- > 0) throw Error("Temporary read failure"); await verification.promise; return state.pending },
+      verify: async () => { if (state.listErrors-- > 0) throw Error("Temporary read failure"); await verification.promise; return state.pending },
       once: async (_request, signal, dispatch) => {
         state.preparations++
         await preparation.promise
@@ -287,7 +287,7 @@ test("fast: a hidden retained report is not a native blocker for the next Safe r
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     onApproval: fact => { facts.push(fact) }, nativeApproval: {
-      list: async () => pending,
+      verify: async () => [...pending],
       async once(value, _signal, dispatch) {
         if (!dispatch()) return { status: "unavailable" }
         assert.equal(pending[0]?.id, value.id)

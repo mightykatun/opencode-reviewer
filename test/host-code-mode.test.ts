@@ -167,7 +167,7 @@ for (const safe of [true, false]) test(`the judge's ${safe ? "Safe" : "Unsafe"} 
     reviewOptions: options, candidate: () => true, sessionHead: session => session === pending.sessionID ? pending.id : undefined, approvalReady: () => true,
     modes: { root: async () => "session", load: async () => {}, enabled: () => true },
     clock: { now: () => 0, after: (_ms, run) => { timers.add(run); return () => { timers.delete(run) } } },
-    nativeApproval: { list: async () => [f.snapshot.request], once: async (request, _signal, dispatch) => {
+    nativeApproval: { verify: async () => [f.snapshot.request], once: async (request, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }
       writes.push(request.id)
       controller.permissionReplied({ sessionID: request.sessionID, requestID: request.id, decision: "once" })

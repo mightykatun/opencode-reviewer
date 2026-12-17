@@ -21,7 +21,7 @@ function fixture(options: { result?: ReviewResult; autoApprove?: boolean; steeri
   const streams = new Map<string, (progress: ReviewProgress) => void>()
   const finals = new Map<string, (result: ReviewResult) => void>()
   const approval: NativeApproval<HostRequest> = {
-    list: async () => pending,
+    verify: async (_signal, req) => pending.filter(value => value.sessionID === req.sessionID),
     async once(value, _signal, dispatch) { if (!dispatch()) return { status: "unavailable" }; writes.push({ kind: "once", id: value.id }); return { status: "submitted" } },
     ...(options.reject === false ? {} : { async reject(value: HostRequest, _signal: AbortSignal, dispatch: () => boolean, text: string) {
       if (!dispatch()) return { status: "unavailable" as const }

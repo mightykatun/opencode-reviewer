@@ -68,7 +68,7 @@ for (const failure of ["transport", "format", "transport+format"] as const) {
       }, {
         candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
         reviewOptions: config, nativeApproval: {
-          list: () => ++reads === 1 ? oldRead.promise : Promise.resolve([structuredClone(request)]),
+          verify: () => ++reads === 1 ? oldRead.promise : Promise.resolve([structuredClone(request)]),
           once: async (_request, _signal, dispatch) => {
             if (!dispatch()) return { status: "unavailable" }; writes++
             controller.permissionReplied({ sessionID: request.sessionID, requestID: request.id, decision: "once" })
@@ -152,7 +152,7 @@ for (const stream of [false, true]) for (const safe of [false, true]) {
     }, views => policy.snapshot(views, new Map([["root", { kind: "permission", id: request.id }]])), {
       candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
       reviewOptions: config, nativeApproval: {
-        list: () => { reads++; return held.promise }, once: async (_request, _signal, dispatch) => {
+        verify: () => { reads++; return held.promise }, once: async (_request, _signal, dispatch) => {
           if (!dispatch()) return { status: "unavailable" }; writes++
           controller.permissionReplied({ sessionID: request.sessionID, requestID: request.id, decision: "once" })
           return { status: "submitted" }

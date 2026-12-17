@@ -20,8 +20,9 @@ function fixture(t: TestContext, fastMode = false, overrides: ControllerOptions 
   const policy = new NotificationPolicy(parseNotificationConfig({ staleReminderSeconds: 0 }), true, {
     async show(message) { messages.push(message); return { close() {} } }, dispose() {},
   })
-  const state = { pending: [request], enabled: true, reads: 0, writes: 0, time: 0,
-    list: async (): Promise<HostRequest[]> => state.pending,
+  const state = { pending: [request], enabled: true, reads: 0, recoveries: 0, writes: 0, time: 0,
+    list: async (req: HostRequest): Promise<HostRequest[]> => state.pending.filter(value => value.sessionID === req.sessionID),
+    inventory: async (): Promise<HostRequest[]> => [...state.pending],
     ack: async (): Promise<OnceSubmission> => ({ status: "submitted" }) }
   const timers = new Set<{ at: number; run(): void }>()
   const controller: Controller = new Controller(async (_req, _signal, identify) => { identify(); return { safe: true, desc: "Harmless fixture command." } },
@@ -32,7 +33,13 @@ function fixture(t: TestContext, fastMode = false, overrides: ControllerOptions 
       clock: { now: () => state.time, after(ms, run) {
         const timer = { at: state.time + ms, run }; timers.add(timer); return () => { timers.delete(timer) }
       } },
-      nativeApproval: { list: async () => { state.reads++; return state.list() },
+      nativeApproval: {
+        verify: async (_signal, req) => { state.reads++; return state.list(req) },
+        async recover() {
+          const revision = controller.revision
+          state.recoveries++
+          controller.reconcile(await state.inventory(), revision)
+        },
         once: async (req, _signal, dispatch) => {
           if (!dispatch()) return { status: "unavailable" }; state.writes++
           const ack = await state.ack()
@@ -85,7 +92,8 @@ test("disabling during a write preserves uncertainty until fresh pending reconci
 test("failed approval confirms pending only through reconciliation and isolates observer errors", async t => {
   const f = fixture(t, false, { onApproval: () => Promise.reject(Error("observer")) })
   f.state.ack = async () => { throw Error("uncertain") }; f.add(); await settle(); await f.controller.approveNow("p")
-  assert.equal(f.state.reads, 2); assert.equal(f.state.writes, 1); assert.equal(f.controller.views[0]?.approvalPendingConfirmed, true)
+  assert.deepEqual([f.state.reads, f.state.recoveries], [1, 1])
+  assert.equal(f.state.writes, 1); assert.equal(f.controller.views[0]?.approvalPendingConfirmed, true)
   await f.controller.approveNow("p"); assert.equal(f.state.writes, 1)
 })
 for (const failure of [false, true]) test(`manual footer request is attributed manual only with native ACK and exact once (${failure})`, async t => {
@@ -97,12 +105,13 @@ for (const failure of [false, true]) test(`manual footer request is attributed m
 for (const fastMode of [false, true]) for (const event of ["unrelated root", "later same root"] as const) {
   test(`${fastMode ? "fast" : "normal"} ${event} during verification recovers without an attention episode`, async t => {
     const f = fixture(t, fastMode), held = deferred<HostRequest[]>(); let reads = 0
-    f.state.list = () => ++reads === 1 ? held.promise : Promise.resolve([...f.state.pending])
+    f.state.list = req => ++reads === 1 ? held.promise : Promise.resolve(f.state.pending.filter(value => value.sessionID === req.sessionID))
     f.add(); await settle(); const attempt = f.controller.approveNow("p", true); await settle()
     const other = { ...request, id: "z", sessionID: event === "unrelated root" ? "other" : "root" }
     f.state.pending.push(other); f.controller.asked(other); held.resolve([request]); await attempt; await settle()
     const independent = fastMode && event === "unrelated root"
     assert.equal(reads, independent ? 4 : 2)
+    assert.equal(f.state.recoveries, 0)
     assert.equal(f.state.writes, independent ? 2 : 1)
     assert.deepEqual(f.messages.map(m => m.kind), independent ? ["approved", "approved"] : ["approved"])
     assert.equal(f.controller.views.some(v => v.request.id === "z"), !independent,
@@ -110,13 +119,16 @@ for (const fastMode of [false, true]) for (const event of ["unrelated root", "la
   })
 }
 for (const fastMode of [false, true]) test(`${fastMode ? "fast" : "normal"} sustained churn caps reads, stays silent, and fresh reconciliation can rearm`, async t => {
-  const f = fixture(t, fastMode); let churn = true
+  const f = fixture(t, fastMode), recovery = deferred<HostRequest[]>(); let churn = true
+  f.state.inventory = () => recovery.promise
   f.state.list = async () => { if (churn) f.controller.replied("unrelated"); return [request] }
   f.add(); await settle(); await f.controller.approveNow("p", true); await settle()
   assert.equal(f.state.reads, 3); assert.equal(f.state.writes, 0)
+  assert.equal(f.state.recoveries, 1)
   for (let i = 0; i < 20; i++) { f.wake(); await f.controller.approveNow("p", true) }
   assert.equal(f.state.reads, 3); assert.equal(f.messages.length, 0)
   const stale = f.controller.revision; f.controller.replied("unknown"); f.controller.reconcile([request], stale)
+  recovery.resolve([request]); await settle()
   assert.equal(f.controller.views[0]?.autoApproval?.status, "checking")
   churn = false; f.controller.reconcile([request], f.controller.revision); f.wake(); await f.controller.approveNow("p", true); await settle()
   assert.equal(f.state.reads, 4); assert.equal(f.state.writes, 1); assert.deepEqual(f.messages.map(m => m.kind), ["approved"])
@@ -125,7 +137,7 @@ for (const fastMode of [false, true]) for (const failure of ["GET 503", "GET tim
   test(`${fastMode ? "fast" : "normal"} ${failure} stays silent through actual settlement and bounded recovery`, async t => {
     const clock = monotonicTimers(t)
     const f = fixture(t, fastMode), held = deferred<HostRequest[]>(), recovery = deferred<HostRequest[]>(); let reads = 0
-    f.state.list = () => ++reads === 1 ? failure === "GET 503" ? Promise.reject(Error("503")) : held.promise
+    f.state.list = f.state.inventory = () => ++reads === 1 ? failure === "GET 503" ? Promise.reject(Error("503")) : held.promise
       : reads === 2 ? recovery.promise : Promise.resolve([request])
     f.add(); await settle(); const attempt = f.controller.approveNow("p", true); await settle()
     if (failure === "GET timeout") {
@@ -134,8 +146,10 @@ for (const fastMode of [false, true]) for (const failure of ["GET 503", "GET tim
       assert.equal(reads, 1); assert.equal(f.messages.length, 0); held.resolve([request]); await settle()
     }
     assert.equal(reads, 2); assert.equal(f.state.writes, 0); assert.equal(f.messages.length, 0)
+    assert.deepEqual([f.state.reads, f.state.recoveries], [1, 1])
     recovery.resolve([request]); await attempt; await settle(); f.wake(); await f.controller.approveNow("p", true); await settle()
     assert.equal(reads, 3); assert.equal(f.state.writes, 1); assert.deepEqual(f.messages.map(m => m.kind), ["approved"])
+    assert.deepEqual([f.state.reads, f.state.recoveries], [2, 1])
     assert.deepEqual(f.facts.map(fact => [fact.type, fact.result]), [["settled", "not-sent"], ["dispatched", undefined], ["confirmed", undefined], ["settled", undefined]])
   })
 }

@@ -215,7 +215,7 @@ test("disabled kinds remain native blockers after all admitted reviews complete"
   const f = fixture(t, {
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true },
     approvalReady: () => true, sessionHead: session => requests.find(req => req.sessionID === session)?.id,
-    nativeApproval: { list: async () => requests, once: async (req, _signal, dispatch) => {
+    nativeApproval: { verify: async () => [...requests], once: async (req, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes++
       f.controller.permissionReplied({ sessionID: req.sessionID, requestID: req.id, decision: "once" }); return { status: "submitted" }
     } },
@@ -241,7 +241,7 @@ test("retained fast report owns one of four slots across resolution, disable/re-
     modes: gate(() => "root", () => enabled),
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     approvalReady: () => ready, sessionHead: session => requests.find(req => req.sessionID === session)?.id,
-    nativeApproval: { list: async () => requests, once: async (req, _signal, dispatch) => {
+    nativeApproval: { verify: async () => [...requests], once: async (req, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }; writes.push(req.id)
       requests.splice(requests.findIndex(value => value.id === req.id), 1)
       f.controller.permissionReplied({ sessionID: req.sessionID, requestID: req.id, decision: "once" }); return { status: "submitted" }

@@ -25,7 +25,7 @@ async function fixture(fast = false, held: { preparation?: boolean; acknowledgem
   let pending: HostRequest[] = [request]
   const facts: ApprovalFact<HostRequest>[] = [], lifecycle: ReviewLifecycleFact<HostRequest>[] = []
   const approval: NativeApproval<HostRequest> = {
-    list: async () => pending,
+    verify: async (_signal, req) => pending.filter(value => value.sessionID === req.sessionID),
     async once(value, signal, dispatch) {
       assert.equal(value, request, "host closure receives the admitted native request without rewriting it")
       preparations++
@@ -245,7 +245,7 @@ test("native Allowing publication happens after actual invocation, never during 
   }, { candidate: () => true, approvalReady: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 15 },
     clock: { now: () => 0, after: () => () => {} }, nativeApproval: {
-      list: async () => [request],
+      verify: async () => [request],
       async once(_request, signal, dispatch) {
         await preparation.promise
         if (signal.aborted || !dispatch()) return { status: "unavailable" }

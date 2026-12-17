@@ -34,14 +34,22 @@ class Clock implements ApprovalClock {
 }
 function fixture(t: TestContext, overrides: ControllerOptions = {}, changed?: (views: View[], controller: Controller) => void) {
   const clock = new Clock(), reads: AbortSignal[] = [], writes: AbortSignal[] = [], facts: ApprovalFact[] = []
-  const state = { pending: [request()], ready: true, enabled: true,
-    read: async (_signal: AbortSignal): Promise<HostRequest[]> => structuredClone(state.pending),
+  const state = { pending: [request()], ready: true, enabled: true, recoveries: 0,
+    read: async (_signal: AbortSignal, req: HostRequest): Promise<HostRequest[]> =>
+      structuredClone(state.pending.filter(value => value.sessionID === req.sessionID)),
+    inventory: async (): Promise<HostRequest[]> => structuredClone(state.pending),
     write: async (_signal: AbortSignal): Promise<OnceSubmission> => ({ status: "submitted" }) }
   const controller: Controller = new Controller(async (_req, _signal, identify) => { identify(); return safe }, views => changed?.(views, controller), {
     candidate: () => true, sessionHead: session => state.pending.find(value => value.sessionID === session)?.id, approvalReady: () => state.ready, clock,
     modes: { root: async () => "root", load: async () => {}, enabled: () => state.enabled },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 2 },
-    nativeApproval: { list: signal => { reads.push(signal); return state.read(signal) },
+    nativeApproval: {
+      verify: (signal, req) => { reads.push(signal); return state.read(signal, req) },
+      async recover() {
+        const revision = controller.revision
+        state.recoveries++
+        controller.reconcile(await state.inventory(), revision)
+      },
       once: async (req, signal, dispatch) => {
         if (!dispatch()) return { status: "unavailable" }; writes.push(signal)
         const result = await state.write(signal)
@@ -80,6 +88,7 @@ for (const delay of [0, 1, 5, 3600]) test(`${delay}-second countdown uses the or
   if (delay > 0) { f.clock.jump(delay * 1000 + 199); assert.equal(f.writes.length, 0); f.wake(); f.clock.jump(1) }
   else { assert.equal(f.reads.length, 0); f.clock.jump(0) }
   await settle(); assert.equal(f.reads.length, 1); assert.equal(f.writes.length, 1); assert.equal(f.clock.jobs.size, 0)
+  assert.equal(f.state.recoveries, 0)
 })
 for (const removal of ["cancel", "reply", "delete", "dispose"] as const) test(`${removal} defeats already-dequeued countdown callbacks`, async t => {
   const f = fixture(t); await f.add(); const queued = f.clock.dequeue(2200); assert.equal(queued.length, 1)
@@ -127,9 +136,35 @@ test("duplicate clicks racing expiry remain single-flight during checking and ac
   assert.equal(f.writes.length, 1); assert.equal(f.writes[0]?.aborted, false)
   ack.resolve({ status: "submitted" }); await attempt; assert.equal(f.facts.filter(f => f.type === "confirmed").length, 1)
 })
-test("fresh-list disappearance removes review without invoking once", async t => {
-  const f = fixture(t); f.state.read = async () => []; await f.add(); await f.controller.approveNow("review")
+test("only global recovery can remove a request missing from session verification", async t => {
+  const f = fixture(t), inventory = deferred<HostRequest[]>()
+  f.state.read = async () => []
+  f.state.inventory = () => inventory.promise
+  await f.add()
+  const attempt = f.controller.approveNow("review")
+  await settle()
+  assert.equal(f.state.recoveries, 1)
+  assert.deepEqual(f.view()?.request, request())
+  assert.equal(f.writes.length, 0)
+  inventory.resolve([])
+  await attempt; await settle()
   assert.equal(f.controller.views.length, 0); assert.equal(f.reads.length, 1); assert.equal(f.writes.length, 0)
+})
+test("a different session head requests global recovery without publishing the verification list", async t => {
+  const f = fixture(t), inventory = deferred<HostRequest[]>(), child = request("other", "child")
+  f.state.pending.push(child)
+  await f.add(); await f.add(child)
+  f.state.read = async () => [request("blocker"), request()]
+  f.state.inventory = () => inventory.promise
+  const attempt = f.controller.approveNow("review")
+  await settle()
+  assert.equal(f.state.recoveries, 1)
+  assert.deepEqual(f.controller.views.map(view => view.request.id), ["review", "other"])
+  assert.equal(f.writes.length, 0)
+  inventory.resolve([child])
+  await attempt; await settle()
+  assert.deepEqual(f.controller.views.map(view => view.request), [child])
+  assert.equal(f.writes.length, 0)
 })
 const changed: [string, HostRequest][] = [
   ["resources", { ...request(), resources: ["unreviewed"] }], ["metadata", { ...request(), metadata: { scope: { files: ["secret"] } } }],
@@ -153,6 +188,7 @@ for (const event of ["new request", "unknown reply", "unknown deletion"] as cons
   f.controller.asked(request("recovery-event")); second.resolve([request()]); await settle(); assert.equal(reads, 3)
   third.resolve(f.controller.views.map(v => v.request)); await attempt
   assert.equal(f.writes.length, 1); assert.ok(f.controller.views.some(v => v.request.id === "recovery-event"))
+  assert.equal(f.state.recoveries, 0)
 })
 for (const removal of ["cancel", "reply", "delete", "dispose"] as const) for (const outcome of ["resolve", "reject"] as const) {
   test(`${removal} aborts noncooperative verification and ignores late ${outcome}`, async t => {
@@ -170,7 +206,7 @@ for (const removal of ["cancel", "reply", "delete", "dispose"] as const) for (co
 test("verification timeout retains physical ownership, recovers only after settlement, and preserves expired countdown", async t => {
   const clock = monotonicTimers(t)
   const f = fixture(t), held = deferred<HostRequest[]>(), recovery = deferred<HostRequest[]>(); let reads = 0, actual = 0, maximum = 0
-  f.state.read = async () => {
+  f.state.read = f.state.inventory = async () => {
     maximum = Math.max(maximum, ++actual)
     try { return await (++reads === 1 ? held.promise : reads === 2 ? recovery.promise : Promise.resolve([request()])) }
     finally { actual-- }
@@ -179,18 +215,21 @@ test("verification timeout retains physical ownership, recovers only after settl
   assert.equal(f.reads[0]?.aborted, true)
   for (let i = 0; i < 20; i++) { f.controller.reconcile([request()], f.controller.revision); f.wake() }
   assert.equal(reads, 1); held.resolve([request()]); await settle(); assert.equal(reads, 2)
+  assert.equal(f.state.recoveries, 1); assert.equal(f.reads.length, 1)
   recovery.resolve([request()]); await settle(); f.wake(); f.clock.jump(0); await settle()
   assert.equal(reads, 3); assert.equal(maximum, 1); assert.equal(f.writes.length, 1)
+  assert.equal(f.reads.length, 2)
 })
 test("stale-read retry shares the original five-second budget and never overlaps unsettled I/O", async t => {
   const clock = monotonicTimers(t)
   const f = fixture(t), first = deferred<HostRequest[]>(), second = deferred<HostRequest[]>(); let reads = 0
-  f.state.read = () => ++reads === 1 ? first.promise : reads === 2 ? second.promise : Promise.resolve([request()])
+  f.state.read = f.state.inventory = () => ++reads === 1 ? first.promise : reads === 2 ? second.promise : Promise.resolve([request()])
   await f.add(); const attempt = f.controller.approveNow("review"); await settle(); clock.tick(4000)
   f.controller.replied("unrelated"); first.resolve([request()]); await settle()
   assert.equal(reads, 2); assert.equal(f.reads[0], f.reads[1]); clock.tick(1000); await attempt
   assert.equal(reads, 2); assert.equal(f.reads[1]?.aborted, true); assert.equal(f.writes.length, 0)
   second.resolve([request()]); await settle(); assert.equal(reads, 3)
+  assert.equal(f.state.recoveries, 1); assert.equal(f.reads.length, 2)
 })
 test("fresh read and native ACK share one deadline; late acknowledgement never retries or confirms", async t => {
   const clock = monotonicTimers(t)
@@ -224,7 +263,7 @@ for (const outcome of ["resolve", "reject"] as const) test(`cancelled old verifi
 test("old resolved read-slot timeout recovers a newer request only after the old I/O settles", async t => {
   const clock = monotonicTimers(t)
   const f = fixture(t), oldRead = deferred<HostRequest[]>(); let reads = 0, actual = 0, maximum = 0
-  f.state.read = async () => {
+  f.state.read = f.state.inventory = async () => {
     maximum = Math.max(maximum, ++actual)
     try { return ++reads === 1 ? await oldRead.promise : [request("new")] } finally { actual-- }
   }
@@ -234,5 +273,6 @@ test("old resolved read-slot timeout recovers a newer request only after the old
   assert.equal(reads, 1); assert.equal(f.writes.length, 0)
   for (let i = 0; i < 20; i++) { f.controller.reconcile([request("new")], f.controller.revision); f.wake() }
   assert.equal(reads, 1); oldRead.resolve([request()]); await settle(); assert.equal(reads, 2); assert.equal(maximum, 1)
+  assert.equal(f.state.recoveries, 1); assert.equal(f.reads.length, 1)
   f.wake(); await f.controller.approveNow("new", true); await settle(); assert.equal(reads, 3); assert.equal(f.writes.length, 1)
 })

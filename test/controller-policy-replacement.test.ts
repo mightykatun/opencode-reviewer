@@ -16,7 +16,7 @@ function fixture() {
     checkpoint, candidate: () => true, sessionHead: session => pending.find(value => value.sessionID === session)?.id, approvalReady: () => true,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoApproveDelaySeconds: 15 },
     clock: { now: () => now, after: (ms, callback) => { timers.set(callback, now + ms); return () => { timers.delete(callback) } } },
-    nativeApproval: { list: async () => pending, once: async (_request, _signal, dispatch) => {
+    nativeApproval: { verify: async () => [...pending], once: async (_request, _signal, dispatch) => {
       if (!dispatch()) return { status: "unavailable" }
       writes++; return { status: "uncertain" }
     } },

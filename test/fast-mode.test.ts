@@ -39,7 +39,8 @@ async function fixture(t: TestContext, options: Record<string, unknown> = {}, ho
   const workers = new Map<string, { signal: AbortSignal; progress(p: ReviewProgress): void; finish(safe?: boolean): void; fail(): void }>()
   let pending: HostRequest[] = []
   const writes: { request: HostRequest; signal: AbortSignal; ack: ReturnType<typeof deferred<void>> }[] = []
-  let list: (signal: AbortSignal) => Promise<HostRequest[]> = async () => pending
+  let list: (signal: AbortSignal, req: HostRequest) => Promise<HostRequest[]> =
+    async (_signal, req) => pending.filter(value => value.sessionID === req.sessionID)
   const controller: Controller = new Controller((req, signal, identify, progress, execution) => {
     const observation = history.observation(req, "shell", config, execution!), result = deferred<ReviewResult>()
     observation.observe!({ type: "dispatched", review: execution!.review, attempt: "one", retry: "initial" })
@@ -57,7 +58,7 @@ async function fixture(t: TestContext, options: Record<string, unknown> = {}, ho
     hooks.changed?.(controller.views)
   }, { candidate: () => true, approvalReady: () => ready, sessionHead: session => pending.find(value => value.sessionID === session)?.id,
     reviewOptions: config, nativeApproval: {
-      list: signal => list(signal), once: async (req, signal, dispatch) => {
+      verify: (signal, req) => list(signal, req), once: async (req, signal, dispatch) => {
         if (!dispatch()) return { status: "unavailable" }
         const ack = deferred<void>(); writes.push({ request: req, signal, ack }); await ack.promise; return { status: "submitted" }
       },
