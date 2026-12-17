@@ -232,6 +232,32 @@ test("native stream loss fences an armed decision and stale inventories until th
   assert.equal(engine.controller.views[0]!.review, attempt, "recovery does not re-review or replace the countdown owner")
 })
 
+test("only scoped terminal events reclaim unmatched direct tool hooks, even without policy", async t => {
+  const f = await runtimeFixture(t)
+  const captures = f.runtime.companion.captures
+  const data = { sessionID: "ses_root", assistantMessageID: "message", id: "call" }
+  const before = (id: string) => f.hooks.get("execute.before")!({ sessionID: data.sessionID, messageID: data.assistantMessageID, id, tool: "missing", input: {} })
+  const read = (id: string) => captures.read(data.sessionID, data.assistantMessageID, id)
+  before(data.id)
+  f.push({ type: "session.tool.failed", data })
+  f.push({ type: "session.tool.success", location: { directory: "/other" }, data })
+  f.push({ type: "session.tool.failed", location, data: { ...data, assistantMessageID: "other" } })
+  await nextTurn()
+  assert.ok(read(data.id))
+  f.push({ type: "session.tool.success", location, data })
+  await nextTurn()
+  assert.equal(read(data.id), undefined)
+  for (let i = 0; i < 520; i++) {
+    const id = `call-${i}`
+    before(id)
+    f.push({ type: "session.tool.failed", location, data: { ...data, id } })
+    if (i % 32 === 0) await nextTurn()
+  }
+  await nextTurn()
+  before("fresh")
+  assert.ok(read("fresh"))
+})
+
 test("a permission born between live subscriptions stays manual after recovery", async t => {
   const waits = reconnectSleeps(t), ledger = new DecisionLedger(new DatabaseSync(":memory:"))
   const baseURL = await safeJudge(t)

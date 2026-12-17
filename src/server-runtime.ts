@@ -684,7 +684,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       const started = performance.now()
       try {
         const stream = ctx.event.subscribe({ types: ["permission.asked", "permission.replied", "session.deleted", "session.moved", "session.step.failed",
-          "model.updated", "provider.updated"], signal: subscriptions.signal })
+          "session.tool.failed", "session.tool.success", "model.updated", "provider.updated"], signal: subscriptions.signal })
         // Start consuming the live subscription before reading either catalog.
         queueMicrotask(refreshPricing)
         eventsPendingReconcile = true
@@ -699,6 +699,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             }
           }
           if (event.location && !sameLocation(event.location)) continue
+          if (event.type === "session.tool.failed" || event.type === "session.tool.success") {
+            if (event.location) companion.captures.terminal(event.data)
+            continue
+          }
           if (event.type === "model.updated" || event.type === "provider.updated") { refreshPricing(); continue }
           if (event.type === "session.step.failed" && event.data.error?.type !== "aborted") continue
           let fact: EngineEvent = { type: "refresh" }
