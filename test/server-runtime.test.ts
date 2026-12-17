@@ -1023,6 +1023,26 @@ test("dispatch of a proven session head reads no unrelated inventories", async t
   assert.equal(engine.snapshots.has("other-0"), true)
 })
 
+test("a persistently unavailable session list cannot loop through immediate fast recovery", async t => {
+  const baseURL = await safeJudge(t)
+  const f = await runtimeFixture(t, { ledger: () => new DecisionLedger(new DatabaseSync(":memory:")),
+    policy: { server: { ...serverPolicy, baseURL, retrieval: false, fastMode: true } } })
+  const request = shellRequest("held")
+  let checks = 0
+  f.verification.read = async () => {
+    if (++checks > 2) f.inventory.read = async () => { throw Error("Stop runaway recovery") }
+    return []
+  }
+  captureShell(f, request)
+  f.pending.push(request)
+  f.push(birth(request.id))
+  await until("first reconciliation", () => checks >= 2)
+  await nextTurn()
+  assert.equal(checks, 2)
+  assert.equal(f.runtime.snapshot().views[0]?.view.autoApproval?.status, "checking")
+  assert.deepEqual(f.replies, [])
+})
+
 test("a queued Safe wait can be cancelled by attempt before its first countdown", async t => {
   const baseURL = await safeJudge(t)
   const ledger = new DecisionLedger(new DatabaseSync(":memory:"))

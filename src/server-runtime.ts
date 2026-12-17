@@ -556,7 +556,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           if (decision === "reject" && steeringBlocked(request, values)) return []
           return [snapshot.request]
         },
-        recover: () => refresh.refresh(),
+        recover: async () => {
+          // A failed fast verification can rearm immediately after reconciliation.
+          // Coalesce repeated failures until the next periodic inventory.
+          if (recovered) return
+          recovered = true
+          await refresh.refresh()
+        },
         once: (request, signal, dispatch) => {
           const snapshot = snapshots.get(request.id)
           return snapshot ? owned(transport.once(snapshot, signal, dispatch)) : Promise.resolve({ status: "unavailable" as const })
@@ -567,13 +573,12 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         },
       },
     })
-    let events = 0, acceptedEvents = -1
+    let events = 0, acceptedEvents = -1, recovered = false
     const refresh: PendingRefresh<readonly HostPendingSnapshot[]> = new PendingRefresh({ get revision() { return controller.revision },
       reconcile: commitInventory,
     }, signal => permissionReads.track(pending(signal)), lifecycle.signal)
     const timer = setInterval(() => {
-      // A failed mode or ancestry read (for example at read capacity) is retried only from
-      // an accepted fresh snapshot, so give the periodic refresh a new revision to reconcile.
+      recovered = false
       void refresh.refresh()
       modes.refresh(lifecycle.signal, controller.modeRoots())
       controller.refreshApprovalEligibility()
