@@ -12,6 +12,9 @@ import { ReviewGeometryProof } from "../src/review-geometry.js"
 import { uiText } from "../src/ui-text.js"
 import { usageText } from "../src/usage.js"
 import * as reviewLines from "../src/review-lines.js"
+import type { HistoryRenderEvent } from "../src/embedding-types.js"
+import type { ViewerRow } from "../src/viewer-feed.js"
+import { viewerFixture } from "./viewer-fixture.js"
 import type { HostReviewPanelProps } from "../src/host-review-panel.js"
 import { HostPanelPresentationProof, hostPanelOwnsHit, type HostPanelNode, type HostPanelProofInput } from "../src/host-review-panel.js"
 
@@ -157,16 +160,35 @@ test("hit ownership traverses children but never hidden or destroyed nodes", () 
 
 const require = createRequire(import.meta.url)
 const { transformAsync } = require("@babel/core")
-const universal = await transformAsync(await readFile(new URL("../src/host-review-panel.tsx", import.meta.url), "utf8") + "\nexport { HostReviewFooter }\n", {
+const universal = await transformAsync(await readFile(new URL("../src/host-review-panel.tsx", import.meta.url), "utf8"), {
   filename: "src/host-review-panel.tsx", babelrc: false, configFile: false,
   presets: [["babel-preset-solid", { moduleName: "@opentui/solid", generate: "universal" }],
     ["@babel/preset-typescript", { allExtensions: true, isTSX: true }]],
 })
 const compiled = await transform(universal.code, { loader: "js", format: "cjs" })
 
-function panelObserverFixture(probe: boolean) {
-  const cleanup: (() => void)[] = [], samples: unknown[] = []
-  const elements: (HostPanelNode & { renderAfter?: () => void })[] = []
+const request = { id: "held", sessionID: "root", action: "shell", resources: ["pwd"] }
+function completed(safe: boolean, controls: Pick<ViewerRow["view"], "autoApproval" | "autoDecision" | "steerable" | "steering"> = {},
+  review = "attempt-1"): ViewerRow["view"] & { review: string } {
+  return { request: { id: request.id, sessionID: request.sessionID }, review, status: "complete",
+    assessment: { safe, reason: "Reason", desc: "Report", ...(controls.steerable && { steering: "Ask first." }) }, ...controls }
+}
+
+interface PanelElement extends HostPanelNode {
+  children: (PanelElement | string)[]
+  renderAfter?(): void
+  onMouseUp?(event: { button: number; stopPropagation(): void }): void
+}
+
+type Runtime = ReturnType<typeof viewerFixture>["runtime"]
+function panelFixture(initial: ViewerRow["view"], { probe, runtime }: { probe?: boolean; runtime?: Runtime } = {}) {
+  const cleanup: (() => void)[] = [], samples: Readonly<HistoryRenderEvent>[] = []
+  const elements: PanelElement[] = [], calls: Parameters<Runtime["control"]>[] = []
+  const click = (...args: Parameters<Runtime["control"]>) => { calls.push(args); runtime?.control(...args) }
+  const select = () => runtime ? runtime.selected()?.view : initial
+  const insert = (parent: PanelElement, child: PanelElement | string | (() => string)) => {
+    parent.children.push(typeof child === "function" ? child() : child)
+  }
   const color = core.RGBA.fromInts(255, 255, 255)
   const renderer = Object.assign(new EventEmitter(), { width: 160, height: 40, useMouse: true,
     hitTest: () => -1 })
@@ -174,12 +196,15 @@ function panelObserverFixture(probe: boolean) {
     "solid-js": { ...solid, createEffect() {}, onCleanup(fn: () => void) { cleanup.push(fn) } },
     "@opentui/core": core,
     "@opentui/solid": {
-      createElement() { const element = node(elements.length + 1, 4, 30); elements.push(element); return element },
+      createElement() {
+        const element: PanelElement = { ...node(elements.length + 1, 4, 30), children: [] }
+        elements.push(element)
+        return element
+      },
       use(ref: (value: unknown) => void, value: unknown) { ref(value) },
       setProp(element: Record<string, unknown>, key: string, value: unknown) { element[key] = value; return value },
       effect(fn: (previous: object) => unknown) { fn({}) },
-      // These tests cover observer registration, not rendering nested components.
-      createComponent() {}, insert() {}, insertNode() {}, createTextNode() {}, memo: solid.createMemo,
+      createComponent: solid.createComponent, insert, insertNode: insert, createTextNode: (text: string) => text, memo: solid.createMemo,
     },
     "./display-text.js": { displayText },
     "./appearance.js": { scannerFrame, SCANNER_FRAME_COUNT, SCANNER_INTERVAL_MS },
@@ -193,21 +218,27 @@ function panelObserverFixture(probe: boolean) {
     assert.ok(name in dependencies, `unexpected dependency ${name}`)
     return dependencies[name]
   }, module, module.exports)
-  const value = input(), view = { request: value.request, status: "ready", assessment: { safe: true, desc: "Report" } }
-  const props = { id: "request", view: () => view, select: () => view, rootSession: () => "root",
-    sidebarOwner: () => value.anchor, sidebarGeometry: () => value.bounds,
-    config: { autoApprove: false, fastMode: false }, onApprove() {}, onCancel() {},
-    context: { renderer, ui: { router: { current: () => value.route } }, keymap: { mode: { current: () => "base" } },
-      theme: { text: { base: color, muted: color, feedback: { success: { base: color }, error: { base: color }, warning: { base: color } } },
-        background: { raised: { base: color } }, border: { base: color }, scrollbar: { base: color } } },
-    historyProbe: probe ? { observe(sample: unknown) { samples.push(sample); return Promise.reject(new Error("optional probe failed")) } } : undefined,
-  } as unknown as HostReviewPanelProps
-  module.exports.HostReviewPanel(props)
-  return { renderer, elements, samples, dispose() { for (const fn of cleanup) fn() } }
+  const value = input()
+  const context = { renderer, ui: { router: { current: () => value.route } }, keymap: { mode: { current: () => "base" } },
+    theme: { text: { base: color, muted: color, action: { primary: { focused: color } },
+      feedback: { success: { base: color }, error: { base: color }, warning: { base: color } } },
+      background: { raised: { base: color, high: color } }, border: { base: color }, scrollbar: { base: color } } }
+  module.exports.HostReviewPanel({
+    context: context as unknown as HostReviewPanelProps["context"],
+    id: initial.request.id, view: () => select() ?? initial, select, rootSession: () => "root",
+    sidebarOwner: () => ({ ...value.anchor!, node: value.anchor!.node as core.Renderable }), sidebarGeometry: () => value.bounds,
+    onApprove: (id, attempt) => click(id, attempt, "expedite"), onCancel: (id, attempt) => click(id, attempt, "cancel"),
+    historyProbe: probe ? { observe(sample) { samples.push(sample); return Promise.reject(new Error("optional probe failed")) } } : undefined,
+  })
+  const text = (item: PanelElement | string): string => typeof item === "string" ? item : item.children.map(text).join("")
+  const buttons = elements.filter(element => element.onMouseUp)
+  return { renderer, elements, samples, calls, labels: buttons.map(text),
+    press(index: number) { buttons[index]!.onMouseUp!({ button: 0, stopPropagation() {} }) },
+    dispose() { for (const fn of cleanup) fn() } }
 }
 
 test("production panel without a probe installs no paint callback or physical observer", () => {
-  const host = panelObserverFixture(false)
+  const host = panelFixture(completed(true))
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.FRAME), 0)
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.RESIZE), 0)
   assert.ok(host.elements.every(element => element.renderAfter === undefined))
@@ -217,63 +248,68 @@ test("production panel without a probe installs no paint callback or physical ob
 })
 
 test("advisory panel observes real FRAME with a probe independently of autoApprove and isolates probe failures", async () => {
-  const host = panelObserverFixture(true)
+  const host = panelFixture(completed(true), { probe: true })
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.FRAME), 1)
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.RESIZE), 1)
   assert.ok(host.elements.some(element => typeof element.renderAfter === "function"))
   host.renderer.emit(core.CliRenderEvents.FRAME)
   assert.equal(host.samples.length, 1)
-  assert.equal((host.samples[0] as { stage: string }).stage, "frame")
-  assert.equal((host.samples[0] as { eligible: boolean }).eligible, false, "physical observations grant no approval eligibility")
+  assert.equal(host.samples[0]!.stage, "frame")
+  assert.equal(host.samples[0]!.eligible, false, "physical observations grant no approval eligibility")
   await Promise.resolve()
   host.dispose()
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.FRAME), 0)
   assert.equal(host.renderer.listenerCount(core.CliRenderEvents.RESIZE), 0)
 })
 
-test("the production Unsafe footer renders Checking and working Cancel before arming, but not beyond the cap", () => {
-  for (const steerable of [true, false]) {
-    const elements: any[] = [], calls: string[] = []
-    const color = core.RGBA.fromInts(255, 255, 255)
-    const resolve = (value: any): any => typeof value === "function" ? resolve(value()) : value
-    const dependencies: Record<string, any> = {
-      "solid-js": { ...solid, Show: (props: any) => props.when ? props.children : undefined,
-        Match: (props: any) => props, Switch: (props: any) => props.children.find((child: any) => child.when)?.children },
-      "@opentui/core": core,
-      "@opentui/solid": {
-        createElement(type: string) { const node = { type, children: [] }; elements.push(node); return node },
-        createTextNode(text: string) { return text },
-        createComponent(component: any, props: any) { return component(props) },
-        insert(parent: any, value: any) { parent.children.push(resolve(value)) },
-        insertNode(parent: any, value: any) { parent.children.push(value) },
-        use(ref: any, value: any) { ref(value) },
-        setProp(node: any, key: string, value: any) { node[key] = value; return value },
-        effect(fn: any) { fn({}) }, memo: (fn: any) => fn,
-      },
-      "./display-text.js": { displayText }, "./appearance.js": {},
-      "./review-description.js": {}, "./host-review-metadata.js": {},
-      "./review-geometry.js": {}, "./ui-text.js": { uiText }, "./usage.js": {}, "./review-lines.js": reviewLines,
+for (const safe of [true, false]) {
+  const rating = safe ? "Safe" : "Unsafe"
+  const decision = safe ? { autoDecision: "once" } as const
+    : { autoDecision: "reject", steerable: true, steering: "Ask first." } as const
+  for (const phase of ["before arming", "waiting", "checking"] as const) test(`${rating} ${phase} shows disabled Checking and Cancel for the exact attempt`, () => {
+    const view = phase === "before arming"
+      ? completed(safe, safe ? { autoApproval: { status: "checking" } } : { steerable: true })
+      : completed(safe, { ...decision, autoApproval: { status: phase } })
+    const host = panelFixture(view)
+    assert.deepEqual(host.labels, ["Checking…", "Cancel"])
+    host.press(0)
+    assert.deepEqual(host.calls, [])
+    host.press(1)
+    assert.deepEqual(host.calls, [["held", "attempt-1", "cancel"]])
+  })
+
+  test(`${rating} countdown buttons retain their original attempt after a replacement`, async t => {
+    const viewer = viewerFixture()
+    t.after(() => viewer.life.stop())
+    const countdown = (attempt: string) => completed(safe, { ...decision, autoApproval: { status: "countdown", seconds: 3 } }, attempt)
+    const select = (view: ReturnType<typeof countdown>) => {
+      viewer.snapshot.views = [{ root: "root", head: true, attempt: view.review, view }]
     }
-    const module = { exports: {} as any }
-    new Function("require", "module", "exports", compiled.code)((name: string) => {
-      assert.ok(name in dependencies, name)
-      return dependencies[name]
-    }, module, module.exports)
-    module.exports.HostReviewFooter({
-      context: { theme: { text: { muted: color, action: { primary: { focused: color } }, feedback: { warning: { base: color } } },
-        background: { raised: { high: color } }, border: { base: color } } },
-      view: { request: { id: "held" }, assessment: { safe: false }, steerable },
-      enabled: true, approvals: false, ref() {},
-      onApprove: () => calls.push("approve"), onCancel: (id: string) => calls.push(id),
-    })
-    const text = (node: any): string => typeof node === "string" ? node : (node?.children ?? []).map(text).join("")
-    const buttons = elements.filter(node => node.onMouseUp)
-    assert.deepEqual(buttons.map(text), steerable ? ["Checking…", "Cancel"] : [])
-    if (steerable) {
-      buttons[0].onMouseUp({ button: 0, stopPropagation() {} })
-      assert.deepEqual(calls, [], "Checking is genuinely disabled")
-      buttons[1].onMouseUp({ button: 0, stopPropagation() {} })
-      assert.deepEqual(calls, ["held"], "the actual Cancel handler addresses the pending request")
-    }
-  }
+    const first = countdown("attempt-1"), next = countdown("attempt-2")
+    for (const queue of [viewer.native, viewer.pending]) queue.set("root", [request])
+    select(first)
+    await viewer.refresh()
+    assert.equal(viewer.runtime.selected()?.view, first)
+    const old = panelFixture(first, viewer)
+    assert.deepEqual(old.labels, [safe ? "Allowed in 3s" : "Rejected in 3s", "Cancel"])
+    select(next)
+    assert.equal(viewer.runtime.selected()?.view, next)
+    old.press(0)
+    old.press(1)
+    assert.deepEqual(old.calls, [["held", "attempt-1", "expedite"], ["held", "attempt-1", "cancel"]])
+    const controls = () => viewer.calls.filter(call => call.method === "control").map(call => call.input)
+    assert.deepEqual(controls(), [], "late clicks cannot control the replacement")
+    const current = panelFixture(next, viewer)
+    current.press(0)
+    current.press(1)
+    assert.deepEqual(controls(), ["expedite", "cancel"].map(action =>
+      ({ permissionID: "held", sessionID: "root", attempt: "attempt-2", action })))
+  })
+}
+
+test("advisory reports and Unsafe reports beyond the steering cap have no automatic controls", () => {
+  for (const safe of [true, false]) assert.deepEqual(panelFixture(completed(safe)).labels, [])
+  const capped = completed(false)
+  capped.assessment = { ...capped.assessment!, steering: "Ask first." }
+  assert.deepEqual(panelFixture(capped).labels, [])
 })
