@@ -40,7 +40,7 @@ export interface DecisionIdentity {
   location: { directory: string; workspaceID?: string }
   request: { id: string; sessionID: string; action: string; resources: readonly string[]; save?: readonly string[]; metadata?: JSONValue
     source?: { assistantID: string; id: string }; message?: string }
-  invocation: { assistantID: string; callID: string; tool: string; input: JSONValue }
+  invocation: { assistantID: string; callID: string; tool: string; input: JSONValue; codemode?: boolean }
   /** Canonical candidate tool/input encodings, hashed before ledger persistence. */
   candidates?: readonly string[]
 }
@@ -58,6 +58,7 @@ export function decisionFingerprint(identity: DecisionIdentity): string {
     source: identity.request.source ? [identity.request.source.assistantID, identity.request.source.id] : null,
     message: identity.request.message ?? null,
     invocation: [identity.invocation.assistantID, identity.invocation.callID, identity.invocation.tool, digest(identity.invocation.input)],
+    ...(identity.invocation.codemode !== undefined && { codemode: identity.invocation.codemode }),
     candidates: identity.candidates ? [...identity.candidates].sort() : null,
   })
   return createHash("sha256").update(encoded).digest("hex")

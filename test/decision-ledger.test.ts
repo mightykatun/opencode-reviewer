@@ -28,6 +28,8 @@ test("canonical JSON and fingerprints are deterministic, versioned and free of r
   const first = decisionFingerprint(identity)
   assert.equal(first, decisionFingerprint({ ...identity, request: { ...identity.request, resources: ["echo hi"] } }))
   assert.notEqual(first, decisionFingerprint({ ...identity, invocation: { ...identity.invocation, input: { command: "echo bye" } } }))
+  const mode = (codemode: boolean) => decisionFingerprint({ ...identity, invocation: { ...identity.invocation, codemode } })
+  assert.equal(new Set([first, mode(false), mode(true)]).size, 3, "direct, Code Mode and unknown observations bind separately")
   assert.notEqual(first, decisionFingerprint({ ...identity, request: { ...identity.request, id: "per_2" } }))
   assert.notEqual(first, decisionFingerprint({ ...identity, candidates: ["call_2"] }))
   assert.equal(decisionFingerprint({ ...identity, candidates: ["b", "a"] }), decisionFingerprint({ ...identity, candidates: ["a", "b"] }))

@@ -415,7 +415,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const fingerprints = new Map<string, ReviewedAttribution & { value: string; candidates?: string[] }>()
     const fingerprintOf = (snapshot: HostRequestSnapshot, invocation: HostInvocation, candidates?: string[]) => decisionFingerprint({
       location, request: snapshot.request,
-      invocation: { assistantID: invocation.assistantID, callID: invocation.callID, tool: invocation.tool, input: invocation.input },
+      invocation,
       ...(candidates ? { candidates } : {}),
     })
     const fingerprint = (request: HostPendingRequest) => {
@@ -426,8 +426,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const recordFingerprint = (request: HostPendingRequest, evidence: HostReviewEvidence, invocation: HostInvocation) => {
       const snapshot = snapshots.get(request.id)
       if (!snapshot || "unavailable" in request || !snapshot.request.source) return
-      // Code Mode candidates enter as canonical tool and input encodings of the pre-image only.
-      const candidates = evidence.kind === "tool" && evidence.codeMode ? evidence.codeMode.candidates.map(call => canonicalJSON({ tool: call.tool, input: call.input as never })) : undefined
+      // Bind the observed definition mode without storing tool definitions or executor data.
+      const candidates = evidence.kind === "tool" ? evidence.codeMode?.candidates.map(({ tool, input, codemode }) =>
+        canonicalJSON({ tool, input, ...(codemode !== undefined && { codemode }) })) : undefined
       const value = fingerprintOf(snapshot, invocation, candidates)
       fingerprints.set(request.id, { value, root: evidence.conversation.root, project: evidence.project, ...(candidates ? { candidates } : {}) })
       if (fingerprints.size > MAX_TRACKED_IDS) for (const id of fingerprints.keys()) { if (snapshots.has(id)) continue; fingerprints.delete(id); if (fingerprints.size <= MAX_TRACKED_IDS) break }
