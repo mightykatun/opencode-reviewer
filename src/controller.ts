@@ -8,7 +8,6 @@ import type { SessionModeGate } from "./session-mode.js"
 import { SCANNER_INTERVAL_MS } from "./appearance.js"
 import { reviewStage } from "./deadline.js"
 import { reviewFailureText } from "./review-failure-text.js"
-import { conversationRoot } from "./route-approval.js"
 import { ReviewAdmission, type ReviewEvaluation } from "./review-admission.js"
 import type { NativeApprovalTransport, NativeDecision } from "./host-permissions.js"
 import { ApprovalTransaction } from "./approval-transaction.js"
@@ -119,8 +118,6 @@ export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
   nativeApproval?: NativeApproval<R>
   clock?: ApprovalClock
   modes?: SessionModeGate
-  /** Public host metadata resolves conversation ancestry, never queue order. */
-  session?: (id: string) => { id: string; parentID?: string } | undefined
   /** Classification is host-owned. Missing predicates admit no review work. */
   candidate?: (request: R, options: ReviewOptions) => boolean
   /** Current server automation policy. False is a
@@ -163,7 +160,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private nativeApproval?: NativeApproval<R>
   private time: ApprovalClock
   private modes?: SessionModeGate
-  private session?: ControllerOptions<R>["session"]
   private candidate: NonNullable<ControllerOptions<R>["candidate"]>
   private approvalReady?: ControllerOptions<R>["approvalReady"]
   private manualOnly?: ControllerOptions<R>["manualOnly"]
@@ -176,7 +172,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private cancelRecord?: ControllerOptions<R>["cancelled"]
   constructor(private evaluate: Evaluate<R>, private changed: ((views: View<R>[]) => void) | { invalidate(): void },
     { reviewOptions = { reviewBash: true, reviewEdits: true }, nativeApproval, clock: time = clock, modes,
-      onApproval, onLifecycle, session, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
+      onApproval, onLifecycle, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
       sessionHead, reserve, cancelled, manualOnly }: ControllerOptions<R> = {}) {
     this.manualOnly = manualOnly
     this.unavailable = unavailable
@@ -190,7 +186,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     this.nativeApproval = nativeApproval
     this.time = time
     this.modes = modes
-    this.session = session
     this.candidate = candidate
     this.approvalReady = approvalReady
     this.approvalObserver = onApproval
@@ -488,7 +483,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       || entry.fastApproval || (this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
       || (this.modes && (entry.root === undefined || !this.modes.enabled(entry.root)))) return "pending"
     try {
-      const root = entry.root ?? (this.session ? conversationRoot(entry.view.request.sessionID, this.session) : entry.view.request.sessionID)
+      // Mode-less controllers have no ancestry provider and treat sessions independently.
+      const root = this.modes ? entry.root : entry.view.request.sessionID
       if (!root || this.headFor(entry) !== entry.view.request.id) return "pending"
       return this.approvalReady(entry.view.request, root) ? "ready" : "pending"
     } catch { return "pending" }

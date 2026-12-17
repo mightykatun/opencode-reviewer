@@ -107,9 +107,7 @@ test("a child arriving behind fanout64 waits its FIFO turn without preempting ac
 
 test("session heads do not reorder FIFO evidence admission within their conversation root", async t => {
   const f = fixture(t, { modes: gate(session => session === "busy" ? "busy" : "ses_Z_root"),
-    sessionHead: session => session === "ses_A_child" ? "per_z" : "per_a",
-    session: session => ({ id: session, ...(session === "ses_A_child" ? { parentID: "ses_Z_root" }
-      : session === "ses_0_deep" ? { parentID: "ses_A_child" } : {}) }) })
+    sessionHead: session => session === "ses_A_child" ? "per_z" : "per_a" })
   for (let i = 0; i < 4; i++) f.controller.asked(request(`busy-${i}`, "busy"))
   await settle()
   for (let i = 0; i < 64; i++) f.controller.asked(request(id(i), "ses_0_deep"))
@@ -140,8 +138,7 @@ test("root round-robin bounds other-root latency despite fanout64 and continued 
 })
 
 test("completed session heads cannot let later child arrivals starve same-root waiters", async t => {
-  const f = fixture(t, { modes: gate(() => "ses_Z_root"),
-    session: session => ({ id: session, ...(session === "ses_A_child" ? { parentID: "ses_Z_root" } : {}) }) })
+  const f = fixture(t, { modes: gate(() => "ses_Z_root") })
   for (let i = 0; i < 5; i++) f.controller.asked(request(id(i), "ses_A_child"))
   await settle()
   f.finish(0); await settle()

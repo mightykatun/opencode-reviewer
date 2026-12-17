@@ -12,9 +12,6 @@ const safe = { safe: true, desc: "Reads fixture data." }
 const request = (id: string, sessionID = "root", action = "shell", source = true): HostRequest => Object.freeze({
   id, sessionID, action, resources: Object.freeze(["pwd"]),
   ...(source ? { source: Object.freeze({ assistantID: "assistant", id: `call-${id}` }) } : {}) })
-const sessions = new Map([["root", { id: "root" }], ["child", { id: "child", parentID: "root" }],
-  ["deep", { id: "deep", parentID: "child" }]])
-const session = (id: string) => sessions.get(id)
 const candidate: NonNullable<ControllerOptions["candidate"]> = (value, options) => value.action === "shell" && !!value.source && options.reviewBash
 
 test("controller default types and native submission retain native acknowledgement results", () => {
@@ -27,7 +24,7 @@ test("controller default types and native submission retain native acknowledgeme
 test("readonly native requests retain exact types through advisory evaluation and lifecycle facts", async t => {
   const values: HostRequest[] = [], facts: ReviewLifecycleFact[] = [], publications: View[][] = []
   const evaluate: Evaluate = async (value, _signal, identified) => { values.push(value); identified(); return safe }
-  const controller = new Controller(evaluate, views => { publications.push(views) }, { candidate, session,
+  const controller = new Controller(evaluate, views => { publications.push(views) }, { candidate,
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true }, onLifecycle: fact => { facts.push(fact) } })
   t.after(() => controller.dispose())
   const native = request("shell"), custom = request("custom", "root", "shell", false), edit = request("edit", "root", "edit")
@@ -58,7 +55,7 @@ for (const field of ["resources", "session"] as const) test(`changed ${field} du
   let finish!: (value: typeof safe) => void, writes = 0
   const result = new Promise<typeof safe>(resolve => { finish = resolve })
   const controller = new Controller<HostRequest>((_request, _signal, identify) => { identify(); return result }, () => {}, {
-    candidate, session, sessionHead: sessionID => sessionID === native.sessionID ? native.id : undefined,
+    candidate, sessionHead: sessionID => sessionID === native.sessionID ? native.id : undefined,
     approvalReady: () => true, reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true },
     nativeApproval: { verify: async () => [native], once: async () => { writes++; return { status: "uncertain" } } },
   })
@@ -86,7 +83,7 @@ test("per-session heads honor external order and disabled blockers while descend
     snapshots.push([...queue])
     return queue.find(value => value.sessionID === sessionID)?.id
   }
-  const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, session, sessionHead,
+  const controller = new Controller(async value => { started.push(value.id); return safe }, () => {}, { candidate, sessionHead,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: false, autoApprove: true }, approvalReady: () => true,
     nativeApproval: { verify: async (_signal, req) => queue.filter(value => value.sessionID === req.sessionID),
@@ -116,7 +113,7 @@ test("controller retains an approved descendant response without making it a pen
     progress({ attempt: 0, phase: "evaluating" })
     progress({ attempt: 0, phase: "streaming", preview: safe })
     return result
-  }, () => {}, { candidate, session,
+  }, () => {}, { candidate,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
     approvalReady: value => value === deep,
@@ -147,7 +144,7 @@ test("controller retains an approved descendant response without making it a pen
 for (const observation of ["missing", "throwing"] as const) test(`${observation} session head cannot invent approval priority`, async t => {
   const root = request("root")
   let writes = 0
-  const controller = new Controller(async () => safe, () => {}, { candidate, session,
+  const controller = new Controller(async () => safe, () => {}, { candidate,
     sessionHead: observation === "missing" ? undefined : () => { throw Error("unavailable") },
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true }, approvalReady: () => true,
     nativeApproval: { verify: async () => [root], once: async () => { writes++; return { status: "submitted" } } },

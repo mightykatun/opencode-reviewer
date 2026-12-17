@@ -15,7 +15,6 @@ import { PendingRefresh } from "./pending-refresh.js"
 import { SessionModes, SessionModeStore } from "./session-mode.js"
 import { SessionInstructionsStore } from "./session-instructions.js"
 import { SessionAncestry } from "./session-ancestry.js"
-import { RouteSessions } from "./route-approval.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { localStateRoot, historyStateRoot } from "./local-state.js"
 import { createCompanionServer, type CompanionServer } from "./companion-reads.js"
@@ -155,12 +154,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const sameLocation = (value: { directory: string; workspaceID?: string } | undefined) =>
     !!value && value.directory === location.directory && (value.workspaceID ?? undefined) === (location.workspaceID ?? undefined)
   // Sessions are addressed by ID and a parent may live at another location.
-  const routes = new RouteSessions(() => undefined)
   const ancestry = new SessionAncestry(async (id, signal) => {
     const session = await owned(ctx.session.get({ sessionID: id }, { signal }))
     signal.throwIfAborted()
     if (session.id !== id) return
-    routes.remember(session)
     return session
   })
   // Mode records belong to the root's own location, so a descendant reviewed at another
@@ -500,7 +497,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         },
       })
     }, { invalidate: changed }, {
-      reviewOptions: config, modes, session: id => routes.get(id), checkpoint: continuity,
+      reviewOptions: config, modes, checkpoint: continuity,
       unavailable: request => "unavailable" in request ? uiText.review.evidenceUnavailable : undefined,
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.
       // The ledger needs this owner's observed birth and the recorded fingerprint.
@@ -594,7 +591,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           eventOwners.delete(data.requestID)
         } else if (event.type === "session.deleted") {
           const id = (event.data as { sessionID: string }).sessionID
-          routes.deleted(id); followUps.deleted(id)
+          followUps.deleted(id)
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
         }
