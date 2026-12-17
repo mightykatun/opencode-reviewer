@@ -19,7 +19,7 @@ const rate = (input: number) => ({ input, output: input * 2, cache: { read: 0, w
 
 test("retrieval retries and forced finish stay on their own connection, then verdict corrections use the judge", async () => {
   const config = parseConfig({ ...base, retrievalBaseURL: "https://scout.invalid/v1", retrievalModel: "scout",
-    retrievalApiKeyEnv: "SCOUT_KEY" })
+    retrievalApiKeyEnv: "SCOUT_KEY", reasoningEffort: "high" })
   const requests: { url: string; body: any; authorization: string | null }[] = []
   const replies = [new Response("", { status: 503 }), Response.json(completion("Enough context.")), Response.json(finish()),
     Response.json(completion("bad assessment")), Response.json(verdict())]
@@ -44,6 +44,8 @@ test("retrieval retries and forced finish stay on their own connection, then ver
   assert.deepEqual(requests[2]!.body.tool_choice, { type: "function", function: { name: "finish" } })
   assert.ok(requests.slice(0, 3).every(request => request.body.stream === false && request.body.tools))
   assert.ok(requests.slice(3).every(request => request.body.tools === undefined))
+  assert.ok(requests.every(({ body }) => !("reasoning" in body)))
+  assert.deepEqual(requests.map(({ body }) => body.reasoning_effort), [undefined, undefined, undefined, "high", "high"])
   assert.equal(requests[4]!.body.messages[2].content, "bad assessment")
   assert.deepEqual(amounts, [
     { input: 10, output: 2, cost: 0.000014 }, { input: 10, output: 2, cost: 0.000014 },
@@ -52,6 +54,29 @@ test("retrieval retries and forced finish stay on their own connection, then ver
   assert.deepEqual(result.usage, { cost: 0.000014 + 0.000014 + 0.0014 + 0.0014 })
   assert.equal(result.metadata?.configuredModel, "judge")
   assert.equal(result.metadata?.provider, base.baseURL)
+})
+
+test("retrieval effort follows the normalized endpoint and model independently of credentials", async () => {
+  const router = "https://openrouter.ai/api/v1"
+  for (const [options, expected, key] of [
+    [{ retrievalModel: "scout" }, {}, "judge-key"],
+    [{ retrievalBaseURL: router }, {}, undefined],
+    [{ retrievalBaseURL: "HTTPS://JUDGE.INVALID:443/v1///", retrievalApiKey: "other" }, { reasoning_effort: "high" }, "other"],
+    [{ retrievalModel: "scout", retrievalReasoningEffort: "none" }, { reasoning_effort: "none" }, "judge-key"],
+    [{ retrievalBaseURL: router, retrievalReasoningEffort: "low" }, { reasoning: { effort: "low" } }, undefined],
+  ] as const) {
+    const requests: { fields: Record<string, unknown>; key: string | null }[] = []
+    await review(shellEvidence(), parseConfig({ ...base, reasoningEffort: "high", ...options }), signal(), {
+      retrieval: executor, fetcher: async (_, init) => {
+        const body = JSON.parse(String(init?.body))
+        const fields = Object.fromEntries(Object.entries(body).filter(([name]) => name.startsWith("reasoning")))
+        requests.push({ fields, key: new Headers(init?.headers).get("Authorization") })
+        return Response.json(body.tools ? finish() : verdict())
+      },
+    })
+    assert.deepEqual(requests, [{ fields: expected, key: key ? `Bearer ${key}` : null },
+      { fields: { reasoning_effort: "high" }, key: "Bearer judge-key" }])
+  }
 })
 
 test("credential inheritance and retrieval overrides affect only the retrieval POST", async () => {

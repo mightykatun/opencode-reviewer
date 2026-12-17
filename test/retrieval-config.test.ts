@@ -7,6 +7,7 @@ const main = {
   model: "judge",
   apiKey: "main-key",
   apiKeyEnv: "MAIN_KEY",
+  reasoningEffort: undefined,
 }
 
 test("retrieval settings are optional, normalized, and leave root defaults unchanged", () => {
@@ -47,7 +48,7 @@ test("retrieval defaults to the main connection and model-only overrides inherit
 test("a different endpoint never inherits main credentials", () => {
   const config = parseConfig({ ...main, retrievalBaseURL: "https://other.example/v1/" })
   assert.deepEqual(retrievalConnection(config), { baseURL: "https://other.example/v1", model: "judge",
-    apiKey: undefined, apiKeyEnv: undefined })
+    apiKey: undefined, apiKeyEnv: undefined, reasoningEffort: undefined })
 })
 
 test("retrieval credentials form an independent pair without changing the main connection", () => {
@@ -55,7 +56,8 @@ test("retrieval credentials form an independent pair without changing the main c
   assert.deepEqual(retrievalConnection(envOnly), { ...main, apiKey: undefined, apiKeyEnv: "RETRIEVAL_KEY" })
   const both = parseConfig({ ...main, retrievalApiKey: "retrieval-key", retrievalApiKeyEnv: "RETRIEVAL_KEY" })
   assert.deepEqual(retrievalConnection(both), { ...main, apiKey: "retrieval-key", apiKeyEnv: "RETRIEVAL_KEY" })
-  assert.deepEqual({ baseURL: both.baseURL, model: both.model, apiKey: both.apiKey, apiKeyEnv: both.apiKeyEnv }, main)
+  assert.deepEqual({ baseURL: both.baseURL, model: both.model, apiKey: both.apiKey, apiKeyEnv: both.apiKeyEnv,
+    reasoningEffort: both.reasoningEffort }, main)
 })
 
 test("an explicitly configured equivalent normalized endpoint inherits main credentials", () => {

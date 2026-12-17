@@ -67,7 +67,7 @@ export function retrievalConnection(config: Config): ModelConnection {
   const reasoningEffort = config.retrievalReasoningEffort ?? (baseURL === config.baseURL && model === config.model ? config.reasoningEffort : undefined)
   return { baseURL, model,
     apiKey: inherit ? config.apiKey : config.retrievalApiKey,
-    apiKeyEnv: inherit ? config.apiKeyEnv : config.retrievalApiKeyEnv, ...(reasoningEffort ? { reasoningEffort } : {}) }
+    apiKeyEnv: inherit ? config.apiKeyEnv : config.retrievalApiKeyEnv, reasoningEffort }
 }
 
 export type ReviewOptions = Pick<Config, "reviewBash" | "reviewEdits"> & Partial<Pick<Config,
