@@ -601,7 +601,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
         }
-        void refresh.refresh()
+        if (!replacing) void refresh.refresh()
       },
       async dispose() {
         clearInterval(timer)
@@ -613,7 +613,6 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         followUps.clear()
       },
     }
-    void refresh.refresh()
     return engineInstance
   }
 
@@ -646,9 +645,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             return
           }
           engine = createEngine(generation, verified, id)
-          replacing = false
           startDelay = 250
           for (const event of buffered.splice(0)) engine.event(event)
+          replacing = false
+          void engine.refresh.refresh()
           changed()
           return
         }
@@ -763,8 +763,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     if (!engine) return { enabled: false, reason: "engine" }
     return { enabled: true }
   }
-  /** Validation text may name keys. Anything that looks like a path stays on the server. */
-  const publicError = (text: string | undefined) => text && !/[\\/]/.test(text) ? text : text ? "Reviewer policy invalid" : undefined
+  // Detailed validation errors can contain user-chosen values and remain local.
+  const publicError = (text: string | undefined) => text ? "Reviewer policy invalid" : undefined
   const snapshot = (): ReviewerSnapshot => {
     const generation = watcher.current
     const tui = generation?.tui ? { ...fields(generation.tui, "notify", "notifySound", "staleReminderSeconds", "notifications"),

@@ -72,7 +72,10 @@ function fakeHost(echoReplies = false, home = location) {
     },
     session: { get: async ({ sessionID }: { sessionID: string }) => { const found = sessions.get(sessionID); if (!found) throw new Error("Session not found"); return found } },
     event: { subscribe: (options: { signal: AbortSignal }) => ({ async *[Symbol.asyncIterator]() {
-      for await (const [event] of on(events, "native", options)) yield event
+      for await (const [event] of on(events, "native", options)) {
+        if (event === null) return
+        yield event
+      }
     } }) },
   } as unknown as Plugin.Context
   const call = { signal: new AbortController().signal, error: (type: string, message: string, data: unknown) => { throw Object.assign(new Error(message), { type, data }) } }
@@ -86,7 +89,8 @@ function fakeHost(echoReplies = false, home = location) {
     project: { list: async () => [{ id: "registered", canonical: project.canonical }] },
     worktree: { list: async () => [{ directory: project.directory }] },
   }
-  return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory, verification }
+  const service = { url: "http://fake", client }
+  return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory, verification, service }
 }
 
 async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { stateRoot?: string; policy?: object; hosting?: boolean; echoReplies?: boolean; history?: ServerRuntimeDependencies["history"]; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
@@ -100,7 +104,7 @@ async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { 
   let runtime!: ServerRuntime
   await life.start(async () => {
     runtime = await setupServerRuntime(host.ctx, life, { policyFile: policy, registrationFile: path.join(dir, "service.json"), stateRoot: options.stateRoot ?? dir, ledger: options.ledger ? options.ledger(dir) : null, accounting: options.history ? undefined : null, history: options.history,
-      hosting: { discover: async () => options.hosting === false ? undefined : { url: "http://fake", auth: undefined }, makeClient: () => host.client as never, pid: process.pid } })
+      hosting: { discover: async () => options.hosting === false ? undefined : { url: host.service.url, auth: undefined }, makeClient: () => host.service.client as never, pid: process.pid } })
   })
   return { ...host, runtime, life, policy, dir }
 }
@@ -226,6 +230,65 @@ test("native stream loss fences an armed decision and stale inventories until th
   assert.equal(engine.controller.expeditable(request.id), true)
   assert.equal(f.runtime.engine(), engine)
   assert.equal(engine.controller.views[0]!.review, attempt, "recovery does not re-review or replace the countdown owner")
+})
+
+test("a permission born between live subscriptions stays manual after recovery", async t => {
+  const waits = reconnectSleeps(t), ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const baseURL = await safeJudge(t)
+  const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: { ...serverPolicy, baseURL, retrieval: false } } })
+  f.push(null)
+  await until("subscription gap", () => waits.length === 1)
+  const request = shellRequest("missed")
+  captureShell(f, request)
+  f.pending.push(request)
+  assert.equal(f.push(birth(request.id)), false)
+  waits[0]!.release()
+  const engine = f.runtime.engine()!
+  await until("reconciled missed request", () => engine.controller.views[0]?.status === "complete")
+  await engine.refresh.refresh()
+  assert.equal(ledger.read(key(request.id)), undefined)
+  assert.equal(engine.controller.views[0]?.autoApproval?.status, "failed")
+  assert.equal(engine.controller.views[0]?.approvalPendingConfirmed, true)
+  assert.deepEqual(f.replies, [])
+})
+
+test("a new verified host and changed ledger health replace the draining engine together", async t => {
+  const native = timers.setTimeout
+  let reverify!: () => void
+  t.mock.method(timers, "setTimeout", (ms: number, value: unknown, options: { signal: AbortSignal }) => {
+    if (ms !== 30000) return native(ms, value, options)
+    return new Promise<void>(resolve => {
+      reverify = resolve
+      options.signal.addEventListener("abort", () => resolve(), { once: true })
+    })
+  })
+  const db = new DatabaseSync(":memory:")
+  const f = await runtimeFixture(t, { ledger: () => new DecisionLedger(db), policy: { server: serverPolicy } })
+  const old = f.runtime.engine()!, hold = holdNextInventory(f)
+  void old.refresh.refresh()
+  await hold.started
+  const stale = t.mock.method(f.inventory, "read")
+  const fresh = t.mock.fn(async () => ({ location, data: [] }))
+  try {
+    await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, model: "pending" } }))
+    await until("disposal", () => !f.runtime.engine())
+    f.service.client = { ...f.client, permission: { request: { list: fresh } } }
+    f.service.url = "http://replacement"
+    reverify()
+    await until("hosting replaced", () => {
+      const hosting = f.runtime.hosting()
+      return hosting.status === "verified" && hosting.url === f.service.url
+    })
+    db.exec("PRAGMA query_only=ON")
+    f.push(birth("refused"))
+    await until("ledger unhealthy", () => f.runtime.snapshot().automation?.unavailable === "ledger")
+  } finally { hold.release() }
+  await until("replacement inventory", () => fresh.mock.callCount() > 0)
+  assert.equal(f.runtime.engine()?.client, f.service.client)
+  assert.equal(stale.mock.callCount(), 0)
+  assert.equal(fresh.mock.callCount(), 1)
+  assert.equal(f.runtime.snapshot().automation?.autoApprove, false)
+  assert.deepEqual(f.replies, [])
 })
 
 for (const phase of ["an active engine", "no engine", "an engine being replaced"]) {
@@ -474,6 +537,16 @@ test("without an engine failed native resolutions recover only for the original 
   ledger.fingerprint(key("live"), f.runtime.nonce, "validated")
   await until("deferred reply committed", () => ledger.read(key("live"))?.state === "resolved")
   assert.equal(ledger.read(key("reused"))?.state, "observed")
+})
+
+test("unknown policy keys stay local even when they contain no path separators", async t => {
+  const secret = "synthetic_private_selector"
+  const f = await runtimeFixture(t, { policy: { server: { ...serverPolicy, [secret]: true }, tui: { [secret]: true } } })
+  const snapshot = f.runtime.snapshot()
+  assert.equal(snapshot.reviewError, "Reviewer policy invalid")
+  assert.equal(snapshot.tuiError, "Reviewer policy invalid")
+  assert.ok(!JSON.stringify(snapshot).includes(secret))
+  assertWireOutput("snapshot", snapshot)
 })
 
 test("without a policy file the server identifies itself but reviews nothing", async t => {
@@ -845,7 +918,7 @@ for (const action of ["remove", "dispose", "overflow"]) test(`policy drain with 
   }
 })
 
-for (const race of ["front", "cancel", "stream loss"]) test(`an older verification cannot republish a displaced head after ${race}`, async t => {
+for (const race of ["front", "cancel", "stream loss", "timeout"]) test(`an older verification cannot republish a displaced head after ${race}`, async t => {
   const baseURL = await safeJudge(t)
   const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
   const pairing = t.mock.method(SteeringFollowUps.prototype, "asked")
@@ -856,6 +929,8 @@ for (const race of ["front", "cancel", "stream loss"]) test(`an older verificati
   f.push(birth(request.id))
   await until("armed", () => engine.controller.expeditable(request.id))
   const hold = holdVerification(f)
+  let now = performance.now()
+  if (race === "timeout") t.mock.method(performance, "now", () => now)
   const write = engine.controller.approveNow(request.id)
   await hold.started
   try {
@@ -865,6 +940,7 @@ for (const race of ["front", "cancel", "stream loss"]) test(`an older verificati
     f.inventory.read = async () => { throw Error("Later reads unavailable") }
     if (race === "cancel") assert.ok(engine.controller.cancelAutoApproval(request.id))
     if (race === "stream loss") engine.event({ type: "stream.lost" })
+    if (race === "timeout") now += 5001
     pairing.mock.resetCalls()
   } finally { hold.release() }
   await write
