@@ -1,16 +1,14 @@
-import { randomUUID } from "node:crypto"
 import type { Config } from "./config.js"
 import { DeadlineError, remainingTime, reviewStage, withDeadline } from "./deadline.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import type { JSONObject, JSONValue } from "./host-types.js"
 import { RETRIEVAL_CONTRACT, type PromptSet } from "./prompts.js"
-import { abortable, cancelBody, modelApiKey, responseText } from "./chat-transport.js"
+import { abortable, cancelBody, chatTransport, modelApiKey, responseText, type ChatDependencies } from "./chat-transport.js"
 import { isOpenRouter, reasoningRequest } from "./model-endpoint.js"
-import { AssessmentStreamError, httpFailure, networkFailure, transientFailure, TransportRetries } from "./transport-retry.js"
+import { AssessmentStreamError, httpFailure, transientFailure, TransportRetries } from "./transport-retry.js"
 import { TransportOwnership, transportOwnership } from "./transport-ownership.js"
 import { leadingLines, lineCount } from "./truncate.js"
-import { sumUsage, usageAttempt, type PricingLookup, type Usage } from "./usage.js"
-import type { ReviewAttemptEvent } from "./types.js"
+import type { Usage } from "./usage.js"
 import { retrievalArguments, type RetrievalToolName } from "./retrieval-arguments.js"
 import { RetrievalLimit, RetrievalRequests, RetrievalResults, retrievalLimits, type RetrievalLimits } from "./retrieval-limits.js"
 import { askContext, askContextTool, clarificationEnabled, clarificationQuestions, invalidQuestions, type ContextAsker } from "./clarification.js"
@@ -107,14 +105,8 @@ function parseTurn(envelope: unknown): { message: Record<string, unknown>; calls
   return { message, calls }
 }
 
-interface Dependencies {
-  fetcher: typeof fetch
+interface Dependencies extends ChatDependencies {
   environment?: NodeJS.ProcessEnv
-  pricing?: PricingLookup
-  onUsage?: (usage: Usage) => void
-  onRetry?: () => unknown
-  observe: (event: ReviewAttemptEvent) => void
-  review: string
   progress: (phase: "retrieving" | "retrieval-retrying" | "asking") => void
   executor: RetrievalExecutor
   /** Offered only when clarificationEnabled holds for this review. */
@@ -138,7 +130,8 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
   const requests = new RetrievalRequests(limits, (messages, forced) => ({ model: config.model, messages, tools,
     ...(forced ? { tool_choice: { type: "function", function: { name: "finish" } } } : {}),
     max_tokens: config.maxOutputTokens, ...reasoningRequest(config), stream: false }))
-  let posts = 0, usage: Usage | undefined, rounds = 0, toolCalls = 0, asked = false
+  const transport = chatTransport("Retrieval", config, deps)
+  let rounds = 0, toolCalls = 0, asked = false
   let selection: Selection | undefined, endReason: RetrievalEndReason = "no-finish", stopDetail = ""
   let completionFailure: RetrievalCompletionError | undefined
   let key: string | undefined
@@ -157,52 +150,28 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
       if (attempt) deps.progress("retrieving")
       stage.throwIfAborted()
       request.charge()
-      const accounting = usageAttempt(config.baseURL, config.model, deps.pricing, deps.onUsage), attemptID = randomUUID()
-      const requestAbort = new AbortController()
-      let failure: unknown, dispatched = false
+      let failure: unknown
       try {
-        let response: Response
-        try {
-          dispatched = true
-          let pending: Promise<Response>
-          try {
-            pending = deps.fetcher(`${config.baseURL}/chat/completions`, { method: "POST", redirect: "error",
-              signal: AbortSignal.any([stage, requestAbort.signal]),
-              headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, body: request.body })
-          } finally {
-            deps.observe({ type: "dispatched", review: deps.review, attempt: attemptID, retry: attempt ? "transport" : "initial" })
-            if (attempt) { try { void Promise.resolve(deps.onRetry?.()).catch(() => {}) } catch {} }
-          }
-          response = await abortable(pending, stage, ownership, cancelBody)
-        } catch (error) {
-          stage.throwIfAborted()
-          throw networkFailure(error, "Retrieval network request failed")
-        }
-        if (!response.ok) {
-          ownership.track(cancelBody(response))
-          const failed = httpFailure(response)
-          if (!transientFailure(failed)) throw new RetrievalStop("tools-rejected", `Retrieval endpoint rejected the request (HTTP ${response.status})`)
-          throw failed
-        }
-        let envelope: unknown
-        try { envelope = JSON.parse(await responseText(response, stage, ownership)) }
-        catch (error) {
-          stage.throwIfAborted()
-          if (error instanceof SyntaxError) throw new RetrievalStop("provider-error", "Retrieval API returned invalid JSON")
-          throw error
-        }
-        accounting.observe(envelope)
-        return parseTurn(envelope)
+        return await transport.post({ signal: stage, ownership, key, body: request.body, retry: attempt ? "transport" : "initial" },
+          async (response, accounting) => {
+            if (!response.ok) {
+              ownership.track(cancelBody(response))
+              const failed = httpFailure(response)
+              if (!transientFailure(failed)) throw new RetrievalStop("tools-rejected", `Retrieval endpoint rejected the request (HTTP ${response.status})`)
+              throw failed
+            }
+            let envelope: unknown
+            try { envelope = JSON.parse(await responseText(response, stage, ownership)) }
+            catch (error) {
+              stage.throwIfAborted()
+              if (error instanceof SyntaxError) throw new RetrievalStop("provider-error", "Retrieval API returned invalid JSON")
+              throw error
+            }
+            accounting.observe(envelope)
+            return parseTurn(envelope)
+          })
       } catch (error) {
-        requestAbort.abort()
         failure = error
-      } finally {
-        const current = accounting.finalize()
-        if (dispatched) {
-          deps.observe({ type: "finalized", review: deps.review, attempt: attemptID,
-            ...(current ? { usage: { ...current } } : {}), ...(accounting.model() ? { reportedModel: accounting.model() } : {}) })
-          usage = posts++ ? sumUsage(usage, current) : current
-        }
       }
       stage.throwIfAborted()
       if (transientFailure(failure)) request.check()
@@ -402,7 +371,7 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
   const entries = [...trace.values()]
   if (entries.some(entry => entry.delivery === "reviewer" && entry.status !== "ok"))
     limitations.push("Some selected attachments failed or were not read.")
-  return { posts, toolCalls, usage, retainedBytes: retained.retainedBytes, limitations,
+  return { ...transport.totals, toolCalls, retainedBytes: retained.retainedBytes, limitations,
     section: { status: "completed", selection: selection ? "agent" : "all-in-order", endReason, base,
       ...(forwarded.notes ? { notes: forwarded.notes } : {}), trace: entries, items: forwarded.items } }
 }

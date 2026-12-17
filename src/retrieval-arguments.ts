@@ -4,7 +4,7 @@ import { retrievalToolNames } from "./companion-protocol.js"
 export type RetrievalToolName = typeof retrievalToolNames[number]
 export const maxRetrievalEntries = 500
 
-/** Pure shared validation before terminal accounting and companion execution. */
+/** Shared validation before server accounting and companion execution. */
 export function retrievalArguments(tool: string, value: unknown): { ok: true; args: JSONObject } | { ok: false; reason: string } {
   if (!retrievalToolNames.includes(tool as RetrievalToolName)) return { ok: false, reason: "unknown tool" }
   if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, reason: "invalid arguments: expected an object" }

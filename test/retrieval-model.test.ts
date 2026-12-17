@@ -3,6 +3,7 @@ import { test } from "node:test"
 import { parseConfig } from "../src/config.js"
 import { review } from "../src/reviewer.js"
 import type { RetrievalExecutor } from "../src/retrieval.js"
+import type { ReviewAttemptEvent } from "../src/types.js"
 import type { Usage } from "../src/usage.js"
 import { shellEvidence } from "./review-fixtures.js"
 
@@ -143,6 +144,29 @@ test("a rejected separate retrieval endpoint still sends the verdict with a fact
   })
   assert.equal(result.safe, true)
   assert.deepEqual(urls, ["https://scout.invalid/v1/chat/completions", "https://judge.invalid/v1/chat/completions"])
+})
+
+test("length retries retrieval only and finalizes each authenticated POST before the next dispatch", async () => {
+  const events: ReviewAttemptEvent[] = [], requests: { body: string; auth: string | null }[] = []
+  const truncated = { choices: [{ message: { content: "partial" }, finish_reason: "length" }], usage }
+  const replies = [truncated, finish(), truncated]
+  const config = parseConfig({ ...base, retrievalBaseURL: "https://scout.invalid/v1", retrievalApiKey: "scout-key" })
+  await assert.rejects(review(shellEvidence(), config, signal(), {
+    retrieval: executor, observation: { review: "review", observe: event => events.push(event) },
+    fetcher: async (_, init) => {
+      assert.equal(events.length, 2 * requests.length)
+      requests.push({ body: String(init?.body), auth: new Headers(init?.headers).get("Authorization") })
+      return Response.json(replies.shift() ?? assert.fail("Unexpected retry"))
+    },
+  }), /Reviewer API did not return a text assessment/)
+  assert.deepEqual(requests.map(item => item.auth), ["Bearer scout-key", "Bearer scout-key", "Bearer judge-key"])
+  assert.equal(requests[0]!.body, requests[1]!.body)
+  assert.deepEqual(events.map(event => event.type === "dispatched" ? event.retry : event.type),
+    ["initial", "finalized", "transport", "finalized", "initial", "finalized"])
+  const attempts = events.filter(event => event.type === "dispatched").map(event => event.attempt)
+  assert.equal(new Set(attempts).size, 3)
+  assert.deepEqual(events.filter(event => event.type === "finalized").map(event => [event.attempt, event.usage]),
+    attempts.map(id => [id, { input: 10, output: 2 }]))
 })
 
 test("OpenRouter caching and reported costs follow each stage's endpoint", async () => {

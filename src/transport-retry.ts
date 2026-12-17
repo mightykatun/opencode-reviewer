@@ -49,7 +49,7 @@ export function httpFailure(response: Response): Error {
     : new Error(message)
 }
 
-/** Two extra POSTs total per review, independently of assessment-format retries. */
+/** Two extra POSTs per stage. Retrieval turns share one allowance. Format retries are separate. */
 export class TransportRetries {
   private used = 0
   async wait(error: unknown, signal: AbortSignal, beforeWait?: () => unknown): Promise<boolean> {

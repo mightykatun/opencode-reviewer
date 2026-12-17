@@ -2,14 +2,14 @@ import type { Config } from "./config.js"
 import type { Assessment, AssessmentPreview, ReviewProgress, ReviewResult, ReviewObservation, ReviewAttemptEvent } from "./types.js"
 import { randomUUID } from "node:crypto"
 import { BUILTIN_PROMPTS, STEERING_FOLLOW_UP_CONTRACT, correctionPrompt, reviewContract, sessionInstructionsPrompt, type PromptSet } from "./prompts.js"
-import { usageAttempt, sumUsage, type PricingLookup, type Usage } from "./usage.js"
+import type { usageAttempt, PricingLookup, Usage } from "./usage.js"
 import { remainingTime, reviewStage, withDeadline } from "./deadline.js"
 import { SSEParser } from "./sse.js"
 import { AssessmentFormatError, StreamingAssessment } from "./streaming-assessment.js"
 import { diagnosticAttempt, type DiagnosticObserver } from "./diagnostics.js"
-import { AssessmentStreamError, httpFailure, networkFailure, TransportRetries } from "./transport-retry.js"
+import { AssessmentStreamError, httpFailure, TransportRetries } from "./transport-retry.js"
 import { TransportOwnership, transportOwnership } from "./transport-ownership.js"
-import { abortable, cancelBody, modelApiKey, readBody, responseText } from "./chat-transport.js"
+import { abortable, cancelBody, chatTransport, modelApiKey, readBody, responseText } from "./chat-transport.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import { retrievalConnection, retrievalEnabled } from "./config.js"
 import { retrieveDocuments, type RetrievalExecutor, type RetrievalSection } from "./retrieval.js"
@@ -209,7 +209,7 @@ export async function review(
     try { void Promise.resolve(observation.observe?.(event)).catch(() => {}) } catch {}
   }
   // Retrieval POSTs precede the verdict and are summed into its report usage.
-  let section: RetrievalSection, extra: string[] = [], prior: { usage?: Usage } | undefined
+  let section: RetrievalSection, extra: string[] = [], prior: { posts: number; usage?: Usage } | undefined
   let toolCalls = 0
   if (!retrievalEnabled(config, evidence.kind)) {
     section = { status: "disabled" }
@@ -227,7 +227,7 @@ export async function review(
       } })
     signal.throwIfAborted()
     section = outcome.section; extra = outcome.limitations; toolCalls = outcome.toolCalls
-    if (outcome.posts) prior = { ...(outcome.usage ? { usage: outcome.usage } : {}) }
+    prior = { posts: outcome.posts, usage: outcome.usage }
   }
   const prompt = prompts[evidence.kind]
   const messages = [
@@ -238,7 +238,7 @@ export async function review(
     { role: "user", content: JSON.stringify({ ...evidence, limitations: [...evidence.limitations, ...extra], retrieval: section,
       ...(steeringFollowUp ? { steeringFollowUp } : {}) }) },
   ]
-  let usage: Usage | undefined
+  const transport = chatTransport("Reviewer", config, { fetcher, pricing, onUsage, onRetry, observe, review: observation.review }, prior)
   let corrections = 0
   const retries = new TransportRetries()
   let startedAttempt = -1
@@ -251,43 +251,15 @@ export async function review(
       catch { /* Observational callbacks cannot change review outcomes. */ }
     }
     if (startedAttempt !== attempt) { startedAttempt = attempt; progress(attempt ? "retrying" : "evaluating") }
-    const accounting = usageAttempt(config.baseURL, config.model, pricing, onUsage)
-    const attemptID = randomUUID()
-    let dispatched = false
-    const requestAbort = new AbortController()
     const ownership = new TransportOwnership(transportOwnership(signal))
     let contentStarted = false
-    let failed = false
-    let failure: unknown
-    try {
-      reviewStage(signal, "Reviewer response")
-      let response: Response
-      let diagnose: ReturnType<typeof diagnosticAttempt> | undefined
-      try {
-        const body = JSON.stringify({ model: config.model, messages, max_tokens: config.maxOutputTokens, ...reasoningRequest(config), stream: config.stream,
-          ...(config.stream ? { stream_options: { include_usage: true } } : {}) })
-        reviewStage(signal, "Reviewer response")
-        diagnose = onDiagnostics ? diagnosticAttempt(onDiagnostics, attempt) : undefined
-        signal.throwIfAborted()
-        let pending: Promise<Response>
-        try {
-          dispatched = true
-          pending = fetcher(`${config.baseURL}/chat/completions`, {
-            method: "POST", redirect: "error", signal: AbortSignal.any([signal, requestAbort.signal]),
-            headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-            body,
-          })
-        } finally {
-          observe({ type: "dispatched", review: observation.review, attempt: attemptID, retry })
-          // Count dispatched extra attempts, not proposed or canceled backoff.
-          if (attempt > 0) { try { void Promise.resolve(onRetry?.()).catch(() => {}) } catch {} }
-        }
-        response = await abortable(pending, signal, ownership, cancelBody)
-        diagnose?.("headers")
-      } catch (error) {
-        signal.throwIfAborted()
-        throw networkFailure(error, "Reviewer network request failed")
-      }
+    reviewStage(signal, "Reviewer response")
+    const body = JSON.stringify({ model: config.model, messages, max_tokens: config.maxOutputTokens, ...reasoningRequest(config), stream: config.stream,
+      ...(config.stream ? { stream_options: { include_usage: true } } : {}) })
+    reviewStage(signal, "Reviewer response")
+    const diagnose = onDiagnostics ? diagnosticAttempt(onDiagnostics, attempt) : undefined
+    const parse = async (response: Response, accounting: ReturnType<typeof usageAttempt>) => {
+      diagnose?.("headers")
       if (!response.ok) {
         ownership.track(cancelBody(response))
         throw httpFailure(response)
@@ -328,15 +300,12 @@ export async function review(
         if (diagnose && typeof assessment.preview()?.safe === "boolean") diagnose("first-rating")
       }
       reviewStage(signal, "Assessment validation")
-      const currentUsage = accounting.current()
-      const before = attempt === 0 ? prior : { usage }
-      const reportUsage = before ? sumUsage(before.usage, currentUsage) : currentUsage
       try {
         let result: Assessment
         try { result = assessment.finish() } finally { diagnose?.("final-validation") }
         if (config.stream) progress("streaming", { ...result, reasonComplete: true, ...(config.autoRejectSteering ? { steeringComplete: true } : {}) })
         signal.throwIfAborted()
-        return { ...result, toolCalls, ...(reportUsage ? { usage: reportUsage } : {}), metadata: {
+        return { ...result, toolCalls, metadata: {
           review: observation.review, kind: evidence.kind, configuredModel: config.model, provider: config.baseURL,
           ...(accounting.model() ? { reportedModel: accounting.model() } : {}),
         } }
@@ -349,26 +318,24 @@ export async function review(
           { role: "user", content: correctionPrompt(error.message, config.autoRejectSteering) },
         )
       }
-    } catch (error) {
-      requestAbort.abort()
-      if (contentStarted && !(error instanceof AssessmentStreamError)) throw error
-      failed = true
-      failure = error
-    } finally {
-      // Disposal must await aborted review workers before flushing their queued accounting writes.
-      const currentUsage = accounting.finalize()
-      if (dispatched) observe({ type: "finalized", review: observation.review, attempt: attemptID,
-        ...(currentUsage ? { usage: { ...currentUsage } } : {}), ...(accounting.model() ? { reportedModel: accounting.model() } : {}) })
-      const before = attempt === 0 ? prior : { usage }
-      usage = before ? sumUsage(before.usage, currentUsage) : currentUsage
     }
-    if (failed && !await retries.wait(failure, signal, () => {
-      startedAttempt = attempt + 1
-      progress("retrying", undefined, startedAttempt)
-    })) throw failure
+    try {
+      const result = await transport.post({ signal, ownership, key, body, retry }, parse)
+      if (result) {
+        const { usage } = transport.totals
+        return { ...result, ...(usage ? { usage } : {}) }
+      }
+      retry = "format"
+    } catch (error) {
+      if (contentStarted && !(error instanceof AssessmentStreamError)) throw error
+      if (!await retries.wait(error, signal, () => {
+        startedAttempt = attempt + 1
+        progress("retrying", undefined, startedAttempt)
+      })) throw error
+      retry = "transport"
+    }
     // No transport retry or format correction may amplify an unsettled read or
     // cancellation. This wait remains bounded by the original visible deadline.
     await abortable(ownership.settled(), signal)
-    retry = failed ? "transport" : "format"
   }
 }
