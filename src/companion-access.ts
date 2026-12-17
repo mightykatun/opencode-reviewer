@@ -1,7 +1,6 @@
 import timers from "node:timers/promises"
 import { CompanionBusyError, type CompanionServer } from "./companion-reads.js"
 import { DeadlineError, remainingTime, reviewStage, withDeadline } from "./deadline.js"
-import type { RetrievalCall } from "./retrieval-tools.js"
 import { transportOwnership } from "./transport-ownership.js"
 
 /** Capacity waits retain the original budget and settle every dispatched read
@@ -34,7 +33,7 @@ export interface CompanionAccess {
   read: CompanionServer["read"]
   /** Resolves only after the server-side physical work drained. Explicit capacity
    * refusals reject with `CompanionBusyError` and prove that nothing started. */
-  retrieve(sessionID: string, requestID: string, base: string, call: RetrievalCall, timeoutMs: number, maxBytes: number, signal: AbortSignal): Promise<unknown>
+  retrieve: CompanionServer["retrieve"]
 }
 
 /** In-process access for the server engine at the companion's own location. */
@@ -44,7 +43,6 @@ export function directCompanionAccess(server: CompanionServer): CompanionAccess 
     read: (query, parent, collection) =>
       withDeadline(parent, Math.min(collection?.timeoutMs ?? 5000, 5000), signal => waitForCompanionCapacity(signal, () =>
         server.read(query, signal, collection && { ...collection, timeoutMs: remainingTime(signal) })), "Companion evidence lookup"),
-    retrieve: (sessionID, requestID, base, call, timeoutMs, maxBytes, signal) =>
-      server.retrieve({ sessionID, requestID, base, call, timeoutMs, maxBytes }, signal),
+    retrieve: (query, signal) => server.retrieve(query, signal),
   }
 }

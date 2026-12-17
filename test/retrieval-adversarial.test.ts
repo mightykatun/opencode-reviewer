@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test"
 import { setImmediate as tick } from "node:timers/promises"
 import { mkdir, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises"
 import type { Plugin } from "@opencode/plugin"
-import { CompanionBusyError, createCompanionServer } from "../src/companion-reads.js"
+import { CompanionBusyError, createCompanionServer, type CompanionRetrieveQuery } from "../src/companion-reads.js"
 import { companionRetrieval } from "../src/host-evaluate.js"
 import { directCompanionAccess } from "../src/companion-access.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
@@ -52,19 +52,15 @@ async function companion(io: FileIO, directory = "/fixture", lost?: Promise<neve
     tool: { hook: async () => ({ dispose() {} }) },
   } as unknown as Plugin.Context
   const server = await createCompanionServer(context, lifecycle, io)
-  const direct = directCompanionAccess(server)
-  const request = shellEvidence({ cwd: directory }).permission
-  const queries: any[] = [], work: Promise<unknown>[] = []
-  const access = { ...direct, retrieve: (...args: Parameters<typeof direct.retrieve>) => {
-    const [sessionID, requestID, base, call, timeoutMs, maxBytes] = args
-    queries.push({ sessionID, requestID, base, call, timeoutMs, maxBytes })
-    const physical = direct.retrieve(...args)
+  const queries: CompanionRetrieveQuery[] = [], work: Promise<unknown>[] = []
+  const access = directCompanionAccess({ ...server, retrieve(query, signal) {
+    queries.push(query)
+    const physical = server.retrieve(query, signal)
     work.push(physical)
     return lost ? Promise.race([physical, lost]) : physical
-  } }
-  return { executor: companionRetrieval(access, request, 4096), queries,
-    direct: (call: RetrievalCall, timeoutMs: number) => server.retrieve({ sessionID: request.sessionID, requestID: request.id,
-      base: directory, call, timeoutMs, maxBytes: 4096 }, new AbortController().signal),
+  } })
+  return { executor: companionRetrieval(access, 4096), queries,
+    direct: (call: RetrievalCall, timeoutMs: number) => server.retrieve({ base: directory, call, timeoutMs, maxBytes: 4096 }, new AbortController().signal),
     async dispose() { await lifecycle.stop(); await lifecycle.settled(); await Promise.allSettled(work) },
   }
 }
@@ -106,7 +102,7 @@ test("default inspection flags an oversized unterminated next line through the p
   ], directory)
   await running.evaluation
   const answer = JSON.parse(running.bodies[1].messages.at(-1).content)
-  assert.equal(service.queries[0].call.arguments.limit, 100)
+  assert.equal(service.queries[0]!.call.arguments.limit, 100)
   assert.equal(answer.content, prefix)
   assert.deepEqual([answer.endLine, answer.truncated, answer.nextOffset, answer.totalLines], [100, true, 101, undefined])
   const item = JSON.parse(running.bodies[2].messages[1].content).retrieval.items[0]
@@ -164,11 +160,10 @@ test("companion capacity retries keep the original deadline and stop on parent c
   const running = start(service.executor, parent, { retrievalTimeoutMs: 200 })
   const rejected = assert.rejects(running.evaluation, /capacity wait canceled/)
   await tick()
-  assert.equal(service.queries.length, 1)
-  assert.equal(service.queries[0].timeoutMs, 200)
+  const query = { base: "/fixture", call: { tool: "read", arguments: { path: "slow" } }, timeoutMs: 200, maxBytes: 4096 }
+  assert.deepEqual(service.queries, [query])
   time.advance(50); await tick()
-  assert.equal(service.queries.length, 2)
-  assert.equal(service.queries[1].timeoutMs, 150, "retries do not reset the companion's time allowance")
+  assert.deepEqual(service.queries, [query, { ...query, timeoutMs: 150 }], "retries spend the original time allowance")
   parent.abort(Error("capacity wait canceled"))
   await rejected; await running.evaluation.settled
   time.advance(50); await tick()

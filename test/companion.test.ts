@@ -246,9 +246,9 @@ test("retrieval is scoped, bounded, owns slow operations and returns factual res
   } as unknown as Plugin.Context
   const companion = await createCompanionServer(context, lifecycle, io)
   const signal = new AbortController().signal
-  const query = { sessionID: "session", requestID: "request", base: "/project",
-    timeoutMs: 1000, maxBytes: 4096 }
+  const query = { base: "/project", timeoutMs: 1000, maxBytes: 4096 }
   assert.equal(await companion.retrieve({ ...query, base: "relative", call: { tool: "read", arguments: { path: "a" } } }, signal), null)
+  assert.equal(await companion.retrieve({ ...query, base: "/project\0", call: { tool: "read", arguments: { path: "a" } } }, signal), null)
   assert.deepEqual(await companion.retrieve({ ...query, call: { tool: "read", arguments: { path: "a.txt" } } }, signal),
     { tool: "read", status: "error", path: "a.txt", absolutePath: "/project/a.txt", canonicalPath: "/project/a.txt", reason: "EACCES" })
   const first = companion.retrieve({ ...query, call: { tool: "read", arguments: { path: "slow-1" } } }, signal)

@@ -15,7 +15,7 @@ import { codeModeToolAction } from "./host-tool-kind.js"
 import { runRetrievalTool, type RetrievalCall } from "./retrieval-tools.js"
 
 export interface CompanionQuery { sessionID: string; requestID: string }
-export interface CompanionRetrieveQuery extends CompanionQuery { base: string; call: RetrievalCall; timeoutMs: number; maxBytes: number }
+export interface CompanionRetrieveQuery { base: string; call: RetrievalCall; timeoutMs: number; maxBytes: number }
 export interface CompanionCollection { options: HostEvidenceOptions; timeoutMs: number }
 export interface CompanionRead { snapshot: HostRequestSnapshot; invocation: HostInvocation; result?: HostOperationResult }
 /** Explicit pre-admission refusal: no physical work started. */

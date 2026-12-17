@@ -5,7 +5,7 @@ import type { HostReaderClient } from "./host-reader.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import { review, type ReviewerDependencies } from "./reviewer.js"
 import { ownedReview, type ReviewEvaluation } from "./review-admission.js"
-import type { HostInvocation, HostRequestSnapshot } from "./host-types.js"
+import type { HostInvocation, HostRequestSnapshot, JSONObject } from "./host-types.js"
 import type { ReviewObservation, ReviewResult } from "./types.js"
 import { uiText } from "./ui-text.js"
 import { sessionInstructionsSnapshot } from "./session-instructions-snapshot.js"
@@ -15,7 +15,6 @@ import { boundedHostJSON } from "./host-request.js"
 import { RetrievalCompletionError, type RetrievalExecutor } from "./retrieval.js"
 import { DeadlineError, remainingTime } from "./deadline.js"
 import { sessionContextAsker, type SessionGenerator } from "./clarification.js"
-import type { HostRequest, JSONObject } from "./host-types.js"
 import { readSteeringFollowUp, type SteeringRecord } from "./steering-follow-up.js"
 
 export interface HostReviewerDependencies extends ReviewerDependencies {
@@ -57,7 +56,7 @@ export function evaluateHostReview(client: HostReaderClient & SessionGenerator, 
     signal.throwIfAborted()
     return review(evidence, config, signal, { ...reviewer, sessionInstructions, ...(observation ? { observation } : {}), prompts,
       ...(steeringFollowUp ? { steeringFollowUp } : {}),
-      retrieval: reviewer.retrieval ?? companionRetrieval(access, owned.snapshot.request, config.maxEvidenceBytes),
+      retrieval: reviewer.retrieval ?? companionRetrieval(access, config.maxEvidenceBytes),
       // Retrieval offers it only for root conversations (clarificationEnabled).
       clarification: reviewer.clarification ?? sessionContextAsker(client, evidence.conversation.current.id) })
   })
@@ -65,7 +64,7 @@ export function evaluateHostReview(client: HostReaderClient & SessionGenerator, 
 
 /** Model-chosen read-only operations run in the scoped companion at its location.
  * Ordinary failures become factual tool results; cancellation and deadlines propagate. */
-export function companionRetrieval(access: CompanionAccess, request: HostRequest, maxBytes: number): RetrievalExecutor {
+export function companionRetrieval(access: CompanionAccess, maxBytes: number): RetrievalExecutor {
   return { async execute(call, base, timeoutMs, signal) {
     const end = performance.now() + Math.min(timeoutMs, remainingTime(signal))
     let raw: unknown, completionFailed = false
@@ -76,10 +75,10 @@ export function companionRetrieval(access: CompanionAccess, request: HostRequest
         try {
           // The caller races its logical deadline and owns this call until the
           // companion responds after draining. The companion enforces the sent budget.
-          return await access.retrieve(request.sessionID, request.id, base, call, remaining, maxBytes, signal)
+          return await access.retrieve({ base, call, timeoutMs: remaining, maxBytes }, signal)
         } catch (error) {
           // Only explicit pre-admission refusals prove no work was started.
-          if (!(error instanceof CompanionBusyError)) { completionFailed = true; throw error }
+          if (!(error instanceof CompanionBusyError)) completionFailed = true
           throw error
         }
       }, timeoutMs)
