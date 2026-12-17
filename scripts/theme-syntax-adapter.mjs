@@ -1,19 +1,21 @@
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
+import reviewer from "../package.json" with { type: "json" }
 
 // Reviewed upstream source fingerprints, not an OpenCode version allowlist.
-// Review all three files when newer upstream source changes these inputs.
+// Review all four files when newer upstream source changes these inputs.
 const fingerprints = {
-  "index.js": "4f9360a53406c11a0c90ad684999ed6fb4a3c18c8ef7340c2f0d7744cad7f694",
-  "schema.js": "a3e2b743887ea59092fbe80252ff6ab12eb560cb853d5e7d0949067e751f317a",
-  "syntax.js": "6b96cee07d0a806ecad0446687873e4d8843e60acf2fd0b004a8c9cc1ce434b2",
+  "index.js": "9822e13cc4530196c6cebec33330c14e1f11e0f674d50bc4b2f518c9b6e1cf14",
+  "schema.js": "dce446659d769436bfeab3d2eb1f190a41bfd7d9d3537da9445d9b5d45eaa7eb",
+  "syntax.js": "894a1b4a48bed80fd6886dd3b7933e651e3bd63c12fbc1477fb6752600b1d335",
+  "color.js": "2d4a30f62e62f3dc7212cd8c19094a0fec5c03e634e29880fb123dab9b859342",
 }
 
 export function verifyThemeSyntaxInputs(manifest, digests) {
   if (manifest?.name !== "@opencode/theme" || !/^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(manifest.version)
     || manifest.exports?.["./tui"]?.import !== "./dist/tui/index.js"
-    || manifest.dependencies?.["@opentui/core"] !== "0.9.13"
+    || manifest.dependencies?.["@opentui/core"] !== reviewer.devDependencies["@opentui/core"]
     || manifest.dependencies?.effect !== "4.1.0") {
     throw new Error("Pinned theme package identity or public barrel changed")
   }
@@ -28,7 +30,7 @@ export function verifyThemeSyntaxInputs(manifest, digests) {
 export const themeSyntaxOnlyPlugin = {
   name: "theme-syntax-only",
   setup(builder) {
-    builder.onLoad({ filter: /node_modules\/@opencode\/theme\/dist\/tui\/(?:index|syntax)\.js$/ }, async ({ path: target }) => {
+    builder.onLoad({ filter: /node_modules\/@opencode\/theme\/dist\/tui\/(?:index|syntax|color)\.js$/ }, async ({ path: target }) => {
       const directory = path.dirname(target)
       const manifest = JSON.parse(await readFile(path.join(directory, "../../package.json"), "utf8"))
       const sources = Object.fromEntries(await Promise.all(Object.keys(fingerprints).map(async file => [
@@ -38,18 +40,17 @@ export const themeSyntaxOnlyPlugin = {
         file, createHash("sha256").update(source).digest("hex"),
       ]))
       verifyThemeSyntaxInputs(manifest, digests)
-      if (path.basename(target) === "syntax.js") {
-        return { contents: sources["syntax.js"], loader: "js" }
-      }
+      const file = path.basename(target)
+      if (file !== "index.js") return { contents: sources[file], loader: "js" }
       // The public barrel eagerly initializes Effect schemas and theme parsers.
-      // Replace only that barrel; reviewed syntax.js forwards the SyntaxStyle owner.
+      // Replace only that barrel. The reviewed syntax helper forwards the SyntaxStyle owner.
       return { contents: 'export { generateSyntax } from "./syntax.js";', loader: "js" }
     })
   },
 }
 
 export function verifyThemeSyntaxBuild(metafile) {
-  const expected = new Set(["dist/tui/index.js", "dist/tui/syntax.js"])
+  const expected = new Set(["dist/tui/index.js", "dist/tui/syntax.js", "dist/tui/color.js"])
   for (const input of Object.keys(metafile.inputs)) {
     if (/(?:^|\/)node_modules\/effect(?:\/|$)/.test(input)) {
       throw new Error(`Unused Effect dependency entered terminal payload: ${input}`)

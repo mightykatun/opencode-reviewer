@@ -44,18 +44,18 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-# Bundled dependency: @opencode/theme 2.4.1
+# Bundled dependency: @opencode/theme 2.6.2
 
-https://github.com/anomalyco/opencode/tree/v2.4.1/packages/theme
+https://github.com/anomalyco/opencode/tree/v2.6.2/packages/theme
 
-The source-fingerprinted theme syntax helper is bundled in the terminal payload.
+The terminal bundle includes the theme syntax helper and its color contrast function.
 A build-time adapter replaces its public barrel with a syntax-only re-export.
 The upstream helper forwards the renderer owner to `SyntaxStyle.fromTheme`.
-The syntax rules remain unchanged;
-unused theme parsers, schemas and their Effect dependency are not bundled.
+The syntax rules remain unchanged. The build excludes unused theme parsers,
+schemas and their Effect dependency.
 Solid and OpenTUI remain host-provided external dependencies.
 
-License source: https://github.com/anomalyco/opencode/blob/v2.4.1/LICENSE
+License source: https://github.com/anomalyco/opencode/blob/v2.6.2/LICENSE
 
 ```text
 MIT License
@@ -83,7 +83,7 @@ SOFTWARE.
 
 # Bundled OpenCode client
 
-The server bundle embeds the OpenCode TypeScript client `@opencode/client` 2.4.1
+The server bundle embeds the OpenCode TypeScript client `@opencode/client` 2.6.2
 (promise client and local service discovery) and the parts of `@opencode/protocol`
 and `@opencode/schema` it imports: https://github.com/anomalyco/opencode
 

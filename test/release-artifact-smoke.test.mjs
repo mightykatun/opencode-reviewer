@@ -41,47 +41,66 @@ test("terminal bundle excludes theme parsing and preserves public imports and up
   assert.doesNotMatch(server, /LinuxNotifications|NotificationAudio|mpeg_frame_decoder_create|solid-js|@opentui\/|@opencode\/theme/)
   assertNoBundledHistoryWorker(terminal)
   assert.doesNotMatch(terminal, /node_modules\/effect\/|Symbol\.for\(["']effect\//)
-  assert.doesNotMatch(terminal, /@opencode\/theme\/dist\/tui\/(?:schema|resolve|expand|select|color|v1-migrate)\.js/)
-  assert.doesNotMatch(terminal, /\b(?:ThemeDocument|parseThemeDocument|themeDecodeError)\b/)
+  assert.doesNotMatch(terminal, /@opencode\/theme\/dist\/tui\/(?:schema|resolve|expand|select|v1-migrate(?:-new-designs)?)\.js/)
+  assert.doesNotMatch(terminal, /\b(?:ThemeDocument|parseThemeDocument|themeDecodeError|rgbToOklch|oklchToHex)\b/)
   const nodes = nodesOf(parse(terminal, "module"))
   const hostModules = ["@opencode/plugin/rpc", "@opentui/core", "@opentui/solid", "solid-js"]
   const imports = nodes.filter(node => node.type === "ImportDeclaration")
     .map(node => node.source.value).filter(name => !isBuiltin(name))
   assert.deepEqual([...new Set(imports)].sort(), hostModules)
 
-  // Execute only the two extracted fixed helper functions with a recording
-  // SyntaxStyle stub, never the package or terminal runtime. Compare every
-  // upstream rule, foreground, background and flag, including categorical fallback.
-  const functions = (all, source) => ["generateSyntax", "rule"].map(name => {
+  // Active policy also verifies older archives whose syntax has no color import.
+  const syntax = await readFile("node_modules/@opencode/theme/dist/tui/syntax.js", "utf8")
+  const usesContrast = syntax.includes('from "./color.js"')
+  assert.equal(terminal.includes("@opencode/theme/dist/tui/color.js"), usesContrast)
+  // Execute only the named syntax helpers with recording stubs, never the package.
+  const helpers = ["generateSyntax", "rule", ...(usesContrast ? ["readableOn"] : [])]
+  const functions = (all, source, names) => names.map(name => {
     const matches = all.filter(node => node.type === "FunctionDeclaration" && node.id.name === name)
     assert.equal(matches.length, 1, `one upstream ${name} function must remain`)
     return source.slice(matches[0].start, matches[0].end)
   }).join("\n")
-  const syntax = await readFile("node_modules/@opencode/theme/dist/tui/syntax.js", "utf8")
   const coreReferences = nodes.filter(node => node.type === "MemberExpression" && node.property.name === "fromTheme")
   const generate = nodes.find(node => node.type === "FunctionDeclaration" && node.id.name === "generateSyntax")
   const syntaxCore = coreReferences.filter(node => node.start >= generate.start && node.end <= generate.end)
   assert.equal(syntaxCore.length, 1)
-  assert.ok(nodes.some(node => node.type === "ImportDeclaration" && node.source.value === "@opentui/core"
-    && node.specifiers.some(spec => spec.imported?.name === "SyntaxStyle" && spec.local.name === syntaxCore[0].object.name)))
+  const core = nodes.find(node => node.type === "ImportDeclaration" && node.source.value === "@opentui/core"
+    && node.specifiers.some(spec => spec.imported?.name === "SyntaxStyle" && spec.local.name === syntaxCore[0].object.name))
+  assert.ok(core)
+  const rgba = core.specifiers.find(spec => spec.imported?.name === "RGBA")?.local.name
+  if (usesContrast) assert.ok(rgba)
   let receivedOwner
   const SyntaxStyle = { fromTheme: (rules, owner) => { receivedOwner = owner; return rules } }
-  const upstream = new Function("SyntaxStyle", `${functions(nodesOf(parse(syntax, "module")), syntax)}\nreturn generateSyntax`)(SyntaxStyle)
-  const emitted = new Function(syntaxCore[0].object.name, `${functions(nodes, terminal)}\nreturn generateSyntax`)(SyntaxStyle)
+  const RGBA = {
+    fromValues: (r, g, b, a) => ({ r, g, b, a }),
+    fromInts: (r, g, b) => ({ r: r / 255, g: g / 255, b: b / 255, a: 1 }),
+  }
+  let source = functions(nodesOf(parse(syntax, "module")), syntax, helpers)
+  if (usesContrast) {
+    const color = await readFile("node_modules/@opencode/theme/dist/tui/color.js", "utf8")
+    source += "\n" + functions(nodesOf(parse(color, "module")), color, ["contrast"])
+    helpers.push("contrast")
+  }
+  const upstream = new Function("SyntaxStyle", "RGBA", `${source}\nreturn generateSyntax`)(SyntaxStyle, RGBA)
+  const emitted = new Function(syntaxCore[0].object.name, rgba ?? "RGBA", `${functions(nodes, terminal, helpers)}\nreturn generateSyntax`)(SyntaxStyle, RGBA)
   const tokens = (names, prefix) => Object.fromEntries(names.split(" ").map(name => [name, `${prefix}.${name}`]))
   const theme = {
     syntax: tokens("comment string number keyword type function operator variable punctuation", "syntax"),
     markdown: tokens("heading strong emphasis listItem blockQuote code link linkText", "markdown"),
-    text: { base: "text.base", muted: "text.muted", action: { primary: { focused: "action.focused" } },
+    text: { base: RGBA.fromInts(100, 100, 100), muted: "text.muted", action: { primary: { focused: "action.focused" } },
       feedback: Object.fromEntries(["error", "warning", "info", "success"].map(kind => [kind, { base: `${kind}.base` }])) },
-    background: { base: "background.base" }, hue: { accent: { 200: "hue.accent.200" } },
+    hue: { accent: { 200: "hue.accent.200" } },
     diff: { text: tokens("added removed context", "diff.text"), background: tokens("added removed context", "diff.background") },
   }
+  theme.text.feedback.warning.base = RGBA.fromInts(128, 128, 128)
   for (const categorical of [[{ 200: "first" }], [{ 200: "first" }, { 200: "second" }]]) {
-    const owner = Symbol("nativeScene")
-    const expected = upstream({ ...theme, categorical })
-    assert.deepEqual(emitted({ ...theme, categorical }, owner), expected)
-    assert.equal(receivedOwner, owner)
+    // Opaque page, readable transparent page, then black/white fallback.
+    for (const base of [RGBA.fromInts(42, 42, 42), RGBA.fromValues(0.02, 0, 0, 0), RGBA.fromValues(0.5, 0.5, 0.5, 0)]) {
+      const input = { ...theme, categorical, background: { base } }, owner = Symbol("nativeScene")
+      const expected = upstream(input)
+      assert.deepEqual(emitted(input, owner), expected)
+      assert.equal(receivedOwner, owner)
+    }
   }
 })
 

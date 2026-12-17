@@ -88,9 +88,14 @@ test("normal checks aggregate every pure helper while keeping host and built-pac
     assert.equal(pkg.devDependencies[name], "^2.0.0")
     assert.match(lock.packages[`node_modules/${name}`].version, /^2\.\d+\.\d+$/)
   }
-  assert.equal(lock.packages["node_modules/@opencode/client"].version, lock.packages["node_modules/@opencode/plugin"].version)
-  for (const name of ["@opentui/core", "@opentui/solid"]) assert.equal(pkg.devDependencies[name], "0.9.13")
-  assert.equal(pkg.devDependencies["solid-js"], "1.9.17")
+  for (const name of ["@opencode/client", "@opencode/theme"]) {
+    assert.equal(lock.packages[`node_modules/${name}`].version, lock.packages["node_modules/@opencode/plugin"].version)
+  }
+  const opentui = "0.9.18"
+  for (const [name, version] of Object.entries({ "@opentui/core": opentui, "@opentui/solid": opentui, "solid-js": "1.9.17" })) {
+    assert.equal(pkg.devDependencies[name], version)
+    assert.equal(lock.packages[`node_modules/${name}`].version, version)
+  }
   assert.equal(pkg.overrides.seroval, "1.6.12", "The patched serializer must also override peer-owned installations")
   const serializers = Object.entries(lock.packages).filter(([name]) => name === "node_modules/seroval" || name.endsWith("/node_modules/seroval"))
   assert.ok(serializers.length > 0)
