@@ -863,6 +863,52 @@ test("an older verification cannot republish a displaced head or consume the new
   assert.deepEqual(f.replies, [])
 })
 
+test("idle inventories do not invalidate snapshots, but order-only changes do", async t => {
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy } })
+  const engine = f.runtime.engine()!
+  f.pending.push(manualRequest("a"), manualRequest("b"))
+  f.push(birth("a"))
+  await until("ordered snapshot", () => engine.snapshots.size === 2)
+  const initial = f.runtime.snapshot()
+  for (let i = 0; i < 4; i++) await engine.refresh.refresh()
+  const idle = f.runtime.snapshot()
+  t.diagnostic(JSON.stringify({ invalidations: idle.revision - initial.revision, snapshotBytes: Buffer.byteLength(JSON.stringify(idle)) }))
+  f.pending.reverse()
+  await engine.refresh.refresh()
+  const changed = f.runtime.snapshot()
+  assert.equal(changed.views.find(row => row.head)?.view.request.id, "b")
+  assert.ok(changed.revision > idle.revision)
+  assert.equal(idle.revision, initial.revision)
+})
+
+test("dispatch of a proven session head reads no unrelated inventories", async t => {
+  const host = fakeHost()
+  const inventory = t.mock.method(host.inventory, "read")
+  const session = t.mock.method(host.ctx.permission, "list")
+  const baseURL = await safeJudge(t)
+  const f = await runtimeFixture(t, { ledger: () => new DecisionLedger(new DatabaseSync(":memory:")),
+    policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApproveDelaySeconds: 60 } } }, host)
+  const request = { ...shellRequest("dispatch"), metadata: { required: false } }
+  captureShell(f, request)
+  for (let i = 0; i < 200; i++) f.pending.push({ ...manualRequest(`other-${i}`), sessionID: `ses_${i}` })
+  f.pending.push(request)
+  f.push(birth(request.id))
+  const engine = f.runtime.engine()!
+  await until("armed", () => engine.controller.expeditable(request.id))
+  const before = inventory.mock.callCount()
+  f.pending.push({ id: "malformed", sessionID: "ses_elsewhere", resources: null })
+  const attempt = engine.controller.approveNow(request.id)
+  await until("dispatch", () => f.replies.length > 0)
+  const globalReads = inventory.mock.callCount() - before
+  t.diagnostic(JSON.stringify({ globalReads, sessionReads: session.mock.callCount(), unrelated: 201 }))
+  f.pending.splice(200, 1)
+  f.push(answer(request.id))
+  await attempt
+  assert.equal(globalReads, 0)
+  assert.equal(session.mock.callCount(), 1)
+  assert.equal(engine.snapshots.has("other-0"), true)
+})
+
 for (const reenable of [false, true]) test(`cross-location disable during verification fences the child, reenable ${reenable}`, async t => {
   const root = await runtimeFixture(t)
   const other = { directory: "/server/project/child" }
