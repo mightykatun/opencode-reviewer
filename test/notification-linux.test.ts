@@ -383,6 +383,7 @@ test("custom WAV and per-file bundled fallback feed owned Float32 PCM without ch
   assert.deepEqual(await readFile(path.join(directory, "attention.wav")), wav)
   await audio.play("error", signal)
   assert.deepEqual(f.calls[0]!.data, f.calls[1]!.data)
+  assert.deepEqual(f.calls.map(call => call.options.volume), [0.8, 0.8])
   assert.equal(f.calls[0]!.data.length, (wav.length - 44) * 2)
   assert.equal(f.calls[0]!.options.sampleRate, 16000)
   assert.equal(f.calls[0]!.options.channels, 1)

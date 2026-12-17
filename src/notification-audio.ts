@@ -227,7 +227,8 @@ export class NotificationAudio {
         stream = await Promise.resolve().then(() => {
           native.signal.throwIfAborted()
           return mixer.playStream(source, {
-            format: "pcm", sampleFormat: "f32le", sampleRate: pcm.sampleRate, channels: pcm.channels, signal: native.signal,
+            format: "pcm", sampleFormat: "f32le", sampleRate: pcm.sampleRate, channels: pcm.channels,
+            volume: 0.8, signal: native.signal,
           })
         }).catch(async error => {
           const cancelled = native.signal.aborted && !abortFailed

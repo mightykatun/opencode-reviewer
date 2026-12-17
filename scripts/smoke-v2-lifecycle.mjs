@@ -122,7 +122,7 @@ export default { id: "opencode-reviewer", async setup(ctx) {
       const chunks = []
       for await (const chunk of source) chunks.push(chunk)
       const call = { pcm: Buffer.concat(chunks).toString("base64"), sampleRate: options.sampleRate,
-        channels: options.channels, format: options.format, sampleFormat: options.sampleFormat, closed: false, released: false }
+        channels: options.channels, format: options.format, sampleFormat: options.sampleFormat, volume: options.volume, closed: false, released: false }
       calls.push(call)
       await publisher.publish(calls)
       let close
@@ -229,7 +229,7 @@ export default { id: "opencode-reviewer", async setup(ctx) {
     const pcm = Buffer.alloc(128 * 4)
     for (let i = 0; i < 128; i++) pcm.writeFloatLE(i % 2 ? -0.1 : 0.1, i * 4)
     assert.deepEqual(await readObservation(played), [{ pcm: pcm.toString("base64"), sampleRate: 8000, channels: 1,
-      format: "pcm", sampleFormat: "f32le", closed: true, released: true }])
+      format: "pcm", sampleFormat: "f32le", volume: 0.8, closed: true, released: true }])
   }
   await sleep(1500)
   assert.equal(reviews, sounds ? 2 : 1)

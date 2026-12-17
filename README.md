@@ -678,7 +678,8 @@ a file named after the type (`attention`, `unsafe`, `question`, `approved`,
 `steered` uses the attention sound unless you supply one. WAV is tried before MP3.
 Files must be MP3 or WAV (PCM or 32-bit float, mono or stereo, 8 to 96 kHz), up
 to 4 MiB and 10 seconds long. Sounds are normalized to about -20 dBFS RMS with a
--3 dBFS peak. Terminals load each custom sound the first time it plays and again after
+-3 dBFS peak. The mixer plays both bundled and custom sounds at 80% volume.
+Terminals load each custom sound the first time it plays and again after
 `notificationSoundDirectory` changes. After replacing a file in place, restart the
 terminal.
 
