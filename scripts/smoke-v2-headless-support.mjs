@@ -17,6 +17,7 @@ import { assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { packFixtureArchive, verifyFixturePackage } from "./smoke-package.mjs"
 import { publishObservation } from "./smoke-observations.mjs"
+import { permissionReadBarrier } from "./smoke-permission-read.mjs"
 
 export const archiveFiles = ["dist/server.js", "dist/tui.js", "package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"].sort()
 export const reviewerModel = "v2-headless-reviewer"
@@ -43,10 +44,11 @@ const freePort = () => new Promise((resolve, reject) => {
  * @param {string} options.fixture Artifact prefix, for example "v2-headless".
  * @param {string} options.scenario
  * @param {string[]} options.limitations Printed as Scope lines on success.
+ * @param {boolean} [options.holdPermissionRead] Wrap the installed server for a controlled read during policy replacement.
  * @param {(evidence: any, body: any) => object} options.review Returns the assessment for one reviewer POST.
  * @param {(body: any, context: { userText: string, lastRole: string, toolMessages: any[] }) => { toolCalls?: { name: string, arguments: object }[], text?: string }} [options.agent]
  */
-export async function headlessFixture({ fixture, scenario, limitations, review, agent }) {
+export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead }) {
   const root = fileURLToPath(new URL("../", import.meta.url))
   const host = process.env.OPENCODE_BIN ?? "opencode"
   await mkdir("/tmp/opencode", { recursive: true })
@@ -124,9 +126,16 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     { ...npmOptions, cwd: install })
   const installed = path.join(install, "node_modules/opencode-reviewer")
   await verifyFixturePackage(root, installed, archiveFiles)
+  const barrier = holdPermissionRead && permissionReadBarrier(artifacts)
+  const plugin = barrier ? path.join(temp, "held-reviewer") : installed
+  if (barrier) {
+    await mkdir(plugin)
+    await writeFile(path.join(plugin, "package.json"), JSON.stringify({ name: "held-reviewer", type: "module", exports: { ".": "./index.mjs" } }))
+    await writeFile(path.join(plugin, "index.mjs"), barrier.serverSource(path.join(installed, "dist/server.js")))
+  }
   // The server entry only. No cli.json and no terminal exist in this fixture.
   await writeFile(path.join(project, "opencode.json"), JSON.stringify({ $schema: "https://opencode.ai/config.json", model: "fixture/fixture", update: "disable",
-    plugins: [installed], permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "ask" }],
+    plugins: [plugin], permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "ask" }],
     providers: { fixture: { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: origin + "/v1", apiKey: "synthetic-only" },
       models: { fixture: { name: "Fixture", capabilities: { tools: true }, limit: { context: 64000, output: 2000 } } } } } }, null, 2))
 
@@ -208,6 +217,6 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     process.exit(exitCode)
   }
 
-  return { root, temp, artifacts, env, project, location, policyFile, origin, result, until, writePolicy, serverPolicy, startService, stopService,
+  return { root, temp, artifacts, env, project, location, policyFile, origin, result, until, writePolicy, serverPolicy, startService, stopService, barrier,
     service: () => service, client: () => service.client, rpc, snapshot, verified, asked, replied, toolResult, finish }
 }

@@ -16,11 +16,11 @@ export const runtimeInventory = {
     requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-worktree.mjs": host(["normal-worktree-descendant", "normal-removed-worktree"], [], { requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-headless.mjs": host(["advisory", "once", "steering", "unconfigured"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
-  "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"], [],
+  "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "overlapping-edit", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"], [],
     { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"], timeoutMs: 480000 }),
   "smoke-notification-desktop.ts": { classification: "interactive", scenarios: ["default"], default: "default", flags: ["all", "sounds", "click", "critical"],
     rules: [], exactlyOne: ["all", "sounds", "click"], requires: ["linux", "desktop-bus", "audio-player", "source", "tsx"], hosts: 0, timeoutMs: 180000 },
-  ...Object.fromEntries(["smoke-runtime.mjs", "smoke-package.mjs", "smoke-desktop-playback.mjs", "smoke-observations.mjs", "smoke-connection.mjs", "smoke-ui.mjs", "smoke-v2-review-support.mjs", "smoke-v2-headless-support.mjs", "smoke-v2-rpc.mjs", "runtime-inventory.mjs", "runtime-runner.mjs", "runtime-summary.mjs", "test-runtime.mjs"]
+  ...Object.fromEntries(["smoke-runtime.mjs", "smoke-package.mjs", "smoke-desktop-playback.mjs", "smoke-observations.mjs", "smoke-permission-read.mjs", "smoke-connection.mjs", "smoke-ui.mjs", "smoke-v2-review-support.mjs", "smoke-v2-headless-support.mjs", "smoke-v2-rpc.mjs", "runtime-inventory.mjs", "runtime-runner.mjs", "runtime-summary.mjs", "test-runtime.mjs"]
     .map(name => [name, { classification: "helper", internal: name === "smoke-runtime.mjs" ? ["--guard <absolute-socket>"]
       : name === "test-runtime.mjs" ? ["--list", "--plan [--profile <name> | <entrypoint> <scenario> <flags>]", "--profile <name>"] : [] }])),
 }
@@ -89,7 +89,7 @@ export const runtimeProfiles = {
     ["smoke-v2-worktree.mjs", "normal-worktree-descendant"],
     ["smoke-v2-worktree.mjs", "normal-removed-worktree"],
     ...["advisory", "once", "steering", "unconfigured"].map(scenario => ["smoke-v2-headless.mjs", scenario]),
-    ...["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"].map(scenario => ["smoke-v2-headless-lifecycle.mjs", scenario]),
+    ...["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "overlapping-edit", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"].map(scenario => ["smoke-v2-headless-lifecycle.mjs", scenario]),
   ],
   "v2-permissions": [
     ["smoke-v2-review.mjs", "normal-edit"], ["smoke-v2-review.mjs", "normal-directory-edit"],

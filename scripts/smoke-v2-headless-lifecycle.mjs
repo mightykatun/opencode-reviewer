@@ -1,4 +1,4 @@
-// Inventory owner: human-reply-race/managed-required/same-step-steering/root-blocker-child-progress/policy-edit-pending/policy-directory-replaced/restart-shared-stats/server-state-upgrade scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
+// Inventory owner: human-reply-race/managed-required/same-step-steering/root-blocker-child-progress/policy-edit-pending/overlapping-edit/policy-directory-replaced/restart-shared-stats/server-state-upgrade scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
 // Headless server decision lifecycle: native reply arbitration, same-step steering siblings, per-session
 // head ordering under a manual root blocker, policy edits while pending and service restart with shared
 // v2 statistics. One managed service at a time, driven only through the public HTTP API.
@@ -23,14 +23,16 @@ const limitations = [
     "same-step-steering": "Two shell calls in one assistant step. The sibling rejection is the host's own effect of the one steering write.",
     "root-blocker-child-progress": "Parent and child sessions share one location. Cross-location descendants are covered by the worktree fixtures.",
     "policy-edit-pending": "Policy edits replace the file atomically. Prompt directory changes and invalid JSON are source-tested.",
+    "overlapping-edit": "The installed server's final evidence read is held across two observed policy edits. Source tests count intermediate inventory reads.",
     "policy-directory-replaced": "The policy directory is renamed and recreated while a real native permission has an armed countdown.",
     "restart-shared-stats": "The service is stopped through its supervised tmux session and started again on the same state root. Pending permissions do not survive a host restart, so recovery of a pending request is source-tested.",
     "server-state-upgrade": "Synthetic 2.8 files stand in for a real v1 database. Their bytes and metadata are compared, never their contents.",
   }[scenario],
 ]
 const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenario, limitations,
+  holdPermissionRead: scenario === "overlapping-edit",
   review: (evidence, body) => {
-    assert.ok([reviewerModel, `${reviewerModel}-b`].includes(body.model), body.model)
+    assert.ok([reviewerModel, `${reviewerModel}-b`].includes(body.model) || scenario === "overlapping-edit" && body.model === `${reviewerModel}-c`, body.model)
     assert.equal(evidence.kind, "shell")
     systemPrompts.push(body.messages[0].content)
     if (/BLOCKER/.test(evidence.command)) return unsafe(scenario === "same-step-steering" || scenario === "managed-required")
@@ -278,6 +280,53 @@ try {
     assert.equal(history.total, 1, "One final report for the permission, the re-review superseded the first")
     assert.equal(history.record.outcome, "auto")
     assert.equal(history.record.context.permission, asked.data.id)
+  } else if (scenario === "overlapping-edit") {
+    const { barrier } = fixture
+    await fixture.writePolicy(policy({ autoApprove: false }))
+    await fixture.startService()
+    const client = fixture.client()
+    const { id: sessionID } = await client.session.create({ title: "Headless overlapping edits", location })
+    const initial = await fixture.verified({ enabled: true })
+    assert.equal(initial.automation.autoApprove, false)
+    await barrier.arm({ ...location, sessionID })
+    await client.session.prompt({ sessionID, text: "Run the headless marker command." })
+    const { data: request } = await until("native permission", () => fixture.asked(sessionID)[0])
+    const held = { ...location, sessionID, requestID: request.id, phase: "held" }
+    let firstAttempt
+    try {
+      assert.deepEqual(await until("A evidence read", barrier.state, 5000), { ...held, aborted: false })
+      firstAttempt = viewOf(await snapshot(), request.id)?.attempt
+      assert.ok(firstAttempt)
+      // A visible B and A's abort prove that the watcher did not coalesce the edits.
+      for (const [model, fastMode] of [[`${reviewerModel}-b`, true], [`${reviewerModel}-c`, false]]) {
+        await fixture.writePolicy(policy({ model, fastMode }))
+        await until(`published ${model} while A drains`, async () => {
+          const value = await snapshot()
+          assert.equal(value.nonce, initial.nonce)
+          if (!value.automation?.autoApprove || value.automation.fastMode !== fastMode) return false
+          assert.deepEqual(value.review, { enabled: false, reason: "engine" })
+          assert.deepEqual(value.views, [])
+          return (await barrier.state()).aborted
+        }, 5000)
+        assert.deepEqual(await barrier.state(), { ...held, aborted: true })
+        assert.deepEqual(result.reviewPOSTs, [])
+        assert.deepEqual(replied(request.id), [])
+      }
+    } finally { await barrier.release() }
+    const current = await until("C countdown", async () => {
+      const row = viewOf(await snapshot(), request.id)
+      return row?.view.autoApproval?.status === "countdown" && row
+    })
+    assert.notEqual(current.attempt, firstAttempt)
+    assert.deepEqual(await barrier.state(), { ...held, phase: "released", aborted: true })
+    assert.deepEqual(result.reviewPOSTs.map(post => post.model), [`${reviewerModel}-c`])
+    await until("C confirmation", async () => (await snapshot()).recent.some(item =>
+      item.permissionID === request.id && item.attempt === current.attempt && item.decision === "once"), 30000)
+    await until("session idle", async () => (await client.session.get({ sessionID })).time.idle)
+    await sleep(2000)
+    assert.deepEqual(replied(request.id).map(event => event.data.reply), ["once"])
+    assert.equal(result.reviewPOSTs.length, 1)
+    assert.deepEqual(await ledgerRows(), ["resolved"])
   } else if (scenario === "policy-directory-replaced") {
     await fixture.writePolicy(policy({ autoApproveDelaySeconds: 15 }))
     await fixture.startService()

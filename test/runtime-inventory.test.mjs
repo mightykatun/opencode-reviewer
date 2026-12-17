@@ -97,7 +97,7 @@ test("session instructions selects one installed production host with the existi
 
 test("V2 acceptance includes each production review case exactly once and retains explicit synthetic classifications", () => {
   const cases = profilePlan("v2-acceptance")
-  assert.equal(cases.length, 77)
+  assert.equal(cases.length, 78)
   assert.equal(cases.length, new Set(cases.map(value => value.id)).size)
   assert.deepEqual(cases.filter(value => value.entrypoint === "scripts/smoke-v2-lifecycle.mjs").map(value => value.scenario),
     ["cold-startup", "viewer-attach-detach", "viewer-settings-sounds"])
@@ -114,7 +114,7 @@ test("V2 acceptance includes each production review case exactly once and retain
   const headless = cases.filter(value => value.entrypoint === "scripts/smoke-v2-headless.mjs")
   assert.deepEqual(headless.map(value => value.scenario).sort(), ["advisory", "once", "steering", "unconfigured"])
   assert.ok(headless.every(value => value.classification === "production-host" && value.hosts === 1))
-  for (const scenario of ["managed-required", "policy-directory-replaced"]) {
+  for (const scenario of ["managed-required", "overlapping-edit", "policy-directory-replaced"]) {
     const selected = cases.find(value => value.id === `smoke-v2-headless-lifecycle/${scenario}`)
     assert.equal(selected.classification, "production-host")
     assert.equal(selected.hosts, 1)

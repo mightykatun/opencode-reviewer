@@ -6,6 +6,7 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { setImmediate as turn } from "node:timers/promises"
 import { observationPublisher, readObservation } from "../scripts/smoke-observations.mjs"
+import { permissionReadBarrier } from "../scripts/smoke-permission-read.mjs"
 import { selectedPaletteResult, activatePalette } from "../scripts/smoke-ui.mjs"
 import { smokeGitInit, smokeGit } from "../scripts/smoke-runtime.mjs"
 import { runtimeInventory } from "../scripts/runtime-inventory.mjs"
@@ -94,6 +95,43 @@ test("every inventoried Git fixture uses the bounded isolated initialization hel
     }
     assert.match(source, /smokeGitInit\(temp, project\)/, file)
   }
+})
+
+test("generated server wrapper holds one scoped read through abort and returns the actual result", async t => {
+  const directory = path.dirname(await fixture(t))
+  const barrier = permissionReadBarrier(directory)
+  const server = path.join(directory, "server.mjs"), wrapper = path.join(directory, "wrapper.mjs")
+  await writeFile(server, 'export default { id: "test", setup: ctx => ctx.permission }\n')
+  await writeFile(wrapper, barrier.serverSource(server))
+  const { default: plugin } = await import(wrapper)
+  const location = { directory }, target = { sessionID: "child", requestID: "pending" }
+  const abort = new AbortController(), options = { location, signal: abort.signal }
+  const value = { id: target.requestID, sessionID: target.sessionID }
+  const permission = { get: async () => value, reply: () => assert.fail("No reply") }
+  const wrapped = plugin.setup({ location, permission })
+  assert.equal(plugin.id, "test")
+  assert.equal(wrapped.reply, permission.reply)
+  assert.equal(await wrapped.get(target, options), value)
+  await barrier.arm({ ...location, ...target })
+  assert.equal(await wrapped.get(target, { signal: abort.signal }), value)
+  assert.equal(await wrapped.get({ ...target, requestID: "other" }, options), value)
+  assert.equal(await barrier.state(), undefined)
+  let settled = false
+  const reading = wrapped.get(target, options).finally(() => { settled = true })
+  const held = async aborted => {
+    const end = performance.now() + 1000
+    while ((await barrier.state())?.aborted !== aborted && performance.now() < end) await turn()
+    assert.deepEqual(await barrier.state(), { ...location, ...target, phase: "held", aborted })
+    assert.equal(settled, false)
+  }
+  try {
+    await held(false)
+    abort.abort()
+    await held(true)
+    assert.equal(await wrapped.get(target, options), value, "Only one read can claim the hold")
+  } finally { await barrier.release() }
+  assert.equal(await reading, value)
+  assert.deepEqual(await barrier.state(), { ...location, ...target, phase: "released", aborted: true })
 })
 
 test("observation publication serializes, coalesces, snapshots inputs, and flushes the newest update", async t => {
