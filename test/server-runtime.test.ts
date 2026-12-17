@@ -864,7 +864,7 @@ for (const race of ["front", "cancel", "stream loss"]) test(`an older verificati
     await until("new inventory", () => engine.heads.get(request.sessionID) === "front")
     f.inventory.read = async () => { throw Error("Later reads unavailable") }
     if (race === "cancel") assert.ok(engine.controller.cancelAutoApproval(request.id))
-    if (race === "stream loss") engine.event({ type: "stream.lost", data: {} })
+    if (race === "stream loss") engine.event({ type: "stream.lost" })
     pairing.mock.resetCalls()
   } finally { hold.release() }
   await write

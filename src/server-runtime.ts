@@ -87,11 +87,16 @@ export interface ServerEngine {
   readonly heads: ReadonlyMap<string, string>
   readonly snapshots: ReadonlyMap<string, HostRequestSnapshot>
   /** Location-filtered native events of this generation. */
-  event(event: { type: string; data: Record<string, unknown> }): void
+  event(event: EngineEvent): void
   dispose(): Promise<void>
 }
 
-type NativeEvent = { type: string; data: Record<string, unknown>; location?: { directory: string; workspaceID?: string } }
+/** Only these facts can survive an engine drain. Never queue native previews,
+ * tool arguments, step errors or permission metadata. */
+type EngineEvent =
+  | { type: "refresh" | "stream.lost" | "stream.resumed" }
+  | { type: "session.deleted"; sessionID: string }
+  | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject" }
 
 const soundKinds = notificationKinds
 const MAX_SOUND_BYTES = 4 * 1024 * 1024
@@ -290,7 +295,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   }))
   /** Native events arriving while a replacement engine is being created. */
   let replacing = false
-  const buffered: NativeEvent[] = []
+  const buffered: EngineEvent[] = []
   /** The native event stream is the only confirmation channel. Without it, automatic
    * writes are fenced until a fresh subscription and an accepted inventory. */
   let eventsHealthy = false
@@ -581,16 +586,17 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         controller.invalidateVerification()
         if (event.type === "stream.lost") followUps.clear()
         if (event.type === "permission.replied") {
-          const data = event.data as { sessionID: string; requestID: string; reply: string }
-          if (eventOwners.get(data.requestID) === data.sessionID) {
-            transport.resolved({ sessionID: data.sessionID, requestID: data.requestID, decision: data.reply })
-            try { accounting.reply?.(data) } catch {}
-            followUps.replied(data.sessionID, data.requestID, data.reply)
-            controller.permissionReplied({ sessionID: data.sessionID, requestID: data.requestID, decision: data.reply })
+          const { sessionID, requestID, reply } = event
+          if (eventOwners.get(requestID) === sessionID) {
+            const resolution = { sessionID, requestID, decision: reply }
+            transport.resolved(resolution)
+            try { accounting.reply?.({ sessionID, requestID, reply }) } catch {}
+            followUps.replied(sessionID, requestID, reply)
+            controller.permissionReplied(resolution)
           }
-          eventOwners.delete(data.requestID)
+          eventOwners.delete(requestID)
         } else if (event.type === "session.deleted") {
-          const id = (event.data as { sessionID: string }).sessionID
+          const id = event.sessionID
           followUps.deleted(id)
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
@@ -682,31 +688,31 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         // Start consuming the live subscription before reading either catalog.
         queueMicrotask(refreshPricing)
         eventsPendingReconcile = true
-        if (engine) { engine.event({ type: "stream.resumed", data: {} }) }
-        for await (const raw of stream) {
-          const event = raw as NativeEvent
+        engine?.event({ type: "stream.resumed" })
+        for await (const event of stream) {
           if (lifecycle.signal.aborted) return
           if (event.type === "session.moved" || event.type === "session.deleted") {
-            const id = (event.data as { sessionID: string }).sessionID
-            modes.deleted(id)
+            modes.deleted(event.data.sessionID)
             if (event.type === "session.moved") {
-              engine?.event(event)
+              engine?.event({ type: "refresh" })
               continue
             }
           }
           if (event.location && !sameLocation(event.location)) continue
           if (event.type === "model.updated" || event.type === "provider.updated") { refreshPricing(); continue }
-          if (event.type === "session.step.failed" && (event.data as { error?: { type?: string } }).error?.type !== "aborted") continue
+          if (event.type === "session.step.failed" && event.data.error?.type !== "aborted") continue
+          let fact: EngineEvent = { type: "refresh" }
           if (event.type === "permission.asked") {
-            const data = event.data as { sessionID?: string; id?: string }
+            const data = event.data
             if (typeof data.sessionID === "string" && typeof data.id === "string") {
               const key = ledgerKey(data.sessionID, data.id)
               recordReceipt(key, store => store.admitBirth(key, nonce))
             }
           } else if (event.type === "permission.replied") {
-            const data = event.data as { sessionID?: string; requestID?: string }
+            const data = event.data
             if (typeof data.sessionID === "string" && typeof data.requestID === "string"
-              && (event.data.reply === "once" || event.data.reply === "always" || event.data.reply === "reject")) {
+              && (data.reply === "once" || data.reply === "always" || data.reply === "reject")) {
+              fact = { type: event.type, sessionID: data.sessionID, requestID: data.requestID, reply: data.reply }
               const key = ledgerKey(data.sessionID, data.requestID)
               const local = resolutionReceipts.get(key)
               // A locationless event needs a local witness. A located native reply
@@ -716,8 +722,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               const birth = row ?? local
               if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) resolveBirth(key, birth)
             }
-          }
-          if (engine) engine.event(event)
+          } else if (event.type === "session.deleted") fact = { type: event.type, sessionID: event.data.sessionID }
+          if (engine) engine.event(fact)
           else if (replacing) {
             if (buffered.length === MAX_BUFFERED_EVENTS) {
               // A partial replay cannot establish ordering or confirmation.
@@ -725,7 +731,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               eventsHealthy = false
               eventsPendingReconcile = true
             }
-            buffered.push(event)
+            buffered.push(fact)
           }
         }
       } catch { /* Subscription ended. */ }
@@ -738,7 +744,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       eventsPendingReconcile = false
       buffered.length = 0
       // Invalidate pre-gap inventories and optional pairing state synchronously.
-      engine?.event({ type: "stream.lost", data: {} })
+      engine?.event({ type: "stream.lost" })
       changed()
       try { await timers.setTimeout(Math.min(5000, 250 * 2 ** Math.min(attempt++, 5)), undefined, { signal: subscriptions.signal }) }
       catch { if (subscriptions.signal.aborted) return }
