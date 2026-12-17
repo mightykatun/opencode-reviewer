@@ -1,4 +1,4 @@
-// Inventory owner: human-reply-race/same-step-steering/root-blocker-child-progress/policy-edit-pending/policy-directory-replaced/restart-shared-stats/server-state-upgrade scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
+// Inventory owner: human-reply-race/managed-required/same-step-steering/root-blocker-child-progress/policy-edit-pending/policy-directory-replaced/restart-shared-stats/server-state-upgrade scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle/node-sqlite.
 // Headless server decision lifecycle: native reply arbitration, same-step steering siblings, per-session
 // head ordering under a manual root blocker, policy edits while pending and service restart with shared
 // v2 statistics. One managed service at a time, driven only through the public HTTP API.
@@ -11,6 +11,7 @@ import { runtimeArguments } from "./runtime-inventory.mjs"
 import { headlessFixture, reviewerModel } from "./smoke-v2-headless-support.mjs"
 
 const { scenario } = runtimeArguments("smoke-v2-headless-lifecycle.mjs")
+const requiredCommand = "echo HEADLESS_REQUIRED"
 const systemPrompts = []
 const unsafe = (steering) => ({ safe: false, reason: "Blocker command not needed.", desc: "The command adds nothing to the task.", ...(steering ? { steering: "Skip the blocker command." } : {}) })
 const safe = { safe: true, reason: "Decisive reason.", desc: "Prints a fixed marker. No side effects." }
@@ -18,6 +19,7 @@ const limitations = [
   "One isolated managed service and the installed archive, driven only through the public HTTP API. No terminal, viewer, desktop delivery or live-provider judgment.",
   {
     "human-reply-race": "The human reply lands during an armed countdown, before dispatch. The exact dispatch-instant race is proved by the host's first-reply-wins behavior (Phase 1) and the controller's no-retry rule in source tests.",
+    "managed-required": "OpenCode applies an isolated global tool policy to a Safe head and a pending sibling of an Unsafe head. Siblings arriving after verification are outside this check.",
     "same-step-steering": "Two shell calls in one assistant step. The sibling rejection is the host's own effect of the one steering write.",
     "root-blocker-child-progress": "Parent and child sessions share one location. Cross-location descendants are covered by the worktree fixtures.",
     "policy-edit-pending": "Policy edits replace the file atomically. Prompt directory changes and invalid JSON are source-tested.",
@@ -31,13 +33,17 @@ const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenar
     assert.ok([reviewerModel, `${reviewerModel}-b`].includes(body.model), body.model)
     assert.equal(evidence.kind, "shell")
     systemPrompts.push(body.messages[0].content)
-    if (/BLOCKER/.test(evidence.command)) return unsafe(scenario === "same-step-steering")
+    if (/BLOCKER/.test(evidence.command)) return unsafe(scenario === "same-step-steering" || scenario === "managed-required")
     return safe
   },
   agent: (_body, { lastRole, userText }) => {
     if (lastRole === "tool") return { text: "done" }
     // The host wakes a parent with a background-result message when its child finishes. The parent is done.
     if (/background-result/.test(userText)) return { text: "done" }
+    if (scenario === "managed-required" && /required (head|sibling)/.test(userText)) {
+      const commands = userText.includes("required head") ? [requiredCommand, "echo PARENT_SECOND"] : ["echo HEADLESS_BLOCKER", requiredCommand]
+      return { toolCalls: commands.map(command => ({ name: "shell", arguments: { command } })) }
+    }
     if (scenario === "same-step-steering") return { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo HEADLESS_SIBLING" } }] }
     if (scenario === "root-blocker-child-progress" && /parent/.test(userText))
       return { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo PARENT_SECOND" } }] }
@@ -85,6 +91,73 @@ try {
     assert.equal(history.record.outcome, "rejected")
     assert.equal(history.record.steering, undefined)
     assert.ok(!(await ledgerRows()).includes("sent"), "No decision was ever dispatched")
+  } else if (scenario === "managed-required") {
+    await writeFile(path.join(fixture.env.XDG_CONFIG_HOME, "opencode/opencode.json"), JSON.stringify({
+      policies: [{ action: "experimental.tool.auto", resource: `shell:${requiredCommand}`, effect: "deny" }],
+    }), { mode: 0o600 })
+    await fixture.writePolicy(policy({ autoRejectSteering: true }))
+    await fixture.startService()
+    const client = fixture.client()
+    const batch = async (position, commands) => {
+      const { id: sessionID } = await client.session.create({ title: `Headless required ${position}`, location })
+      const initial = await fixture.verified({ enabled: true })
+      assert.deepEqual(initial.automation, { autoApprove: true, autoRejectSteering: true, fastMode: false })
+      await client.session.prompt({ sessionID, text: `Run the commands with a required ${position}.` })
+      const requests = await until(`required ${position} batch`, () => {
+        const events = fixture.asked(sessionID)
+        return events.length === 2 && events.map(event => event.data)
+      })
+      const [head, sibling] = requests
+      assert.deepEqual(requests.map(request => request.resources[0]), commands)
+      assert.equal(head.source.messageID, sibling.source.messageID)
+      for (const request of requests)
+        assert.equal(request.metadata?.required ?? false, request.resources[0] === requiredCommand, "Native policy selected exactly one permission")
+      const row = await until(`required ${position} reviews`, async () => {
+        const value = await snapshot()
+        assert.ok(requests.every(request => !replied(request.id).length), "Both requests must stay pending")
+        return requests.every(request => viewOf(value, request.id)?.view.status === "complete") && viewOf(value, head.id)
+      })
+      assert.equal(row.head, true)
+      assert.equal(row.view.assessment.safe, position === "head")
+      if (position === "sibling") assert.equal(row.view.assessment.steering, "Skip the blocker command.")
+      assert.equal(row.view.autoApproval?.status, "failed", "Neither protected head starts a countdown")
+      assert.deepEqual(await rpc().control({ sessionID, permissionID: head.id, attempt: row.attempt, action: "expedite" }, { location }),
+        { result: "unavailable" })
+      return { sessionID, head, sibling }
+    }
+    const parent = await batch("head", [requiredCommand, "echo PARENT_SECOND"])
+    const steering = await batch("sibling", ["echo HEADLESS_BLOCKER", requiredCommand])
+    const child = await client.session.create({ title: "Headless ordinary child", location, parentID: parent.sessionID })
+    await client.session.prompt({ sessionID: child.id, text: "Run the child command." })
+    const childAsk = await until("ordinary child permission", () => fixture.asked(child.id)[0])
+    await until("child approved independently", () => replied(childAsk.data.id).length === 1, 30000)
+    assert.equal(replied(childAsk.data.id)[0].data.reply, "once")
+    assert.match((await until("child tool result", () => toolResult(childAsk.data.source.id))).content, /HEADLESS_MARKER/)
+
+    // Keep both batches pending beyond the ordinary countdown and a fresh inventory.
+    await sleep(3000)
+    const current = await snapshot()
+    assert.deepEqual(current.recent.map(item => item.permissionID), [childAsk.data.id])
+    assert.equal(result.reviewPOSTs.length, 5)
+    result.ledger = await ledgerRows()
+    assert.deepEqual(result.ledger.toSorted(), ["observed", "observed", "observed", "observed", "resolved"])
+    for (const { sessionID, head, sibling } of [parent, steering]) {
+      const pending = await client.permission.list({ sessionID })
+      assert.deepEqual(pending.map(item => item.id), [head.id, sibling.id])
+      assert.equal(pending.find(item => item.resources[0] === requiredCommand).metadata.required, true)
+      assert.deepEqual([...replied(head.id), ...replied(sibling.id)], [])
+      const row = viewOf(current, head.id)
+      assert.equal(row.view.autoApproval?.status, "failed")
+      assert.equal(row.view.approvalPendingConfirmed, true, "The manual head can receive attention")
+      assert.equal(viewOf(current, sibling.id).head, false)
+      assert.equal(viewOf(current, sibling.id).view.assessment.safe, true)
+    }
+    for (const { sessionID, head, sibling } of [parent, steering]) {
+      await client.permission.reply({ sessionID, requestID: head.id, decision: "reject", message: "Fixture cleanup. Finish without running either command." })
+      await until("native cleanup", async () => replied(head.id).length && replied(sibling.id).length
+        && (await client.permission.list({ sessionID })).length === 0)
+      for (const request of [head, sibling]) assert.deepEqual(replied(request.id).map(event => event.data.reply), ["reject"])
+    }
   } else if (scenario === "same-step-steering") {
     await fixture.writePolicy({ server: fixture.serverPolicy({ autoRejectSteering: true, autoApproveDelaySeconds: 1 }) })
     await fixture.startService()
