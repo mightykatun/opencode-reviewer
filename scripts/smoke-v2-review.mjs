@@ -131,7 +131,7 @@ async function reviewMonitor(ctx, { record, location, options, save }) {
         const observed = { num: node.num, x: node.x, y: node.y, width: node.width, height: node.height,
           text: node.plainText, focused: node.focused, probe: { x, y, hit, owner: owner?.num, owned: !!owner && owns(owner) }, frame: ctx.renderer.frameId }
         if (instructionsButton) (record.instructionsButtons[node.plainText] ??= []).push(observed)
-        else record.instructions[node.id] = observed
+        else record.instructions[node.id] = { ...observed, showCursor: node.showCursor }
       }
       for (const child of node.getChildren()) statistics(child)
     }
@@ -1068,7 +1068,9 @@ const exerciseInstructions = async (cli, startupCli) => {
   instructionsEvidence = { editor: [], judge: [] }
   const editor = async expected => until("real session instructions draft " + JSON.stringify(expected), async record => {
     const input = record?.instructions?.[inputID], screen = capture()
-    if (record?.mode !== "modal" || record.frame?.mode !== "modal" || !input || input.text !== expected
+    // The textarea is already focused and empty while the saved draft is
+    // loading. Its cursor becomes visible only when the editor accepts keys.
+    if (record?.mode !== "modal" || record.frame?.mode !== "modal" || !input?.focused || !input.showCursor || input.text !== expected
       || !screen.includes("Session instructions") || !screen.includes("Close") || !screen.includes("Clear") || !screen.includes("Apply")) return false
     assert.ok(input.width > 40 && input.height >= 3, "The production editor is a large multiline native dialog")
     assert.ok(input.x > 0 && input.x + input.width < record.terminal.width, "Actual dialog is centered inside the terminal")
