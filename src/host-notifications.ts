@@ -84,7 +84,8 @@ export class HostNotifications {
   private rootRevisions = new Map<string, number>()
   private views: readonly View<RequestIdentity>[] = []
   private healthy: boolean | ReadonlySet<string> = false
-  private healthyUntil = Infinity
+  private healthyUntil: number | ReadonlyMap<string, number> = Infinity
+  private idleCursor = 0
   private cancelHealth?: () => void
   private formHealth = new Map<string, number>()
   private cancelFormHealth?: () => void
@@ -208,7 +209,7 @@ export class HostNotifications {
     this.roots.set(root, Math.min(existing ?? since, since))
     return true
   }
-  private live(root: string): boolean {
+  live(root: string): boolean {
     if (this.executions.has(root) && !this.executions.get(root)!.done) return true
     if (this.views.some(view => this.rootOf(view.request.sessionID) === root)) return true
     return [...this.permissions.values(), ...this.forms.values()].some(birth => (birth.target?.root ?? birth.root) === root
@@ -349,24 +350,41 @@ export class HostNotifications {
     }
   }
   private isHealthy(root: string) {
-    return this.clock.now() < this.healthyUntil && (this.healthy === true || (this.healthy !== false && this.healthy.has(root)))
+    const until = typeof this.healthyUntil === "number" ? this.healthyUntil : this.healthyUntil.get(root) ?? 0
+    return this.clock.now() < until && (this.healthy === true || (this.healthy !== false && this.healthy.has(root)))
   }
   private formsHealthy(root: string) {
     return this.clock.now() < (this.formHealth.get(root) ?? -Infinity)
   }
-  /** Roots, unresolved visits and births. The runtime refreshes all of them, including
-   * idle visits, with independent permission and form health. */
-  trackedSessions(): ReadonlySet<string> {
-    return new Set([...this.roots.keys(), ...this.visits.keys(),
-      ...[...this.permissions.values(), ...this.forms.values()].map(birth => birth.sessionID)])
+  /** Live interaction seeds and active executions precede a rotating set of idle visits. */
+  trackedSessions(idleLimit = Infinity, current?: string): ReadonlySet<string> {
+    const seeds = new Set<string>()
+    for (const births of [this.permissions, this.forms]) for (const birth of births.values()) {
+      seeds.add(birth.sessionID)
+      const root = birth.target?.root ?? birth.root
+      if (root) seeds.add(root)
+    }
+    for (const [root, execution] of this.executions) if (!execution.done) seeds.add(root)
+    if (current) seeds.add(current)
+    for (const id of this.visits.keys()) seeds.add(id)
+    for (const view of this.views) {
+      const root = this.rootOf(view.request.sessionID)
+      if (root && this.roots.has(root)) seeds.add(root)
+    }
+    const idle = [...this.roots.keys()].filter(root => !seeds.has(root))
+    const count = Math.min(idleLimit, idle.length)
+    for (let i = 0; i < count; i++) seeds.add(idle[(this.idleCursor + i) % idle.length]!)
+    if (idle.length > count) this.idleCursor = (this.idleCursor + count) % idle.length
+    return seeds
   }
-  snapshot(views: readonly View<RequestIdentity>[], healthy?: boolean | ReadonlySet<string>, validUntil = Infinity,
+  snapshot(views: readonly View<RequestIdentity>[], healthy?: boolean | ReadonlySet<string>, validUntil: number | ReadonlyMap<string, number> = Infinity,
     formHealth?: ReadonlyMap<string, number>) {
     this.guard(() => {
       this.routeChanged()
       if (formHealth !== undefined || healthy !== undefined) {
         const next = formHealth ?? new Map([...this.roots.keys()]
-          .filter(root => healthy === true || (healthy && healthy.has(root))).map(root => [root, validUntil]))
+          .filter(root => healthy === true || (healthy && healthy.has(root)))
+          .map(root => [root, typeof validUntil === "number" ? validUntil : validUntil.get(root) ?? 0]))
         for (const root of this.formHealth.keys()) if (!next.has(root)) this.changed(root)
         this.formHealth = new Map(next)
         this.cancelFormHealth?.()
@@ -385,9 +403,16 @@ export class HostNotifications {
         this.cancelHealth?.()
         this.cancelHealth = undefined
         this.healthyUntil = validUntil
-        if (healthy !== false && Number.isFinite(validUntil)) this.cancelHealth = this.clock.after(Math.max(0, validUntil - this.clock.now()), () => {
+        const expires = typeof validUntil === "number" ? validUntil : Math.min(...validUntil.values())
+        if (healthy !== false && Number.isFinite(expires)) this.cancelHealth = this.clock.after(Math.max(0, expires - this.clock.now()), () => {
           this.guard(() => {
-            if (this.clock.now() < this.healthyUntil) return
+            if (typeof validUntil !== "number") {
+              const live = new Map([...validUntil].filter(([, until]) => until > this.clock.now()))
+              for (const id of validUntil.keys()) if (!live.has(id)) this.changed(id)
+              this.snapshot(this.views, new Set(live.keys()), live, this.formHealth)
+              return
+            }
+            if (this.clock.now() < validUntil) return
             this.healthy = false
             this.changed()
             this.publish()

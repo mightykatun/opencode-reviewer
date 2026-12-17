@@ -610,6 +610,26 @@ test("notification health expires without a new snapshot and revokes an outstand
   assert.equal(f.banners.length, 0, "a later view-only publication cannot renew expired health")
 })
 
+test("independently refreshed families lose permission health at their own deadlines", async t => {
+  const f = fixture()
+  t.after(() => f.host.dispose())
+  const views = ["root", "other"].map(id => {
+    f.host.visit(id)
+    const value = request(`ask-${id}`, id)
+    f.permissions.set(id, [value])
+    f.ask(value)
+    return { request: value, status: "unavailable" as const }
+  })
+  const deadlines = new Map([["root", 5000], ["other", 8000]])
+  f.host.snapshot(views, new Set(deadlines.keys()), deadlines)
+  await settle()
+  assert.deepEqual(f.banners.map(message => message.sessionID), ["root", "other"])
+  await f.advance(5000)
+  assert.deepEqual(f.signals.map(signal => signal.aborted), [true, false])
+  await f.advance(3000)
+  assert.deepEqual(f.signals.map(signal => signal.aborted), [true, true])
+})
+
 test("latest action lease waits for native keymap mode, clones targets and never blindly toggles sidebar", async () => {
   const f = fixture(); f.mode("modal")
   const old = f.host.beginClick("root", { session: "child", permission: "old" }); old.commit()

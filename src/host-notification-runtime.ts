@@ -14,6 +14,10 @@ import { TransportOwnership } from "./transport-ownership.js"
 import { SessionAncestry, type AncestryReader } from "./session-ancestry.js"
 import { notificationEvent, notificationSession, notificationWorkEvent } from "./host-background-work.js"
 import type { ViewerCache } from "./viewer-cache.js"
+import { withDeadline } from "./deadline.js"
+
+const familySlots = 4
+const idleVisitsPerRefresh = 8
 
 /** Native cache data supplies notification identity, not review provenance. */
 function request(value: PermissionRequest): HostRequest {
@@ -40,11 +44,12 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   let revision = 0, stopped = false
   let views: View<HostRequest>[] = []
   let native: HostRequest[] = []
-  let healthyRoots: ReadonlySet<string> = new Set()
-  let healthAt = 0
+  type Family = { values: HostRequest[]; members: readonly string[]; until: number }
+  const accepted = new Map<string, Family>()
+  const staged = new Map<string, Family | undefined>()
+  const active = new Map<string, { stale: boolean }>(), queued = new Map<string, Set<string>>()
   const formHealth = new Map<string, number>()
   const formRefreshes = new Map<string, { refresh: PendingRefresh<boolean>; busy: boolean; members: readonly string[]; generation: number }>()
-  let formRoots: ReadonlySet<string> = new Set()
   let globalFormsUntil = 0
   const owned = <T>(work: Promise<T>) => reads.track(work)
   const settled = () => reads.settled()
@@ -52,8 +57,10 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   // Its sessions are read wherever they live. The root's location owns them.
   const session = (id: string) => {
     if (deleted.has(id)) return
-    const value = ctx.data.session.get(id)
-    return value?.id === id ? value : undefined
+    try {
+      const value = ctx.data.session.get(id)
+      return value?.id === id ? value : undefined
+    } catch { return }
   }
   /** A known root decides by its own location. Otherwise the observed location does. */
   const here = (id: string, observed: unknown) => {
@@ -68,17 +75,25 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   // Failed/disabled desktop setup is isolated from the read-only history owner.
   if (!notifications) return
 
-  const publish = (healthy: boolean | ReadonlySet<string>) => {
-    if (!cache.current() || performance.now() - healthAt >= 5000) healthy = false
-    if (healthy === false) healthyRoots = new Set()
-    else if (healthy !== true) healthyRoots = healthy
-    notifications.snapshot(views, healthy, healthAt + 5000,
+  const publish = () => {
+    const now = performance.now(), deadlines = new Map<string, number>()
+    if (cache.current()) for (const [root, family] of accepted) {
+      if (family.until > now) deadlines.set(root, family.until)
+    }
+    notifications.snapshot(views, new Set(deadlines.keys()), deadlines,
       new Map([...formHealth].map(([root, until]) => [root, Math.min(until, globalFormsUntil)])))
   }
   const invalidate = (root?: string) => {
-    if (root) formHealth.delete(root)
-    else { formHealth.clear(); globalFormsUntil = 0 }
-    publish(root ? new Set([...healthyRoots].filter(id => id !== root)) : false)
+    if (root) {
+      const read = active.get(root), forms = formRefreshes.get(root)
+      if (read) read.stale = true
+      if (forms) forms.generation++
+      accepted.delete(root); staged.delete(root); queued.delete(root); formHealth.delete(root)
+    } else {
+      revision++
+      accepted.clear(); staged.clear(); queued.clear(); formHealth.clear(); globalFormsUntil = 0
+    }
+    publish()
   }
   const remember = (set: Set<string>, id: string) => {
     if (!id || set.has(id) || set.size >= 16384) return false
@@ -108,20 +123,18 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     if (id === "global") globalFormsUntil = until
     else if (healthy) formHealth.set(id, until)
     else formHealth.delete(id)
-    publish(healthyRoots)
+    publish()
   }
   const retireForms = (id: string) => {
     const entry = formRefreshes.get(id)
-    if (!entry || id === "global" || formRoots.has(id)) return
+    if (!entry || id === "global" || accepted.has(id)) return
     formHealth.delete(id)
     if (!entry.busy) { entry.refresh.dispose(); formRefreshes.delete(id) }
   }
   // Each form transaction has its own budget and retains its physical read slot.
   // A stalled global or family read cannot hold permission admission or another family.
-  const refreshForms = (roots: ReadonlySet<string>, families: ReadonlyMap<string, readonly string[]>) => {
-    formRoots = roots
-    for (const id of formRefreshes.keys()) retireForms(id)
-    for (const id of ["global", ...roots]) {
+  const refreshForms = (roots: Iterable<string>) => {
+    for (const id of roots) {
       let entry = formRefreshes.get(id)
       if (!entry) {
         // Match the permission observer's root bound, plus global forms.
@@ -150,7 +163,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
         entry = owner
         formRefreshes.set(id, entry)
       }
-      const members = families.get(id) ?? []
+      const members = accepted.get(id)?.members ?? []
       if (members.length !== entry.members.length || members.some((member, index) => member !== entry.members[index])) {
         entry.members = members
         entry.generation++
@@ -159,41 +172,115 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
       void entry.refresh.refresh()
     }
   }
-  const refresh = new PendingRefresh<{ values: HostRequest[]; roots: ReadonlySet<string>; families: ReadonlyMap<string, readonly string[]> }>({
-    get revision() { return revision },
-    reconcile({ values, roots, families }, at) {
-      if (stopped || at !== revision) return
-      native = values
-      views = values.map(records.project)
-      healthAt = performance.now()
-      refreshForms(roots, families)
-      publish(roots)
-    },
-  }, parent => owned((async () => {
-    parent.throwIfAborted()
-    const values: HostRequest[] = [], identities = new Set<string>(), families = new Map<string, string[]>()
-    let duplicate = false
-    // The bridge already bounds visited roots and live births. Refresh each
-    // complete native family without a second lifetime inventory of old visits.
-    const roots = await refreshNativeFamilies(notifications.trackedSessions(), familyReader, parent, async (id, root) => {
+  const readFamily = async (seeds: Set<string>, parent: AbortSignal) => {
+    const values: HostRequest[] = [], members: string[] = []
+    const roots = await refreshNativeFamilies(seeds, familyReader, parent, async (id, root) => {
       parent.throwIfAborted()
       if (!atLocation(session(root)?.location, location)) throw Error("Native family moved")
       const pending = await owned(cache.permissions(id))
       parent.throwIfAborted()
-      const members = families.get(root) ?? []
-      members.push(id); families.set(root, members)
-      for (const value of pending) {
-        if (identities.has(value.id) || identities.size >= 16384) {
-          duplicate = true
-          throw Error("Native permission identities unavailable")
-        }
-        identities.add(value.id); values.push(request(value))
-      }
+      members.push(id)
+      if (values.length + pending.length > nativeObservationLimit) throw Error("Native permission limit reached")
+      for (const value of pending) values.push(request(value))
     })
     parent.throwIfAborted()
-    if (duplicate) throw Error("Native permission identities unavailable")
-    return { values, roots, families: new Map([...roots].map(root => [root, Object.freeze(families.get(root) ?? [])])) }
-  })()), signal, (healthy, stale) => { if (!healthy) publish(stale ? healthyRoots : false) })
+    const root = roots.size === 1 ? roots.values().next().value : undefined
+    const observed = new Set(members)
+    if (!root || [...seeds].some(id => !observed.has(id)) || members.some(id => conversationRoot(id, session) !== root))
+      throw Error("Native family unavailable")
+    return { root, values, members: Object.freeze(members), until: performance.now() + 5000 }
+  }
+  // One update per group of completions. Never publish a partial family's
+  // permission list or let an unrelated success extend another family's health.
+  let publishing = false, globalPending = false
+  const commit = (root: string, result?: Family) => {
+    staged.set(root, result)
+    if (publishing) return
+    publishing = true
+    queueMicrotask(() => {
+      publishing = false
+      if (signal.aborted) return
+      try {
+        const changed: string[] = []
+        for (const [id, family] of staged) {
+          if (!family) accepted.delete(id)
+          else { accepted.set(id, family); changed.push(id) }
+        }
+        staged.clear()
+        const ids = new Set<string>()
+        let members = 0
+        const values: HostRequest[] = []
+        for (const family of accepted.values()) {
+          members += family.members.length
+          if (members > nativeObservationLimit) throw Error("Native family limit reached")
+          for (const value of family.values) {
+            if (ids.has(value.id) || ids.size >= nativeObservationLimit) throw Error("Native permission identities unavailable")
+            ids.add(value.id)
+            values.push(value)
+          }
+        }
+        views = values.map(records.project)
+        native = values
+        for (const id of formRefreshes.keys()) retireForms(id)
+        if (changed.length && globalPending) { changed.unshift("global"); globalPending = false }
+        refreshForms(changed)
+        publish()
+      } catch { invalidate() }
+    })
+  }
+  const run = async (key: string, seeds: Set<string>) => {
+    const at = revision, read = { stale: false }
+    active.set(key, read)
+    const current = () => !signal.aborted && revision === at && !read.stale
+    let work: ReturnType<typeof readFamily> | undefined
+    try {
+      const family = await withDeadline(signal, 5000, parent => work = readFamily(seeds, parent))
+      if (!current()) return
+      // A previously unknown seed can now join its native root's next read.
+      // It cannot publish over that root's own transaction.
+      if (family.root !== key) { void refresh.refresh(); return }
+      commit(key, family)
+    } catch {
+      if (current()) commit(key)
+    } finally {
+      // Logical timeout revokes health but keeps this physical lane reserved.
+      await work?.catch(() => {})
+      active.delete(key)
+      pump()
+    }
+  }
+  const pump = () => {
+    if (signal.aborted) return
+    for (const [key, seeds] of queued) {
+      if (active.size >= familySlots) return
+      if (active.has(key)) continue
+      // A full set of stalled idle visits must leave one slot for live work.
+      if (active.size === familySlots - 1 && !notifications.live(key)) continue
+      queued.delete(key)
+      owned(run(key, seeds))
+    }
+  }
+  let scheduled = false
+  const refresh = { async refresh() {
+    if (scheduled || signal.aborted) return
+    scheduled = true
+    await Promise.resolve()
+    scheduled = false
+    if (signal.aborted) return
+    try {
+      queued.clear()
+      for (const id of notifications.trackedSessions(idleVisitsPerRefresh, visited)) {
+        const key = conversationRoot(id, session) ?? id
+        const seeds = queued.get(key) ?? new Set<string>()
+        seeds.add(id)
+        queued.set(key, seeds)
+      }
+      for (const key of accepted.keys()) if (!queued.has(key)) commit(key)
+      for (const key of formRefreshes.keys()) if (!queued.has(key)) retireForms(key)
+      globalPending = true
+      pump()
+    } catch { invalidate() }
+  } }
 
   /** Also usable by the caller's existing app composition, without another slot. */
   const visit = (id?: string) => {
@@ -202,13 +289,13 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
       notifications.routeChanged()
       const cached = id && session(id)
       if (!id || deleted.has(id) || (cached && !here(id, cached.location))) {
-        if (visited) publish(healthyRoots)
+        if (visited) publish()
         visited = undefined
         return
       }
       notifications.visit(id)
-      if (visited !== id) { visited = id; revision++; invalidate(); void refresh.refresh() }
-    } catch { publish(false) }
+      if (visited !== id) { visited = id; invalidate(); void refresh.refresh() }
+    } catch { invalidate() }
   }
   const observeRoute = () => {
     const route = ctx.ui.router.current()
@@ -216,22 +303,22 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   }
   // Establish the visit boundary synchronously before accepting event births.
   // The owned Solid root observes native route changes without an app surface.
-  try { observeRoute() } catch { publish(false) }
+  try { observeRoute() } catch { invalidate() }
   let removeEffect = () => {}
   createRoot(dispose => {
     removeEffect = dispose
-    createEffect(() => { try { observeRoute() } catch { publish(false) } })
+    createEffect(() => { try { observeRoute() } catch { invalidate() } })
   })
   let off = () => {}, timer: ReturnType<typeof setInterval> | undefined
   let disposal: Promise<void> | undefined
   const dispose = () => {
     if (disposal) return disposal
-    stopped = true; abort.abort(); refresh.dispose()
+    stopped = true; abort.abort(); queued.clear(); accepted.clear(); staged.clear()
     for (const entry of formRefreshes.values()) entry.refresh.dispose()
     formRefreshes.clear(); formHealth.clear()
     clearInterval(timer); off(); removeEffect()
     life.signal.removeEventListener("abort", onAbort)
-    views = []; visited = undefined; deleted.clear()
+    views = []; native = []; visited = undefined; deleted.clear()
     return disposal = Promise.allSettled([notifications.dispose(), settled()]).then(() => {})
   }
   const onAbort = () => { void dispose() }
@@ -252,25 +339,25 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
         // A session event belongs to the home of its conversation, wherever it occurred.
         if (!here(id, session(id)?.location ?? event.location)) {
           if (event.type === "session.moved" || event.type === "session.deleted") {
-            revision++; invalidate(notifications.activityRoot(event)); void refresh.refresh()
+            invalidate(notifications.activityRoot(event)); void refresh.refresh()
           }
           return
         }
       } else if (event.location && !atLocation(event.location, location)) return
       observeRoute()
       // Revoke stale native ownership before publishing births or terminal facts.
-      revision++; invalidate(notifications.activityRoot(event))
+      invalidate(notifications.activityRoot(event))
       notifications.event(event)
       if (event.type === "session.deleted") { remember(deleted, event.data.sessionID); if (visited === event.data.sessionID) visited = undefined }
       void refresh.refresh()
-    } catch { publish(false) }
+    } catch { invalidate() }
   })
-  timer = setInterval(() => { if (!stopped) { try { observeRoute() } catch { publish(false) }; void refresh.refresh() } }, 2000)
+  timer = setInterval(() => { if (!stopped) { try { observeRoute() } catch { invalidate() }; void refresh.refresh() } }, 2000)
   void refresh.refresh()
   const changed = (confirmed: readonly View<RequestIdentity>[]) => {
     for (const view of confirmed) notifications.confirmed(view)
     views = native.map(records.project)
-    publish(healthyRoots)
+    publish()
   }
   return { notifications, refresh, visit, views: () => views, dispose, settled, changed }
 }

@@ -276,7 +276,7 @@ test("a moved member and a replacement connection refresh completed metadata key
   assert.equal(f.syncs.filter(value => value === "session:child").length, 2)
 })
 
-test("one accepted permission epoch shares metadata across forms and services a fresh blocker after idle families", async t => {
+test("rotating idle visits share metadata across forms and prioritize a fresh blocker", async t => {
   const f = fixture()
   t.after(() => f.life.stop())
   for (let index = 0; index < 40; index++) {
@@ -286,20 +286,91 @@ test("one accepted permission epoch shares metadata across forms and services a 
   }
   await f.flush()
   f.syncs.length = 0
-  await f.runtime.refresh.refresh()
-  await tick()
+  const perRound: number[] = []
+  for (let index = 0; index < 5; index++) {
+    const before = f.syncs.length
+    await f.runtime.refresh.refresh()
+    await tick()
+    perRound.push(f.syncs.slice(before).filter(value => value.startsWith("permission:")).length)
+  }
   const metadata = f.syncs.filter(value => value.startsWith("session:"))
   const permissions = f.syncs.filter(value => value.startsWith("permission:"))
   const forms = f.syncs.filter(value => value.startsWith("form:") && value !== "form:global")
-  t.diagnostic(JSON.stringify({ families: 41, members: permissions.length, metadata: metadata.length, forms: forms.length }))
-  assert.equal(permissions.length, 43)
-  assert.equal(forms.length, 43)
-  assert.equal(metadata.length, 0, "unchanged metadata keys stay complete across permission and form refreshes")
-  const fresh = permission("fresh-after-idle", "idle-39")
-  f.permissions.set("idle-39", [fresh])
+  t.diagnostic(JSON.stringify({ families: 41, perRound, metadata: metadata.length, forms: forms.length }))
+  assert.equal(new Set(permissions).size, 43, "all 41 roots and both descendants are refreshed")
+  assert.equal(permissions.length, 47, "eight idle families plus the current route per round")
+  assert.deepEqual(forms.map(value => value.slice(5)).sort(), permissions.map(value => value.slice(11)).sort())
+  assert.equal(new Set(metadata).size, metadata.length, "forms and repeated visits reuse completed metadata loads")
+  const fresh = permission("fresh-after-idle", "idle-38")
+  f.permissions.set("idle-38", [fresh])
+  f.syncs.length = 0
   f.ask(fresh)
   await f.flush()
-  assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["attention", "idle-39"]])
+  assert.equal(f.syncs.find(value => value.startsWith("permission:")), "permission:idle-38")
+  assert.deepEqual(f.banners.map(value => [value.kind, value.sessionID]), [["attention", "idle-38"]])
+})
+
+for (const stage of ["sync", "permission"] as const) test(`a stalled first ${stage} cannot starve another family's new blocker`, async t => {
+  const clock = monotonicTimers(t, true), f = fixture()
+  const entered = deferred<void>(), held = deferred<void>()
+  t.after(async () => { held.resolve(); await f.life.stop() })
+  await f.flush()
+  let loads = 0
+  f.hooks[stage] = async id => {
+    if (id !== "root") return
+    loads++
+    entered.resolve()
+    await held.promise
+  }
+  f.ctx.data.session.invalidate("root")
+  void f.runtime.refresh.refresh()
+  await entered.promise
+  f.route("unvisited")
+  const fresh = permission("other", "unvisited")
+  f.permissions.set("unvisited", [fresh])
+  f.ask(fresh)
+  await f.flush()
+  assert.deepEqual(f.banners.map(m => [m.kind, m.sessionID]), [["attention", "unvisited"]])
+  clock.tick(5001)
+  await f.flush()
+  assert.equal(loads, 1, "timeout does not free the original physical lane")
+  assert.equal(f.banners.length, 1)
+  let done = false
+  const disposal = f.runtime.dispose().then(() => { done = true })
+  await tick()
+  assert.equal(done, false)
+  held.resolve()
+  await disposal
+  assert.equal(loads, 1)
+})
+
+test("stalled idle visits leave capacity for live permissions and execution completion", async t => {
+  const f = fixture(), held = deferred<void>(), pending = new Set<string>()
+  t.after(async () => { held.resolve(); await f.life.stop() })
+  await f.flush()
+  for (let index = 0; index < 7; index++) {
+    const id = `idle-${index}`
+    f.sessions.set(id, { id, title: id, location })
+    f.route(id)
+  }
+  f.hooks.permission = async id => {
+    if (!id.startsWith("idle-")) return
+    pending.add(id)
+    await held.promise
+  }
+  await f.flush()
+  assert.equal(pending.size, 3)
+  const fresh = permission("fresh")
+  f.permissions.set("root", [fresh])
+  f.ask(fresh)
+  await f.flush()
+  assert.deepEqual(f.banners.map(m => m.kind), ["attention"])
+  f.reply(fresh)
+  f.emit("session.execution.started", { sessionID: "root" })
+  f.emit("session.execution.succeeded", { sessionID: "root" })
+  await f.flush()
+  assert.deepEqual(f.banners.map(m => m.kind), ["attention", "ended"])
+  assert.equal(pending.size, 3, "idle work never consumes the reserved slot")
 })
 
 test("a changed accepted family invalidates a held form result before granting question health", async t => {
