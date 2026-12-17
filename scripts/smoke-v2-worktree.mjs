@@ -16,7 +16,8 @@ import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { reviewerRpc } from "./smoke-v2-headless-support.mjs"
 import { permissionReadBarrier } from "./smoke-permission-read.mjs"
-import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { readObservation } from "./smoke-observations.mjs"
+import { notificationSource } from "./smoke-notifications.mjs"
 import { terminalDriver } from "./smoke-driver.mjs"
 import { monitorSource } from "./smoke-monitor.mjs"
 
@@ -58,23 +59,6 @@ function worktreeMonitor(ctx, { record, location, options }) {
       } else throw Error("Unknown worktree control")
     },
   }
-}
-
-async function reviewerSetup(ctx) {
-  const publisher = observationPublisher(fixture.notifications), events = [], handles = new Set()
-  const cleanup = await production.withNotifications(() => ({
-    async show(message, signal) {
-      events.push(JSON.parse(JSON.stringify(message))); await publisher.publish(events); await publisher.flush()
-      let resolve, closed = false
-      const settled = new Promise(done => { resolve = done })
-      const close = () => { if (closed) return; closed = true; signal.removeEventListener("abort", close); handles.delete(close); resolve() }
-      handles.add(close); signal.addEventListener("abort", close, { once: true })
-      if (signal.aborted) close()
-      return { close, closed: settled, dispatched: Promise.resolve() }
-    },
-    async dispose() { for (const close of handles) close() },
-  })).setup(ctx)
-  return async () => { await cleanup(); await publisher.close() }
 }
 
 const { scenario } = runtimeArguments("smoke-v2-worktree.mjs")
@@ -138,8 +122,6 @@ try {
   })
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
   const origin = `http://127.0.0.1:${server.address().port}`
-  const helpers = await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
-  const prelude = helpers + '\nimport {setTimeout as sleep} from "node:timers/promises"\nconst fixture=' + JSON.stringify(fixture) + "\n"
   const monitor = path.join(temp, "monitor"), reviewer = path.join(temp, "reviewer"), title = path.join(temp, "title")
   for (const directory of [monitor, reviewer, title]) await mkdir(directory)
   const bundle = pathToFileURL(path.join(root, "dist/tui.js")).href
@@ -149,7 +131,7 @@ try {
   const serverFile = path.join(root, "dist/server.js")
   await writeFile(path.join(reviewer, "index.mjs"), barrier ? barrier.serverSource(serverFile)
     : `export {default} from ${JSON.stringify(pathToFileURL(serverFile).href)}\n`)
-  await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(bundle)}\n` + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
+  await writeFile(path.join(reviewer, "tui.mjs"), notificationSource(bundle, fixture))
   await publish(path.join(title, "package.json"), { name: "worktree-title", type: "module", exports: { ".": "./index.mjs" } })
   await writeFile(path.join(title, "index.mjs"), 'export default {id:"fixture.worktree.title",async setup(ctx){const r=await ctx.session.hook("title",e=>{e.result="Worktree fixture"});return ()=>r.dispose()}}\n')
   await publish(path.join(project, "opencode.json"), { $schema: "https://opencode.ai/config.json", model: "fixture/fixture", update: "disable",

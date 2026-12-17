@@ -11,7 +11,8 @@ import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
-import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { readObservation } from "./smoke-observations.mjs"
+import { notificationSource } from "./smoke-notifications.mjs"
 import { terminalDriver } from "./smoke-driver.mjs"
 import { monitorSource } from "./smoke-monitor.mjs"
 
@@ -56,23 +57,6 @@ function steeringMonitor(ctx, { record, location, options, save }) {
       else throw Error("Unknown steering control")
     },
   }
-}
-
-async function reviewerSetup(ctx) {
-  const publisher = observationPublisher(fixture.notifications), events = [], handles = new Set()
-  const cleanup = await production.withNotifications(() => ({
-    async show(message, signal) {
-      events.push(JSON.parse(JSON.stringify(message))); await publisher.publish(events); await publisher.flush()
-      let resolve, closed = false
-      const settled = new Promise(done => { resolve = done })
-      const close = () => { if (closed) return; closed = true; signal.removeEventListener("abort", close); handles.delete(close); resolve() }
-      handles.add(close); signal.addEventListener("abort", close, { once: true })
-      if (signal.aborted) close()
-      return { close, closed: settled, dispatched: Promise.resolve() }
-    },
-    async dispose() { for (const close of handles) close() },
-  })).setup(ctx)
-  return async () => { await cleanup(); await publisher.close() }
 }
 
 const { scenario } = runtimeArguments("smoke-v2-steering.mjs")
@@ -167,7 +151,6 @@ try {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
   const origin = `http://127.0.0.1:${server.address().port}`
   const helpers = await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
-  const prelude = helpers + '\nimport {setTimeout as sleep} from "node:timers/promises"\nimport {CliRenderEvents} from "@opentui/core"\nconst fixture=' + JSON.stringify(fixture) + "\n"
   const monitor = path.join(temp, "monitor"), reviewer = path.join(temp, "reviewer"), title = path.join(temp, "title")
   for (const directory of [monitor, reviewer, title]) await mkdir(directory)
   const bundle = pathToFileURL(path.join(root, "dist/tui.js")).href
@@ -222,7 +205,7 @@ export default { id: production.id, async setup(ctx) {
   return async () => { abort.abort(); await cleanup(); await loop; await publisher.close() }
 } }
 ` : `export {default} from ${serverBundle}\n`)
-  await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(bundle)}\n` + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
+  await writeFile(path.join(reviewer, "tui.mjs"), notificationSource(bundle, fixture))
   await publish(path.join(title, "package.json"), { name: "steering-title", type: "module", exports: { ".": "./index.mjs" } })
   await writeFile(path.join(title, "index.mjs"), 'export default {id:"fixture.steering.title",async setup(ctx){const r=await ctx.session.hook("title",e=>{e.result="Steering fixture"});return ()=>r.dispose()}}\n')
   await publish(path.join(project, "opencode.json"), { $schema: "https://opencode.ai/config.json", model: "fixture/fixture", update: "disable",

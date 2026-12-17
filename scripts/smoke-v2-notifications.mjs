@@ -13,21 +13,10 @@ import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
-import { observationPublisher, readObservation } from "./smoke-observations.mjs"
+import { readObservation } from "./smoke-observations.mjs"
 import { installedDriver } from "./smoke-driver.mjs"
 import { monitorSource } from "./smoke-monitor.mjs"
-
-// Read-only public native cache observations, shared by the two independent
-// observers. No cache writes, synthetic events, forms, controllers or FRAMEs.
-function nativeSnapshot(ctx, root) {
-  const family = [root, ...ctx.data.session.family(root).filter(id => id !== root)]
-  const members = family.map(sessionID => ({ sessionID,
-    permissions: ctx.data.session.permission.list(sessionID),
-    forms: ctx.data.session.form.list(sessionID),
-    status: ctx.data.session.status(sessionID) }))
-  return JSON.parse(JSON.stringify({ root, family, members,
-    globalForms: ctx.data.session.form.list("global", { directory: fixture.project }) }))
-}
+import { nativeSnapshot, notificationSource } from "./smoke-notifications.mjs"
 
 async function titleSetup(ctx) {
   // Suppress auxiliary title generation, not primary model requests or tools.
@@ -78,7 +67,7 @@ function notificationMonitor(ctx, { record, location, options }) {
         } else if (command.type === "stop-background-terminal") {
           await ctx.client.experimental.persistentPty.remove({ ptyID: command.terminalID }, options())
         } else if (command.type === "snapshot") {
-          value = { native: nativeSnapshot(ctx, command.sessionID),
+          value = { native: nativeSnapshot(ctx, command.sessionID, fixture.project),
             pending: await ctx.client.permission.list({ sessionID: command.sessionID }, options()),
             forms: await ctx.client.session.form.list({ sessionID: command.sessionID }, options()),
             session: await ctx.client.session.get({ sessionID: command.sessionID }, options()) }
@@ -117,67 +106,6 @@ function notificationMonitor(ctx, { record, location, options }) {
         } else throw Error("Unknown notification monitor control: " + command.type)
         return value
     },
-  }
-}
-
-async function reviewerSetup(ctx) {
-  const phase = (await readObservation(fixture.setupControl)).phase
-  const publisher = observationPublisher(fixture.notifications[phase])
-  const record = { phase, events: [], owned: 0, disposed: false, cleaned: false, errors: [] }
-  const handles = new Map()
-  const save = () => publisher.publish(record)
-  const backend = (_click, config) => {
-    record.config = { notify: config.notify, notifySound: config.notifySound,
-      staleReminderSeconds: config.staleReminderSeconds, notifications: config.notifications }
-    void save()
-    return {
-      async show(message, signal) {
-        assert.equal(record.disposed, false)
-        signal.throwIfAborted()
-        const id = record.events.filter(event => event.type === "show").length + 1
-        let resolve, closed = false
-        const settled = new Promise(done => { resolve = done })
-        const close = () => {
-          if (closed) return
-          closed = true; signal.removeEventListener("abort", close); handles.delete(id)
-          record.owned--; record.events.push({ type: "close", id, at: performance.now() })
-          resolve(); void save()
-        }
-        handles.set(id, { close, settled })
-        signal.addEventListener("abort", close, { once: true })
-        record.owned++
-        record.events.push({ type: "show", id, at: performance.now(),
-          message: JSON.parse(JSON.stringify(message)), native: nativeSnapshot(ctx, message.sessionID) })
-        // Dispatch acknowledgement must not wait for fixture observation I/O.
-        // The publisher still owns these writes through final flush/disposal.
-        void save()
-        return { close, closed: settled, dispatched: Promise.resolve() }
-      },
-      async dispose() {
-        if (record.disposed) return
-        record.disposed = true
-        const pending = [...handles.values()]
-        for (const handle of pending) handle.close()
-        await Promise.all(pending.map(handle => handle.settled))
-        record.events.push({ type: "disposed", at: performance.now() })
-        await save(); await publisher.flush()
-      },
-    }
-  }
-  // Keep default production runtime, controller, UI, cache reconciliation and
-  // transport intact. This setup observer only reads readiness facts.
-  const cleanup = await production.withHistoryObservations(() => {}, undefined, backend, ready => {
-    if (ready.role !== "cli") return
-    record.ready = true
-    record.state = { runtime: !!ready.state.runtime }
-    void save()
-  }).setup(ctx)
-  await save(); await publisher.flush()
-  return async () => {
-    await cleanup()
-    assert.equal(handles.size, 0, "Production disposal settles all injected desktop handles")
-    record.cleaned = true
-    await save(); await publisher.flush(); await publisher.close()
   }
 }
 
@@ -409,15 +337,11 @@ try {
   const fixture = { project, monitor: monitorPath, control: controlPath, setupControl, notifications }
   const reviewer = path.join(temp, "reviewer"), monitor = path.join(temp, "monitor"), title = path.join(temp, "title")
   await Promise.all([reviewer, monitor, title].map(directory => mkdir(directory)))
-  const helpers = await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
-  const prelude = helpers + '\nimport assert from "node:assert/strict"\nimport {setTimeout as sleep} from "node:timers/promises"\n'
-    + `const fixture=${JSON.stringify(fixture)}\n` + nativeSnapshot + "\n"
   const moduleURL = pathToFileURL(path.join(installed, "dist/tui.js")).href
   await publish(path.join(reviewer, "package.json"), { name: "v2-notification-installed-entrypoints", type: "module",
     exports: { ".": "./index.mjs", "./tui": "./tui.mjs" } })
   await writeFile(path.join(reviewer, "index.mjs"), `export {default} from ${JSON.stringify(pathToFileURL(path.join(installed, "dist/server.js")).href)}\n`)
-  await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(moduleURL)}\n`
-    + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
+  await writeFile(path.join(reviewer, "tui.mjs"), notificationSource(moduleURL, fixture))
   await publish(path.join(monitor, "package.json"), { name: "v2-notification-independent-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
   await writeFile(path.join(monitor, "tui.mjs"), monitorSource("notifications", fixture, notificationMonitor, nativeSnapshot))
   await publish(path.join(title, "package.json"), { name: "v2-notification-title-observer", type: "module", exports: { ".": "./index.mjs" } })

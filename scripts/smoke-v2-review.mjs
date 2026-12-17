@@ -259,7 +259,7 @@ async function observedReviewerSetup(ctx) {
   const storage = observationPublisher(reviewerPaths.storage)
   const facts = {}
   const notifications = reviewerPaths.notifications ? observationPublisher(reviewerPaths.notifications) : undefined
-  const abort = new AbortController(), handles = new Map()
+  const abort = new AbortController()
   const attention = { events: [], errors: [], replies: {}, owned: 0, disposed: false, cleaned: false, historyCalls: [] }
   let injectionClick, records, notificationSequence = 0
   const saveNotifications = () => {
@@ -285,39 +285,12 @@ async function observedReviewerSetup(ctx) {
   }
   // Only the exported embedding seam replaces desktop process work. The archived
   // default controller, event policy, approval path, stream and storage run intact.
+  const desktop = notifications && recordedBackend(attention, notifications, saveNotifications)
   const backend = notifications ? (click, config) => {
     injectionClick = click
     attention.config = { notify: config.notify, notifySound: config.notifySound, notifications: config.notifications }
     void saveNotifications()
-    return {
-      async show(message, signal) {
-        if (attention.disposed || signal.aborted) throw Error("Synthetic notification backend is unavailable")
-        const id = attention.events.filter(event => event.event === "show").length + 1
-        let resolveClosed, closed = false
-        const settled = new Promise(resolve => { resolveClosed = resolve })
-        const close = () => {
-          if (closed) return
-          closed = true; signal.removeEventListener("abort", close); handles.delete(id)
-          attention.owned--; attention.events.push({ event: "close", id })
-          resolveClosed(); void saveNotifications()
-        }
-        handles.set(id, { close, closed: settled })
-        signal.addEventListener("abort", close, { once: true })
-        attention.owned++
-        attention.events.push({ event: "show", id, message: JSON.parse(JSON.stringify(message)) })
-        await saveNotifications(); await notifications.flush()
-        return { close, closed: settled, dispatched: Promise.resolve() }
-      },
-      async dispose() {
-        if (attention.disposed) return
-        attention.disposed = true
-        const owned = [...handles.values()]
-        for (const handle of owned) handle.close()
-        await Promise.all(owned.map(handle => handle.closed))
-        attention.events.push({ event: "disposed" })
-        await saveNotifications(); await notifications.flush()
-      },
-    }
+    return desktop
   } : undefined
   const cleanup = await production.withHistoryObservations(value => panels.publish(value), undefined, backend, ready => {
     if (ready.role !== "cli") return
@@ -1498,6 +1471,7 @@ try {
   await writeFile(path.join(reviewer, "index.mjs"), archived("server"))
   await writeFile(path.join(reviewer, "tui.mjs"), (automatic ? await readFile(new URL("./smoke-observations.mjs", import.meta.url), "utf8")
     + '\nimport {setTimeout as sleep} from "node:timers/promises"\n'
+    + `import { recordedBackend } from ${JSON.stringify(new URL("./smoke-notifications.mjs", import.meta.url).href)}\n`
     + `\nimport * as production from ${JSON.stringify(pathToFileURL(path.join(installed, "dist/tui.js")).href)}\n`
      + `\nconst reviewerPaths=${JSON.stringify({ presentation: presentationPath, storage: path.join(artifacts, "storage-observations.json"),
          ...(notificationCase ? { notifications: notificationPath, notificationControl: notificationControlPath } : {}), historyInput: coverCase,

@@ -1,13 +1,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
-import { createRequire } from "node:module"
+import { mkdtemp, rm } from "node:fs/promises"
+import { getEventListeners } from "node:events"
 import path from "node:path"
 import { verifiedSnapshot } from "../scripts/smoke-v2-rpc.mjs"
 import { monitorSource, startMonitor } from "../scripts/smoke-monitor.mjs"
 import { publishObservation, readObservation } from "../scripts/smoke-observations.mjs"
+import { notificationSource, recordedBackend, setupNotifications } from "../scripts/smoke-notifications.mjs"
 
-const { parseSync } = createRequire(path.resolve("package.json"))("@babel/core")
 const deferred = () => {
   let resolve
   const promise = new Promise(done => { resolve = done })
@@ -199,9 +199,6 @@ for (const kind of kinds) {
 }
 
 test("notification fixture acknowledges dispatch before held observation writes, which disposal still owns", async () => {
-  const text = await readFile(new URL("../scripts/smoke-v2-notifications.mjs", import.meta.url), "utf8")
-  const ast = parseSync(text, { sourceType: "module", babelrc: false, configFile: false })
-  const setupNode = ast.program.body.find(node => node.type === "FunctionDeclaration" && node.id.name === "reviewerSetup")
   const held = deferred(), snapshots = []
   let hold = false, backend, closed = false
   const publisher = () => ({ publish(record) {
@@ -211,15 +208,18 @@ test("notification fixture acknowledges dispatch before held observation writes,
   const production = { withHistoryObservations(_history, _options, factory) { return {
     async setup() { backend = factory(() => {}, { notifications: {} }); return () => backend.dispose() },
   } } }
-  const setup = new Function("observationPublisher", "fixture", "readObservation", "production", "nativeSnapshot", "assert",
-    `${text.slice(setupNode.start, setupNode.end)}\nreturn reviewerSetup`)(publisher,
-    { notifications: { main: "observation" }, setupControl: "control" }, async () => ({ phase: "main" }), production, () => ({}), assert)
-  const stop = await setup({})
+  const session = { family: () => ["fixture", "child"], permission: { list: () => [] }, status: () => "idle",
+    form: { list: (id, location) => id === "global" ? [location.directory] : [] } }
+  const stop = await setupNotifications({ data: { session } }, production,
+    { project: paths.project, notifications: { main: "observation" }, setupControl: "control" },
+    { publish: publisher, read: async () => ({ phase: "main" }) })
   hold = true
   const abort = new AbortController()
   const handle = await backend.show({ kind: "attention", sessionID: "fixture" }, abort.signal)
   await handle.dispatched
   assert.equal(snapshots.at(-1).events.filter(event => event.type === "show").length, 1)
+  assert.deepEqual(snapshots.at(-1).events[0].native.family, ["fixture", "child"])
+  assert.deepEqual(snapshots.at(-1).events[0].native.globalForms, [paths.project])
   let settled = false
   const stopping = stop().then(() => { settled = true })
   await Promise.resolve()
@@ -230,4 +230,56 @@ test("notification fixture acknowledges dispatch before held observation writes,
   assert.equal(closed, true)
   assert.equal(snapshots.at(-1).cleaned, true)
   assert.equal(snapshots.at(-1).owned, 0)
+  assert.deepEqual(snapshots.at(-1).events.map(event => event.type), ["show", "close", "disposed"])
+  assert.deepEqual(getEventListeners(abort.signal, "abort"), [])
+})
+
+test("review click dispatch waits for the observation flush and releases each handle once", async () => {
+  const entered = deferred(), flush = deferred(), abort = new AbortController()
+  const record = { owned: 0, events: [], disposed: false }
+  const backend = recordedBackend(record, { flush: () => { entered.resolve(); return flush.promise } }, () => {})
+  let dispatched = false
+  const first = backend.show({ kind: "approved" }, abort.signal).then(handle => { dispatched = true; return handle })
+  await entered.promise
+  assert.equal(dispatched, false)
+  assert.equal(record.owned, 1)
+  abort.abort()
+  assert.equal(record.owned, 0)
+  flush.resolve()
+  const handle = await first
+  handle.close()
+  await handle.closed
+  const other = new AbortController()
+  const second = await backend.show({ kind: "approved" }, other.signal)
+  await backend.dispose()
+  await backend.dispose()
+  await second.closed
+  assert.equal(record.owned, 0)
+  assert.deepEqual(getEventListeners(other.signal, "abort"), [])
+  assert.deepEqual(record.events.map(({ event, id }) => [event, id]),
+    [["show", 1], ["close", 1], ["show", 2], ["close", 2], ["disposed", undefined]])
+  await assert.rejects(backend.show({}, other.signal), /unavailable/)
+})
+
+test("generated steering and worktree viewer flushes messages before returning handles", async t => {
+  const dir = await mkdtemp("/tmp/opencode/reviewer-notifications-")
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const notifications = path.join(dir, "notifications.json")
+  const mock = `export const withNotifications = factory => ({ setup(ctx) {
+    ctx.backend = factory()
+    return () => ctx.backend.dispose()
+  } })`
+  const source = notificationSource(`data:text/javascript,${encodeURIComponent(mock)}`, { notifications })
+  const { default: plugin } = await import(`data:text/javascript,${encodeURIComponent(source)}`)
+  assert.equal(plugin.id, "opencode-reviewer")
+  const ctx = {}, stop = await plugin.setup(ctx)
+  const message = { kind: "steered" }, abort = new AbortController()
+  const first = ctx.backend.show(message, abort.signal)
+  abort.abort()
+  await (await first).closed
+  assert.deepEqual(await readObservation(notifications), [message])
+  const second = await ctx.backend.show(message, new AbortController().signal)
+  await stop()
+  await second.closed
+  assert.deepEqual(await readObservation(notifications), [message, message])
 })
