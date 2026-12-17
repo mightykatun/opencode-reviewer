@@ -119,7 +119,7 @@ export const reviewerRpc = Rpc.define({
     control: { input: controlInput, output: controlOutput, errors },
     /** Bundled or configured sound bytes selected by kind, never by path. */
     sound: {
-      input: { type: "object", properties: { kind: { enum: ["attention", "unsafe", "question", "approved", "error", "ended", "steered"] }, format: { enum: ["wav", "mp3"] } },
+      input: { type: "object", properties: { kind: { enum: notificationKinds }, format: { enum: ["wav", "mp3"] } },
         required: ["kind"], additionalProperties: false },
       output: { anyOf: [{ type: "null" }, { type: "object", properties: { format: { enum: ["mp3", "wav"] }, data: { type: "string" } }, required: ["format", "data"], additionalProperties: false }] },
       errors,

@@ -1,18 +1,10 @@
-import { deflateSync } from "node:zlib"
+import { crc32, deflateSync } from "node:zlib"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { withDeadline } from "./deadline.js"
 import type { NotificationKind } from "./notification-types.js"
 
-function crc32(bytes: Buffer) {
-  let crc = 0xffffffff
-  for (const byte of bytes) {
-    crc ^= byte
-    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
-  }
-  return (crc ^ 0xffffffff) >>> 0
-}
 function chunk(name: string, bytes: Buffer) {
   const type = Buffer.from(name), result = Buffer.alloc(bytes.length + 12)
   result.writeUInt32BE(bytes.length); type.copy(result, 4); bytes.copy(result, 8)

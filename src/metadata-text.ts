@@ -10,10 +10,11 @@ export function metadataText(text: string, width: number): string {
     line = line.replace(/\t/g, " ")
     if (stringWidth(line) <= columns) return line
     const suffix = uiText.truncation.slice(0, columns)
+    const available = columns - stringWidth(suffix)
     let used = 0, end = 0
     for (const { segment, index } of graphemes.segment(line)) {
       const size = stringWidth(segment)
-      if (used + size > columns - stringWidth(suffix)) break
+      if (used + size > available) break
       used += size; end = index + segment.length
     }
     return line.slice(0, end) + suffix

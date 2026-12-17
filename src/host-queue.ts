@@ -45,7 +45,7 @@ export function hostPermissionIdentities<T extends HostQueueIdentity>(sessionID:
 }
 
 /** Read the same caches as the mounted session, even when its metadata is missing. */
-export function promptList(route: string, reader: HostQueueReader) {
+function promptList(route: string, reader: HostQueueReader) {
   const roster = reader.session(route)?.parentID ? [] : reader.family(route)
   if (!roster || roster.length > nativeObservationLimit) return
   const family = [route, ...roster.filter(id => id !== route)]

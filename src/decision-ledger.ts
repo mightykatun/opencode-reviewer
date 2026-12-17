@@ -6,7 +6,7 @@ import { sqliteBusy } from "./history-sqlite-init.js"
 import type { HistoryDatabase } from "./history-schema.js"
 import type { JSONObject, JSONValue } from "./host-types.js"
 
-export const DECISION_LEDGER_FILE = "decisions-v1.sqlite"
+const DECISION_LEDGER_FILE = "decisions-v1.sqlite"
 /** Rows kept before the oldest resolved rows are pruned. Capacity failure blocks dispatch. */
 export const DECISION_LEDGER_CAPACITY = 4096
 export type DecisionState = "observed" | "cancelled" | "reserved" | "sent" | "resolved"
