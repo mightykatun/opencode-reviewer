@@ -97,7 +97,7 @@ test("session instructions selects one installed production host with the existi
 
 test("V2 acceptance includes each production review case exactly once and retains explicit synthetic classifications", () => {
   const cases = profilePlan("v2-acceptance")
-  assert.equal(cases.length, 78)
+  assert.equal(cases.length, 79)
   assert.equal(cases.length, new Set(cases.map(value => value.id)).size)
   assert.deepEqual(cases.filter(value => value.entrypoint === "scripts/smoke-v2-lifecycle.mjs").map(value => value.scenario),
     ["cold-startup", "viewer-attach-detach", "viewer-settings-sounds"])
@@ -121,7 +121,7 @@ test("V2 acceptance includes each production review case exactly once and retain
     assert.ok(selected.requires.includes("node-sqlite"))
   }
   const worktree = cases.filter(value => value.entrypoint === "scripts/smoke-v2-worktree.mjs")
-  assert.deepEqual(worktree.map(value => value.scenario), ["normal-worktree-descendant", "normal-removed-worktree"])
+  assert.deepEqual(worktree.map(value => value.scenario), ["normal-worktree-descendant", "normal-removed-worktree", "disable-during-verification"])
   assert.ok(worktree.every(value => value.classification === "production-host" && value.hosts === 1 && value.requires.includes("bundle")))
   assert.ok(cases.every(value => value.hostMajor === 2 && value.hosts <= 2))
   assert.deepEqual(profilePlan("ci").map(value => value.id).sort(), cases.map(value => value.id).sort(),

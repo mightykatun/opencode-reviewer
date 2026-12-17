@@ -1,7 +1,6 @@
 // Real built plugin, native worktree, session move and permissions in a supervised terminal.
-// Only model and desktop I/O are injected. A root conversation's subagent moves into a
-// native git worktree, like an agent that isolates its work, then asks for a shell
-// permission there. The root's home composition must review and approve it.
+// A subagent moves into a native git worktree and asks for a shell permission.
+// The disable case holds the worktree server's verification read during a root mode change.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -15,6 +14,8 @@ import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeEnvironment, smokeGit, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
+import { reviewerRpc } from "./smoke-v2-headless-support.mjs"
+import { permissionReadBarrier } from "./smoke-permission-read.mjs"
 import { observationPublisher, readObservation } from "./smoke-observations.mjs"
 
 async function monitorSetup(ctx) {
@@ -109,6 +110,7 @@ const version = execFileSync(host, ["--version"], { encoding: "utf8" }).trim()
 assertV2HostVersion(version)
 await mkdir(path.join(root, ".runtime"), { recursive: true })
 const artifacts = await mkdtemp(path.join(root, `.runtime/v2-worktree-${scenario}-`))
+const barrier = scenario === "disable-during-verification" && permissionReadBarrier(artifacts)
 const temp = await mkdtemp("/tmp/opencode/reviewer-worktree-"), env = smokeEnvironment(temp)
 env.XDG_STATE_HOME = await mkdtemp("/tmp/reviewer-worktree-state-")
 await mkdir(path.join(env.XDG_STATE_HOME, "opencode"), { mode: 0o700 })
@@ -147,6 +149,10 @@ const command = async value => {
 const marker = directory => readFile(path.join(directory, "executed"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error })
 const notifications = async () => await readObservation(fixture.notifications, { optional: true }) ?? []
 const sse = (res, delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
+const finishReview = ({ res }) => {
+  sse(res, { content: JSON.stringify({ safe: true, reason: "The command appends one fixture marker.", desc: "Appends a marker in the worktree." }) })
+  sse(res, {}, "stop"); res.end("data: [DONE]\n\n")
+}
 const answer = (pending, message, finish = "stop") => {
   const { res, body } = pending
   if (body.stream) { res.writeHead(200, { "Content-Type": "text/event-stream" }); sse(res, message); sse(res, {}, finish); res.end("data: [DONE]\n\n") }
@@ -189,7 +195,9 @@ try {
   await publish(path.join(monitor, "package.json"), { name: "worktree-monitor", type: "module", exports: { "./tui": "./tui.mjs" } })
   await writeFile(path.join(monitor, "tui.mjs"), prelude + monitorSetup + '\nexport default {id:"fixture.worktree.monitor",setup:monitorSetup}\n')
   await publish(path.join(reviewer, "package.json"), { name: "worktree-production", type: "module", exports: { ".": "./index.mjs", "./tui": "./tui.mjs" } })
-  await writeFile(path.join(reviewer, "index.mjs"), `export {default} from ${JSON.stringify(pathToFileURL(path.join(root, "dist/server.js")).href)}\n`)
+  const serverFile = path.join(root, "dist/server.js")
+  await writeFile(path.join(reviewer, "index.mjs"), barrier ? barrier.serverSource(serverFile)
+    : `export {default} from ${JSON.stringify(pathToFileURL(serverFile).href)}\n`)
   await writeFile(path.join(reviewer, "tui.mjs"), prelude + `import * as production from ${JSON.stringify(bundle)}\n` + reviewerSetup + '\nexport default {id:"opencode-reviewer",setup:reviewerSetup}\n')
   await publish(path.join(title, "package.json"), { name: "worktree-title", type: "module", exports: { ".": "./index.mjs" } })
   await writeFile(path.join(title, "index.mjs"), 'export default {id:"fixture.worktree.title",async setup(ctx){const r=await ctx.session.hook("title",e=>{e.result="Worktree fixture"});return ()=>r.dispose()}}\n')
@@ -251,7 +259,8 @@ try {
     assert.equal(await command({ type: "child-queue", sessionID: child.id }), "unreadable")
     await enableReviewer()
   }
-  await verifiedSnapshot(service, directory)
+  const ownerSnapshot = await verifiedSnapshot(service, directory)
+  if (barrier) assert.notEqual(ownerSnapshot.nonce, (await verifiedSnapshot(service, project)).nonce, "Separate child and root runtimes")
   await command({ type: "prompt", sessionID: owner, text: prompt })
   await until("permission owner's main model", () => mains.length === 2)
   answer(mains[1], { role: "assistant", content: null, tool_calls: [{ index: 0, id: "worktree-shell", type: "function",
@@ -265,25 +274,97 @@ try {
   assert.equal(evidence.cwd, directory)
   assert.equal(evidence.userPrompt, removed ? prompt : rootPrompt)
   assert.equal(await marker(directory), "", "Nothing runs before approval")
-  sse(reviews[0].res, { content: JSON.stringify({ safe: true, reason: "The command appends one fixture marker.", desc: "Appends a marker in the worktree." }) })
-  sse(reviews[0].res, {}, "stop"); reviews[0].res.end("data: [DONE]\n\n")
+  const target = { directory, sessionID: owner, requestID: asked.id }
+  if (barrier) await barrier.arm(target)
+  finishReview(reviews[0])
   await until("countdown on the root route", () => /Allowed in \d+s/.test(capture()))
   assert.deepEqual((await observe()).route, { type: "session", sessionID }, "The user stays on the root conversation")
   await writeFile(path.join(artifacts, "countdown.txt"), capture())
-  const reply = await until("automatic native once reply", record => record.replied[0])
-  assert.deepEqual(reply, { sessionID: owner, requestID: asked.id, reply: "once" })
-  await until("native continuation", () => completed === 1)
-  assert.equal(await marker(directory), "executed\n")
-  if (!removed) assert.equal(await marker(project), "", "The command ran in the worktree only")
-  assert.deepEqual(await command({ type: "pending", sessionID: owner, location: { directory } }), [])
-  const db = await until("saved report", async () => (await database())?.rows.length === 1 && database())
-  assert.equal(db.reviews.length, 1, "Exactly one composition reviewed the request")
-  const context = JSON.parse(db.reviews[0].context)
-  assert.equal(db.rows[0].root, createHash("sha256").update(JSON.stringify([sessionID])).digest("hex"), "History is indexed by the native root session")
-  assert.equal(context.root, sessionID); assert.equal(context.session, owner); assert.equal(context.permission, asked.id)
-  assert.deepEqual((await notifications()).filter(item => item.kind === "attention"), [], "An automatic approval never needs attention")
+  const pending = () => command({ type: "pending", sessionID: owner, location: { directory } })
+  let context
+  if (barrier) {
+    const rpc = service.client.rpc(reviewerRpc)
+    const mode = async set => assert.deepEqual(await rpc.mode({ sessionID, set },
+      { location: { directory: project }, signal: AbortSignal.timeout(5000) }), { root: sessionID, enabled: set })
+    const childView = async () => {
+      const snapshot = await service.snapshot(directory)
+      assert.equal(snapshot.nonce, ownerSnapshot.nonce)
+      assert.deepEqual(snapshot.recent, [])
+      return snapshot.views.find(row => row.view.request.id === asked.id)
+    }
+    const stillPending = async () => {
+      assert.deepEqual((await pending()).map(item => item.id), [asked.id])
+      assert.deepEqual((await observe()).replied, [])
+      assert.equal(completed, 0)
+      assert.equal(await marker(worktree), "")
+      assert.equal(await marker(project), "")
+      assert.deepEqual((await notifications()).filter(item => ["approved", "steered"].includes(item.kind)), [])
+      const db = new DatabaseSync(path.join(env.XDG_STATE_HOME, "opencode/opencode-reviewer/decisions-v1.sqlite"), { readOnly: true })
+      try { assert.deepEqual(db.prepare("SELECT state FROM decisions").all().map(row => row.state), ["cancelled"]) }
+      finally { db.close() }
+    }
+    let checking
+    try {
+      assert.deepEqual(await until("child verification read", barrier.state), { ...target, phase: "held", aborted: false })
+      checking = await childView()
+      assert.equal(checking.root, sessionID)
+      assert.equal(checking.view.assessment.safe, true)
+      assert.equal(checking.view.autoApproval.status, "checking")
+      // Release as soon as the root acknowledges its durable disable. Do not wait
+      // for the child to poll the mode record or read the child mode over RPC.
+      await mode(false)
+    } finally { await barrier.release() }
+    const released = await until("child read released", async () => {
+      const state = await barrier.state()
+      assert.notEqual(state.phase, "expired")
+      return state.phase === "released" && state
+    }, 5000)
+    await until("disabled child", async () => {
+      const row = await childView()
+      assert.ok(row, "The exact native request stays pending")
+      return row.view.status === "suspended"
+    })
+    await stillPending()
+    assert.equal(reviews.length, 1)
+    await mode(true)
+    const resumed = await until("fresh advisory review after enable", () => reviews[1])
+    const resumedEvidence = JSON.parse(resumed.body.messages[1].content)
+    assert.equal(resumedEvidence.command, fixtureCommand)
+    assert.equal(resumedEvidence.cwd, worktree)
+    finishReview(resumed)
+    const cancelled = await until("cancelled child assessment", async () => {
+      const row = await childView()
+      return row?.view.status === "complete" && row
+    })
+    assert.notEqual(cancelled.attempt, checking.attempt)
+    assert.equal(cancelled.view.assessment.safe, true)
+    assert.equal(cancelled.view.autoApproval.status, "cancelled")
+    assert.deepEqual(await rpc.control({ sessionID: owner, permissionID: asked.id, attempt: cancelled.attempt, action: "expedite" },
+      { location: { directory }, signal: AbortSignal.timeout(5000) }), { result: "unavailable" })
+    // A re-armed three-second countdown would dispatch inside this window.
+    await sleep(4500)
+    await stillPending()
+    assert.equal(reviews.length, 2)
+    assert.equal((await childView()).view.autoApproval.status, "cancelled")
+    context = { checking, released, cancelled }
+    await service.client.session.interrupt({ sessionID: owner, resume: false }, { location: { directory }, signal: AbortSignal.timeout(5000) })
+    await until("native stop clears permission", async () => (await pending()).length === 0)
+  } else {
+    const reply = await until("automatic native once reply", record => record.replied[0])
+    assert.deepEqual(reply, { sessionID: owner, requestID: asked.id, reply: "once" })
+    await until("native continuation", () => completed === 1)
+    assert.equal(await marker(directory), "executed\n")
+    if (!removed) assert.equal(await marker(project), "", "The command ran in the worktree only")
+    assert.deepEqual(await pending(), [])
+    const db = await until("saved report", async () => (await database())?.rows.length === 1 && database())
+    assert.equal(db.reviews.length, 1, "Exactly one composition reviewed the request")
+    context = JSON.parse(db.reviews[0].context)
+    assert.equal(db.rows[0].root, createHash("sha256").update(JSON.stringify([sessionID])).digest("hex"), "History is indexed by the native root session")
+    assert.equal(context.root, sessionID); assert.equal(context.session, owner); assert.equal(context.permission, asked.id)
+    assert.deepEqual((await notifications()).filter(item => item.kind === "attention"), [], "An automatic approval never needs attention")
+  }
   const native = await observe()
-  assert.equal(native.asked.length, 1); assert.equal(native.replied.length, 1)
+  assert.equal(native.asked.length, 1); assert.equal(native.replied.length, barrier ? 0 : 1)
   await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, child: child.id, worktree, context, native })
   console.log(`PASS V2 worktree ${scenario}: ${artifacts}`)
 } catch (error) {
