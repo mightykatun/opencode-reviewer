@@ -1,6 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
+import { setImmediate as settle } from "node:timers/promises"
+import { Controller } from "../src/controller.js"
 import { DeadlineError } from "../src/deadline.js"
 import { httpFailure, networkFailure } from "../src/transport-retry.js"
 import { reviewFailureMessages, reviewFailureText, reviewStageLabels } from "../src/review-failure-text.js"
@@ -34,13 +36,12 @@ test("review failures display their interface copy", () => {
   assert.equal(reviewFailureText(new Error("API key environment variable REVIEW_KEY is unset or empty")), failures.apiKeyMissing)
   assert.doesNotMatch(failures.apiKeyMissing, /REVIEW_KEY/, "the server's environment selector never reaches viewers")
   assert.equal(reviewFailureText(new Error("ENOENT: no such file, open '/home/user/secret/policy.json'")), uiText.review.failed, "path-naming host errors stay on the server")
-  assert.equal(reviewFailureText(new Error("Transport: socket closed")), "Transport: socket closed")
   assert.equal(reviewFailureText(new Error(uiText.review.evidenceUnavailable)), uiText.review.evidenceUnavailable)
 })
 
-test("deadlines display the mapped stage, and unknown stages keep their label", () => {
+test("deadlines display only mapped stage labels", () => {
   for (const [label, key] of reviewStageLabels) assert.equal(reviewFailureText(new DeadlineError(label)), failures.timedOut(stages[key]))
-  assert.equal(reviewFailureText(new DeadlineError("Pending invocation lookup")), failures.timedOut("Pending invocation lookup"))
+  assert.equal(reviewFailureText(new DeadlineError("PRIVATE_STAGE_73")), failures.timedOut(stages.review))
 })
 
 test("interface text contains no em dashes, semicolons or middle dots, except graphics", () => {
@@ -60,18 +61,26 @@ test("interface text contains no em dashes, semicolons or middle dots, except gr
   for (const message of reviewFailureMessages.keys()) assert.doesNotMatch(reviewFailureText(new Error(message)), forbiddenErrorPunctuation)
 })
 
-test("host error text is shown without em dashes, semicolons or middle dots", () => {
-  assert.equal(reviewFailureText(new Error("Server unavailable — retry later")), "Server unavailable, retry later")
-  assert.equal(reviewFailureText(new Error("Request failed; status 500")), "Request failed, status 500")
-  assert.equal(reviewFailureText(new Error("Session · permission missing")), "Session, permission missing")
-  assert.equal(reviewFailureText(new Error("Trailing;")), "Trailing")
-  assert.equal(reviewFailureText(new Error("—;·")), uiText.review.failed)
-  assert.equal(reviewFailureText(new DeadlineError("Host—lookup")), failures.timedOut("Host, lookup"))
-})
-
-test("unrecognized failures keep their message and empty ones fall back", () => {
-  assert.equal(reviewFailureText(new Error("Host client error")), "Host client error")
-  assert.equal(reviewFailureText(new Error("")), uiText.review.failed)
+test("unrecognized failures and malformed HTTP statuses use fixed fallback copy", () => {
+  for (const text of ["", "Host client error", "PRIVATE_HOST_73", "Reviewer HTTP 500 PRIVATE_HOST_73",
+    "Reviewer HTTP 000", "Reviewer HTTP 600", "Reviewer HTTP 5030", "Reviewer network request failed\nPRIVATE_HOST_73"]) {
+    assert.equal(reviewFailureText(new Error(text)), uiText.review.failed)
+  }
   assert.equal(reviewFailureText("not an error"), uiText.review.failed)
   assert.equal(reviewFailureText(undefined), uiText.review.failed)
+})
+
+test("controller views never expose host text or dynamic deadline stages", async t => {
+  const controller = new Controller(async (request, _signal, identify) => {
+    if (request.id === "host") throw Error("PRIVATE_HOST_73")
+    identify()
+    throw new DeadlineError("PRIVATE_STAGE_73")
+  }, () => {}, { candidate: () => true })
+  t.after(() => controller.dispose())
+  for (const id of ["host", "deadline"]) controller.asked({ id, sessionID: "root", action: "shell", resources: [id] })
+  await settle()
+  assert.deepEqual(controller.views.map(view => [view.status, view.error]), [
+    ["unidentified", uiText.review.failed], ["unavailable", failures.timedOut(stages.review)],
+  ])
+  assert.doesNotMatch(JSON.stringify(controller.views), /PRIVATE_/)
 })

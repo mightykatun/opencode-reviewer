@@ -60,30 +60,24 @@ export const reviewStageLabels: ReadonlyMap<string, Stage> = new Map([
   ["Assessment validation", "assessmentValidation"],
 ])
 
-/** Em dashes, semicolons and middle dots never appear in interface text. */
-const forbiddenSeparators = /\s*[—;·‧∙⋅・]+\s*/g
-/** Host and client messages are not ours to edit, so normalize them for display. */
-const plain = (text: string) => text.replace(forbiddenSeparators, ", ").replace(/^, |,\s*$/g, "").trim()
-
-const http = /^Reviewer HTTP (\d{3})$/
+const http = /^Reviewer HTTP ([1-5]\d{2})$/
 const apiKey = /^API key environment variable ([A-Za-z_][A-Za-z_0-9]*) is unset or empty$/
 
-/** Panel detail for a failed review. Unrecognized errors (host and client
- * failures) keep their own message without forbidden punctuation, unless it
- * names a path. Credential selectors never appear. The panel also sanitizes
- * control characters for display. */
+/** Only fixed copy and HTTP status codes may reach the viewer. Host errors,
+ * credential selectors and unknown stage names can contain private text. */
 export function reviewFailureText(error: unknown): string {
-  const failures = uiText.review.failures
+  const { failures, stages, failed, evidenceUnavailable } = uiText.review
   if (error instanceof DeadlineError) {
-    const stage = reviewStageLabels.get(error.stage)
-    return failures.timedOut(stage ? uiText.review.stages[stage] : plain(error.stage))
+    const stage = reviewStageLabels.get(error.stage) ?? "review"
+    return failures.timedOut(stages[stage])
   }
-  if (!(error instanceof Error)) return uiText.review.failed
-  const key = reviewFailureMessages.get(error.message)
+  if (!(error instanceof Error)) return failed
+  const message = error.message
+  if (typeof message !== "string") return failed
+  if (message === evidenceUnavailable) return evidenceUnavailable
+  const key = reviewFailureMessages.get(message)
   if (key) return failures[key]
-  let match = http.exec(error.message)
+  const match = http.exec(message)
   if (match) return failures.http(Number(match[1]))
-  if (apiKey.test(error.message)) return failures.apiKeyMissing
-  const text = plain(error.message)
-  return text && !/[\\/]/.test(text) ? text : uiText.review.failed
+  return apiKey.test(message) ? failures.apiKeyMissing : failed
 }
