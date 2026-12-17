@@ -256,13 +256,15 @@ shows how many retrieval tools the reviewer called.
 ### What the reviewer sees
 
 Every review includes the pending permission, its exact scope and your prompts in
-the main conversation. The latest prompt is sent on its own. A latest prompt over
-64 KiB is left out with a note. Your earlier prompts, up to the 400 most recent
-messages, are sent oldest first. Each one is capped at 8 KiB and they share a
+the main conversation. The reviewer reads up to 400 delivered prompts. The latest
+is sent separately as `userPrompt`, or omitted with a note if it exceeds 64 KiB.
+The `latest-prompt` marker places it among prompts and answers in `userHistory`.
+Earlier prompts appear oldest first. Each is capped at 8 KiB and they share a
 64 KiB budget. Long prompts keep their leading lines, and the oldest prompts are
 dropped first when the budget runs out. The reviewer is told to follow the
 direction you have been taking and to track the limits and requirements still in
-force after your latest prompt. Your latest prompt wins any conflict. An
+force. The most recent statement wins a conflict, including an answer you gave
+after the latest prompt. An
 operation that clearly breaks a limit you stated explicitly is rated Unsafe.
 Limits the reviewer only infers are weighed against the actual risk. Earlier
 prompts never approve an operation on their own. The task a subagent received is
