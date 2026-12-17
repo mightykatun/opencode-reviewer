@@ -785,11 +785,11 @@ test("superseded policy starts no intermediate inventory while disposal drains",
 
 test("engine setup failure is unavailable until a bounded retry succeeds", async t => {
   const host = fakeHost()
-  const request = host.client.permission.request
+  const request = host.client.permission.request, list = request.list
   let starts = 0
-  Object.defineProperty(host.client.permission, "request", { get() {
+  Object.defineProperty(request, "list", { get() {
     if (++starts === 1) throw Error("private-start-canary")
-    return request
+    return list
   } })
   const f = await runtimeFixture(t, { policy: { server: serverPolicy } }, host)
   assert.equal(f.runtime.snapshot().review.enabled, false)

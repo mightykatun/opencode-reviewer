@@ -51,7 +51,7 @@ const tui = object({ notify: flag, notifySound: flag, staleReminderSeconds: coun
 const snapshot = object({
   nonce: nonceSchema, revision: count, historyRevision: count, location: object({ directory: nonempty }, { workspaceID: nonempty }),
   hosting: either(object({ status: choices("verified") }), object({ status: choices("unavailable"), reason: choices("unregistered", "foreign", "unreachable") })),
-  review: either(object({ enabled: { const: true } }), object({ enabled: { const: false }, reason: choices("no-policy", "invalid-policy", "hosting") })),
+  review: either(object({ enabled: { const: true } }), object({ enabled: { const: false }, reason: choices("no-policy", "invalid-policy", "hosting", "engine") })),
   views: { type: "array", items: object({ attempt: string, head: flag, view }, { root: nonempty }) },
   recent: { type: "array", maxItems: 64, items: object({ sessionID: nonempty, permissionID: nonempty, attempt: nonempty, decision, revision: count }) },
 }, { reviewError: string, tuiError: string, tui,
@@ -142,7 +142,7 @@ export function readIdentity(value: unknown): ReviewerIdentity | undefined {
 }
 
 export type HostingProjection = { status: "verified" } | { status: "unavailable"; reason: "unregistered" | "foreign" | "unreachable" }
-export type ReviewProjection = { enabled: true } | { enabled: false; reason: "no-policy" | "invalid-policy" | "hosting" }
+export type ReviewProjection = { enabled: true } | { enabled: false; reason: "no-policy" | "invalid-policy" | "hosting" | "engine" }
 
 /** Nonsecret automation facts of the active server policy, so a viewer can tell an
  * advisory Safe report from one still waiting for its automatic decision. */

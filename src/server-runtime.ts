@@ -274,7 +274,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     if (change.changed.server) serverGeneration++
     const directory = watcher.current?.tui?.notificationSoundDirectory
     if (directory !== soundDirectory) { soundDirectory = directory; soundGeneration++ }
-    void reconsider(change.changed.server)
+    changed()
+    void reconsider()
   }, lifecycle.signal, { load: loadPolicy })
   lifecycle.addCleanup(() => watcher.dispose())
 
@@ -297,7 +298,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     if (config?.autoApprove || config?.autoRejectSteering) {
       serverGeneration++
       changed()
-      void reconsider(true)
+      void reconsider()
     }
   }
   // Births and committed cancels witness the exact row for cleanup. Only the
@@ -380,7 +381,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     for (const [key, birth] of resolutionReceipts) if (!pending.has(key) && !pendingResolutions.has(key)) resolveBirth(key, birth)
   }
 
-  const createEngine = (generation: PolicyGeneration, verified: OpenCodeClient): ServerEngine => {
+  const createEngine = (generation: PolicyGeneration, verified: OpenCodeClient, generationID: number): ServerEngine => {
     const config = effectiveConfig(generation.server!.config), prompts = generation.server!.prompts
     const access = directCompanionAccess(companion)
     // Direct-domain reads may carry own undefined fields that the wire form omits. Normalize
@@ -456,8 +457,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (config.autoRejectSteering) for (const { request } of values) if (!("unavailable" in request)) followUps.asked(request)
     }
     const pending = (signal: AbortSignal) => owned(transport.pendingScope(signal))
-    const generationID = serverGeneration
-    const current = () => serverGeneration === generationID && hostingBinder.current.status === "verified"
+    const current = () => !lifecycle.signal.aborted && serverGeneration === generationID && client() === verified && engine === engineInstance
     const controller = new Controller<HostPendingRequest>((request, signal, identified, onProgress, observation) => {
       const snapshot = snapshots.get(request.id)
       if (!snapshot) return Promise.reject(new Error(uiText.review.evidenceUnavailable))
@@ -602,29 +602,56 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   /** A policy or hosting change replaces the engine as a unit. Manual tombstones and
    * steering caps carry over. Countdowns start fresh. In-flight physical work drains
    * first, and native events of the gap reach the replacement. */
-  const reconsider = (serverChanged: boolean) => {
-    engineWork = engineWork.then(async () => {
-      if (lifecycle.signal.aborted) return
-      const generation = watcher.current, verified = client()
-      const wanted = !!generation?.server && !!verified
-      // A re-verified hosting binding supplies a fresh client. The engine bound to the old one goes.
-      if (engine && (!wanted || serverChanged || engine.generation !== serverGeneration || engine.client !== verified)) {
-        const old = engine
-        replacing = wanted
-        engine = undefined
+  let reconciling = false, startDelay = 250
+  let startRetry: ReturnType<typeof setTimeout> | undefined
+  const reconsider = () => {
+    if (reconciling || lifecycle.signal.aborted) return engineWork
+    reconciling = true
+    clearTimeout(startRetry)
+    engineWork = Promise.resolve().then(async () => {
+      try {
+        while (!lifecycle.signal.aborted) {
+          const generation = watcher.current, verified = client(), id = serverGeneration
+          if (engine) {
+            if (generation?.server && engine.generation === id && engine.client === verified) return
+            const old = engine
+            replacing = true
+            engine = undefined
+            changed()
+            await old.dispose()
+            // Policy, ledger health and hosting may all have changed while draining.
+            continue
+          }
+          if (!generation?.server || !verified) {
+            buffered.length = 0
+            replacing = false
+            return
+          }
+          engine = createEngine(generation, verified, id)
+          replacing = false
+          startDelay = 250
+          for (const event of buffered.splice(0)) engine.event(event)
+          changed()
+          return
+        }
+      } catch {
+        replacing = false
+        buffered.length = 0
         changed()
-        await old.dispose()
-      }
-      if (lifecycle.signal.aborted || engine || !wanted) { replacing = false; buffered.length = 0; changed(); return }
-      engine = createEngine(generation!, verified!)
-      replacing = false
-      for (const event of buffered.splice(0)) engine.event(event as never)
-      changed()
-    }).catch(() => { replacing = false; buffered.length = 0 })
+        if (!lifecycle.signal.aborted) {
+          startRetry = setTimeout(reconsider, startDelay)
+          startDelay = Math.min(startDelay * 2, 30000)
+        }
+      } finally { reconciling = false }
+    })
     return engineWork
   }
-  hostingBinder.onChange(() => { void reconsider(false) })
-  lifecycle.addCleanup(async () => { await engineWork; if (engine) { const old = engine; engine = undefined; await old.dispose() } })
+  hostingBinder.onChange(() => { changed(); void reconsider() })
+  lifecycle.addCleanup(async () => {
+    clearTimeout(startRetry)
+    await engineWork
+    if (engine) { const old = engine; engine = undefined; await old.dispose() }
+  })
 
   // One location-filtered event loop for every engine generation. Births are observed
   // here, independent of the engine, because only an observed birth may ever dispatch.
@@ -671,8 +698,16 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) resolveBirth(key, birth)
             }
           }
-          if (engine) engine.event(event as never)
-          else if (replacing && buffered.length < MAX_BUFFERED_EVENTS) buffered.push(event)
+          if (engine) engine.event(event)
+          else if (replacing) {
+            if (buffered.length === MAX_BUFFERED_EVENTS) {
+              // A partial replay cannot establish ordering or confirmation.
+              buffered.length = 0
+              eventsHealthy = false
+              eventsPendingReconcile = true
+            }
+            buffered.push(event)
+          }
         }
       } catch { /* Subscription ended. */ }
       if (lifecycle.signal.aborted || subscriptions.signal.aborted) return
@@ -682,6 +717,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       // The stream ended without the plugin ending. Fence writes and resubscribe.
       eventsHealthy = false
       eventsPendingReconcile = false
+      buffered.length = 0
       // Invalidate pre-gap inventories and optional pairing state synchronously.
       engine?.event({ type: "stream.lost", data: {} })
       changed()
@@ -699,6 +735,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const generation = watcher.current
     if (!generation?.server) return { enabled: false, reason: generation?.serverError ? "invalid-policy" : "no-policy" }
     if (hostingBinder.current.status !== "verified") return { enabled: false, reason: "hosting" }
+    if (!engine) return { enabled: false, reason: "engine" }
     return { enabled: true }
   }
   /** Validation text may name keys. Anything that looks like a path stays on the server. */
@@ -814,9 +851,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   lifecycle.addCleanup(() => registration.dispose())
   lifecycle.signal.throwIfAborted()
   await watcher.start()
-  soundDirectory = watcher.current?.tui?.notificationSoundDirectory
-  serverGeneration++
-  await reconsider(true)
+  await engineWork
   return { companion, nonce, policy: () => watcher.current, hosting: () => hostingBinder.current, snapshot, engine: () => engine,
     modes, instructions, stateRoot }
 }
