@@ -783,6 +783,61 @@ test("superseded policy starts no intermediate inventory while disposal drains",
   assert.deepEqual(f.replies, [])
 })
 
+test("engine setup failure is unavailable until a bounded retry succeeds", async t => {
+  const host = fakeHost()
+  const request = host.client.permission.request
+  let starts = 0
+  Object.defineProperty(host.client.permission, "request", { get() {
+    if (++starts === 1) throw Error("private-start-canary")
+    return request
+  } })
+  const f = await runtimeFixture(t, { policy: { server: serverPolicy } }, host)
+  assert.equal(f.runtime.snapshot().review.enabled, false)
+  assert.ok(!JSON.stringify(f.runtime.snapshot()).includes("private-start-canary"))
+  await until("engine retry", () => !!f.runtime.engine())
+  assert.equal(f.runtime.snapshot().review.enabled, true)
+  assert.equal(starts, 2)
+})
+
+for (const action of ["remove", "dispose", "overflow"]) test(`policy drain with ${action} cannot activate a stale decision`, async t => {
+  const baseURL = await safeJudge(t)
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: serverPolicy } })
+  const old = f.runtime.engine()!, hold = holdNextInventory(f)
+  void old.refresh.refresh()
+  await hold.started
+  const reads = t.mock.method(f.inventory, "read")
+  let drain: Promise<void> | undefined
+  try {
+    await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, baseURL, retrieval: false } }))
+    await until("engine retired", () => !f.runtime.engine())
+    if (action === "remove") {
+      await rm(f.policy)
+      await until("policy missing", () => !f.runtime.policy()?.server)
+    } else if (action === "dispose") drain = f.life.stop()
+    else {
+      for (let i = 0; i < 257; i++) f.push({ type: "session.step.failed", location, data: { sessionID: "ses_root", error: { type: "aborted" } } })
+      const request = shellRequest("overflow")
+      captureShell(f, request)
+      f.pending.push(request)
+      f.push(birth(request.id))
+      await nextTurn()
+      assert.equal(ledger.read(key(request.id))?.state, "observed")
+    }
+  } finally { hold.release() }
+  if (action === "overflow") {
+    await until("fresh inventory and reply", () => f.replies.length === 1)
+    assert.equal(f.replies[0].requestID, "overflow")
+    assert.equal(f.runtime.snapshot().recent.length, 0, "inventory cannot confirm the unacknowledged request")
+  } else {
+    await drain
+    await nextTurn()
+    assert.equal(reads.mock.callCount(), 0)
+    assert.equal(f.runtime.engine(), undefined)
+    assert.deepEqual(f.replies, [])
+  }
+})
+
 test("an older verification cannot republish a displaced head or consume the new inventory", async t => {
   const baseURL = await safeJudge(t)
   const ledger = new DecisionLedger(new DatabaseSync(":memory:"))

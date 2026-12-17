@@ -73,6 +73,24 @@ test("permission transport retains exact ordered pending data and only submits o
   assert.deepEqual((f.state.calls[0] as any).options.location, location)
 })
 
+for (const decision of ["once", "reject"] as const) test(`${decision} rechecks managed policy before admitting a reservation`, async () => {
+  for (const required of [undefined, false, true, null, 0, "false"]) {
+    const f = fixture()
+    const request = { ...raw(), metadata: required === undefined ? {} : { required } }
+    const snapshot = f.add(request)
+    let admitted = 0
+    const approve = () => { admitted++; return true }
+    if (decision === "once") await f.transport.once(snapshot, signal(), approve)
+    else await f.transport.reject(snapshot, signal(), approve, "Ask first.")
+    assert.equal(admitted, required === false || required === undefined ? 1 : 0)
+    assert.equal(f.state.calls.length, admitted)
+  }
+  const f = fixture(), original = snapshotRequest(raw(), scope)!
+  f.add({ ...raw(), ...{ metadata: { required: true } } })
+  await f.transport[decision](original, signal(), () => assert.fail("fresh required decision was admitted"), "Ask first.")
+  assert.deepEqual(f.state.calls, [])
+})
+
 test("location reconciliation retains root and descendant requests instead of mistaking one session for a complete snapshot", async () => {
   const f = fixture()
   const all = await f.transport.listScope(signal())
