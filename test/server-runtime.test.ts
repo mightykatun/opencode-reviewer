@@ -870,6 +870,33 @@ for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibl
   })
 }
 
+test("a new required sibling defers in-flight steering only for its own assistant step", async t => {
+  const baseURL = await safeJudge(t, [], false), ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, policy: { server: { ...serverPolicy, baseURL,
+    retrieval: false, autoRejectSteering: true, autoApproveDelaySeconds: 60 } } })
+  const engine = f.runtime.engine()!, request = shellRequest("unsafe")
+  captureShell(f, request)
+  f.pending.push(request, { ...shellRequest("other-step"), metadata: { required: true } })
+  f.push(birth(request.id))
+  await until("armed rejection", () => engine.controller.expeditable(request.id))
+  const hold = holdVerification(f)
+  const write = engine.controller.approveNow(request.id)
+  await hold.started
+  try {
+    f.pending.push({ ...request, id: "same-step", metadata: { required: true } })
+    f.push(birth("same-step"))
+    await until("managed batch", () => engine.controller.views[0]?.autoApproval?.status === "failed")
+  } finally { hold.release() }
+  await write
+  assert.equal(ledger.read(key(request.id))?.state, "observed")
+  assert.equal(f.replies.length, 0)
+  f.pending.pop()
+  f.push(answer("same-step"))
+  await until("sibling gone", () => engine.controller.expeditable(request.id))
+  await engine.controller.approveNow(request.id)
+  assert.deepEqual(f.replies.map(reply => reply.decision), ["reject"])
+})
+
 test("superseded policy starts no intermediate inventory while disposal drains", async t => {
   const f = await runtimeFixture(t, { policy: { server: serverPolicy } })
   const first = f.runtime.engine()!

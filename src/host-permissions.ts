@@ -13,11 +13,19 @@ export function manualOnly(request: HostPendingRequest) {
 
 /** Native Reject may settle the whole assistant step. An unreadable sibling
  * cannot prove that it belongs to another step. */
-export function steeringBlocked(request: HostPendingRequest, pending: readonly HostPendingSnapshot[]) {
-  if ("unavailable" in request || !request.source) return true
-  const step = request.source.assistantID
-  return pending.some(({ request: other }) => other.sessionID === request.sessionID &&
-    ("unavailable" in other || !other.source || (other.source.assistantID === step && manualOnly(other))))
+export function steeringBlockers(pending: readonly HostPendingSnapshot[]) {
+  const unknown = new Set<string>(), protectedSteps = new Map<string, Set<string>>()
+  for (const { request } of pending) {
+    const { sessionID } = request
+    if ("unavailable" in request || !request.source) unknown.add(sessionID)
+    else if (manualOnly(request)) {
+      const steps = protectedSteps.get(sessionID) ?? new Set<string>()
+      steps.add(request.source.assistantID)
+      protectedSteps.set(sessionID, steps)
+    }
+  }
+  return (request: HostPendingRequest) => "unavailable" in request || !request.source
+    || unknown.has(request.sessionID) || protectedSteps.get(request.sessionID)?.has(request.source.assistantID) === true
 }
 
 export type OnceSubmission = { status: "submitted" | "unavailable" | "uncertain" }

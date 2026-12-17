@@ -479,7 +479,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   private approvalState(entry: Entry<R>): "pending" | "ready" {
-    if (!this.nativeApproval || !this.sessionHead || !this.approvalReady || !this.active(entry) || entry.view.resolved
+    if (!this.nativeApproval || !this.sessionHead || !this.approvalReady || !this.active(entry) || entry.view.resolved || this.managed(entry)
       || entry.fastApproval || (this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
       || (this.modes && (entry.root === undefined || !this.modes.enabled(entry.root)))) return "pending"
     try {
@@ -491,7 +491,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   private eligible(entry: Entry<R>) {
-    if (this.manual.has(entry.view.request.id) || entry.approvalPaused || !this.matches(entry) || this.managed(entry)) return false
+    if (this.manual.has(entry.view.request.id) || entry.approvalPaused || !this.matches(entry)) return false
     const state = this.approvalState(entry)
     return state === "ready"
   }

@@ -6,7 +6,7 @@ import timers from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
-import { hostPermissionTransport, manualOnly, permissionClient, steeringBlocked } from "./host-permissions.js"
+import { hostPermissionTransport, manualOnly, permissionClient, steeringBlockers } from "./host-permissions.js"
 import { evaluateHostReview } from "./host-evaluate.js"
 import { bindPendingInvocation, verifyInvocationAttribution, type ReviewedAttribution } from "./host-reader.js"
 import { sameRequest } from "./host-request.js"
@@ -404,6 +404,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       permission: { get: permissions.permission.get } }
     const snapshots = new Map<string, HostRequestSnapshot>()
     let inventory: readonly HostPendingSnapshot[] = []
+    let steeringBlocked = steeringBlockers(inventory)
     const heads = new Map<string, string>()
     const eventOwners = new Map<string, string>()
     const followUps = new SteeringFollowUps()
@@ -455,6 +456,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       reconcileLedger(values)
       if (!current()) return
       inventory = values
+      if (config.autoRejectSteering) steeringBlocked = steeringBlockers(values)
       snapshots.clear()
       heads.clear()
       for (const value of values) {
@@ -512,7 +514,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         return recorded?.root.id === root && !pendingResolutions.has(key) && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
       },
       sessionHead: sessionID => heads.get(sessionID),
-      manualOnly: (request, decision) => manualOnly(request) || (decision === "reject" && steeringBlocked(request, inventory)),
+      manualOnly: (request, decision) => manualOnly(request) || (decision === "reject" && steeringBlocked(request)),
       reserve: request => ledgerHealthy && current() && eventsHealthy && acceptedEvents === events && withLedger(store => {
         store.reserve(identity(request), nonce, fingerprint(request))
         return true
@@ -553,7 +555,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           signal.throwIfAborted()
           const head = values[0]
           if (!head || !available(head) || !sameRequest(snapshot, head)) return []
-          if (decision === "reject" && steeringBlocked(request, values)) return []
+          if (decision === "reject" && steeringBlockers(values)(request)) return []
           return [snapshot.request]
         },
         recover: async () => {
