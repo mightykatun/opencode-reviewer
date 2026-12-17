@@ -40,6 +40,15 @@ and set `OPENCODE_REVIEWER_API_KEY` in the server's environment before launch.
 Only `baseURL` and `model` are required. Omit `apiKeyEnv` for an unauthenticated
 endpoint. The review and notification switches below show the defaults.
 
+> **Privacy:** Retrieval is on by default. Before you answer a permission, even
+> with automatic approval off, the retrieval model can read files accessible to
+> the server, including secrets outside the project. Untrusted text in commands
+> or files can influence what it reads. Inspection results go to the retrieval
+> provider. Selected results and direct file attachments go to the verdict
+> provider, which may be different. Set `"retrieval": false` under `server` to
+> skip these reads and retrieval requests. The verdict provider still receives
+> the pending operation and conversation evidence.
+
 ```json
 {
   "server": {
