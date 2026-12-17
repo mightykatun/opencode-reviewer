@@ -2,12 +2,11 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
-import { CompanionBusyError, createCompanionServer, type CompanionCollection, type CompanionRead } from "../src/companion-reads.js"
+import { CompanionBusyError, createCompanionServer, type CompanionRead } from "../src/companion-reads.js"
 import { directCompanionAccess, type CompanionAccess } from "../src/companion-access.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { readHostEvidence } from "../src/host-evidence-reader.js"
-import { hostOperationJSONBytes, hostRequestWire, snapshotRequest } from "../src/host-request.js"
-import { readFixtureCapture } from "./companion-rpc-access.js"
+import { hostJSONBytes, hostOperationJSONBytes, snapshotRequest } from "../src/host-request.js"
 import { parseConfig } from "../src/config.js"
 import type { HostEvidenceOptions } from "../src/host-evidence.js"
 import type { FileIO } from "../src/file-access.js"
@@ -67,12 +66,11 @@ async function fixture(pending = request, proposed: Record<string, string> = inp
   return { lifecycle, companion, access, client: client as unknown as OpenCodeClient, raw: client, queries, state, reads, calls, snapshot }
 }
 
-function afterCollection(access: CompanionAccess,
-  transform: (value: CompanionRead, collection: CompanionCollection, signal: AbortSignal) => CompanionRead | null) {
+function afterCollection(access: CompanionAccess, transform: (value: CompanionRead) => CompanionRead | null) {
   const read = access.read
   access.read = async (ids, signal, collection) => {
     const value = await read(ids, signal, collection)
-    return value && collection ? transform(value, collection, signal) : value
+    return value && collection ? transform(value) : value
   }
 }
 
@@ -243,22 +241,35 @@ test("the production validator rejects an operation result over the operation by
   } finally { await f.lifecycle.stop() }
 })
 
-test("the fixture wire adapter rejects extra fields, accessors, proxies, over-cap components and invalid result framing", async () => {
+test("invalid hook inputs and oversized direct requests stop before the durable message read", async () => {
   let accessed = 0
+  const trap = (): never => { accessed++; throw Error("Must not run") }
+  const oversized = "x".repeat(hostJSONBytes)
+  for (const proposed of [new Proxy(input, { ownKeys: trap, get: trap }), { ...input, get content() { return trap() } },
+    { ...input, content: oversized }, input]) {
+    const f = await fixture(request, proposed)
+    try {
+      if (proposed === input) f.state.current.metadata.files[0]!.patch = oversized
+      assert.equal(await readHostEvidence(f.client, f.snapshot, options, f.lifecycle.signal, f.access), undefined)
+      assert.deepEqual(f.calls, ["capture"])
+      assert.deepEqual(f.reads, [])
+    } finally { await f.lifecycle.stop() }
+  }
+  assert.equal(accessed, 0)
+})
+
+test("operation result validation rejects extra fields, accessors, proxies and invalid framing before finalization", async () => {
+  let accessed = 0
+  const trap = (): never => { accessed++; throw Error("Must not run") }
   for (const change of [
-    (value: any) => ({ ...value, extra: true }),
-    (value: any) => Object.defineProperty(value, "result", { get() { accessed++; return {} } }),
-    (value: any) => new Proxy(value, { ownKeys() { accessed++; throw Error("Must not run") } }),
-    (value: any) => ({ ...value, request: { ...value.request, metadata: { preview: "x".repeat(16 * 1024 * 1024) } } }),
-    (value: any) => ({ ...value, invocation: { ...value.invocation, input: { content: "x".repeat(16 * 1024 * 1024) } } }),
-    (value: any) => ({ ...value, result: { status: "unsupported", reason: "x".repeat(32 * 1024 * 1024 + 65536) } }),
-    (value: any) => ({ ...value, result: { ...value.result, extra: true } }),
-    (value: any) => ({ ...value, result: { status: "ready", reason: "Wrong fields" } }),
+    (result: object) => Object.assign(result, { extra: true }),
+    (result: object) => Object.defineProperty(result, "evidence", { get: trap }),
+    (result: object) => new Proxy(result, { ownKeys: trap, get: trap }),
+    () => ({ status: "ready", reason: "Wrong fields" }),
   ]) {
     const f = await fixture()
     try {
-      afterCollection(f.access, ({ snapshot, invocation, result }, collection, signal) =>
-        readFixtureCapture(change({ request: hostRequestWire(snapshot), invocation, result }), snapshot.scope, signal, collection))
+      afterCollection(f.access, value => ({ ...value, result: change(value.result!) as CompanionRead["result"] }))
       assert.equal(await readHostEvidence(f.client, f.snapshot, options, new AbortController().signal, f.access), undefined)
       assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "evidence"])
     } finally { await f.lifecycle.stop() }

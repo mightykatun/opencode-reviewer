@@ -9,9 +9,8 @@ import { parseConfig } from "../src/config.js"
 import { review } from "../src/reviewer.js"
 import { withDeadline } from "../src/deadline.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
-import { nativeClient, nativeInvocation, shellEvidence } from "./review-fixtures.js"
+import { nativeReview, nativeInvocation, shellEvidence } from "./review-fixtures.js"
 import { snapshotRequest } from "../src/host-request.js"
-import { rpcTestAccess, type RPCTestClient } from "./companion-rpc-access.js"
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: unknown) => void
@@ -42,7 +41,7 @@ for (const held of ["session", "history"] as const) for (const success of [true,
       const owned = nativeInvocation("shell", { command: "pwd" })
       const { source, ...rest } = request
       owned.snapshot = snapshotRequest({ ...rest, source: { type: "tool", messageID: source!.assistantID, id: source!.id } }, owned.snapshot.scope)!
-      const client = nativeClient(owned, files)
+      const { client, access } = nativeReview(owned, files)
       const get = client.session.get
       const list = client.message.list
       if (held === "session") client.session.get = async (input, options) => {
@@ -53,8 +52,7 @@ for (const held of ["session", "history"] as const) for (const success of [true,
         await hold(options!.signal!)
         return list(input, options)
       }
-      return evaluateHostReview(client, owned.snapshot, config, BUILTIN_PROMPTS, parent, identify, {
-        access: rpcTestAccess(client as unknown as RPCTestClient, owned.snapshot.scope), fetcher: async () => {
+      return evaluateHostReview(client, owned.snapshot, config, BUILTIN_PROMPTS, parent, identify, { access, fetcher: async () => {
         posts++
         throw Error("Expired mandatory context cannot reach the reviewer")
       } })

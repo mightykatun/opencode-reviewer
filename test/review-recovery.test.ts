@@ -9,7 +9,8 @@ import { FileAccess } from "../src/file-access.js"
 import { snapshotRequest } from "../src/host-request.js"
 import { parseConfig } from "../src/config.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
-import { rpcTestAccess } from "./companion-rpc-access.js"
+import { directCompanionAccess } from "../src/companion-access.js"
+import { companionDouble } from "./review-fixtures.js"
 
 const location = { directory: "/project/nested" }
 const scope = { location, epoch: "10000000-1000-4000-8000-100000000000" }
@@ -24,23 +25,23 @@ function fixture(child = false) {
     ...scope, project: startupProject }
   const state = { projectID: "global", canonical: "/project", registry: true, duplicate: false, foreign: false,
     changed: false, changedCanonical: false, changedCheckout: false, missingCheckout: false, checkout: "/project",
-    invalid: false, missing: false, permission: raw, epoch: scope.epoch }
+    invalid: false, missing: false, permission: raw }
   const posts: any[] = [], calls: string[] = []
   const files = new FileAccess({ open: async () => { assert.fail("No filesystem evidence needed") },
     realpath: async () => { assert.fail("Do not rediscover or initialize a project") } })
+  const server = companionDouble(scope, startupProject, async (ids, signal, collection) => {
+    assert.deepEqual(ids, { sessionID, requestID: raw.id })
+    if (state.missing) return null
+    if (!collection) return { snapshot, invocation }
+    const result = await collectHostOperation({ snapshot, invocation }, collection.options, signal, files)
+    if (state.changed) state.projectID = "changed-project"
+    if (state.changedCanonical) state.canonical = "/foreign"
+    if (state.changedCheckout) state.checkout = "/foreign"
+    if (state.invalid && result.status === "ready") result.evidence.tool = "other"
+    return { snapshot, invocation, result }
+  })
+  const access = directCompanionAccess(server)
   const client = {
-    rpc: () => ({
-      handshake: async () => ({ protocol: 2, hostVersion: "development", ...scope, epoch: state.epoch, project: startupProject }),
-      invocation: async () => state.missing ? null : { request: raw, invocation },
-      evidence: async (query: any, options: { signal: AbortSignal }) => {
-        const result = await collectHostOperation({ snapshot, invocation }, query.options, options.signal, files)
-        if (state.changed) state.projectID = "changed-project"
-        if (state.changedCanonical) state.canonical = "/foreign"
-        if (state.changedCheckout) state.checkout = "/foreign"
-        return { request: raw, invocation, result: state.invalid && result.status === "ready"
-          ? { ...result, evidence: { ...result.evidence, tool: "other" } } : result }
-      },
-    }),
     project: { list: async () => {
       calls.push("project.list")
       const entry = { id: state.projectID, canonical: state.foreign ? "/foreign" : state.canonical }
@@ -61,11 +62,11 @@ function fixture(child = false) {
   }
   const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", retrieval: false })
   const evaluate = (identify = () => {}, signal = new AbortController().signal) => evaluateHostReview(client as unknown as OpenCodeClient, snapshot, config,
-    BUILTIN_PROMPTS, signal, identify, { access: rpcTestAccess(client, scope, () => state.epoch), fetcher: async (_url, init) => {
+    BUILTIN_PROMPTS, signal, identify, { access, fetcher: async (_url, init) => {
       posts.push(JSON.parse(String(init?.body)))
       return Response.json({ choices: [{ message: { content: '{"safe":false,"reason":"Decisive reason.","desc":"Synthetic assessment."}' } }] })
     } })
-  return { client, state, posts, calls, evaluate, snapshot }
+  return { client, state, posts, calls, evaluate, snapshot, server }
 }
 
 for (const child of [false, true]) test(`project reassignment preserves exact ${child ? "descendant" : "root"} evidence and reviews`, async () => {
@@ -129,7 +130,7 @@ for (const failure of ["permission", "epoch", "source"] as const)
     const f = fixture()
     f.state.projectID = "git-project"
     if (failure === "permission") f.state.permission = { ...f.state.permission, resources: ["/other/*"] }
-    if (failure === "epoch") f.state.epoch = "20000000-1000-4000-8000-100000000000"
+    if (failure === "epoch") f.server.handshake.epoch = "20000000-1000-4000-8000-100000000000"
     if (failure === "source") f.client.session.message.get = async () => ({ id: "assistant", type: "assistant", content: [] })
     let identified = false
     await assert.rejects(f.evaluate(() => { identified = true }), /Exact operation evidence unavailable/)
@@ -142,7 +143,7 @@ test("an operational evidence error is visible without review or approval, inclu
   const f = fixture()
   f.state.projectID = "git-project"; f.state.registry = false
   const controller = new Controller((_request, signal, identify) => f.evaluate(identify, signal), () => {}, {
-    candidate: () => true, session: id => ({ id }),
+    candidate: () => true,
     modes: { root: async () => "root", load: async () => {}, enabled: () => true },
   })
   try {

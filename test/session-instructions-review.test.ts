@@ -8,9 +8,8 @@ import { sessionInstructionsSnapshot } from "../src/session-instructions-snapsho
 import { ownedReview } from "../src/review-admission.js"
 import { evaluateHostReview } from "../src/host-evaluate.js"
 import { FileAccess } from "../src/file-access.js"
-import { shellEvidence, editEvidence, directoryEvidence, skillEvidence, nativeInvocation, nativeClient, verdictEvidence } from "./review-fixtures.js"
+import { shellEvidence, editEvidence, directoryEvidence, skillEvidence, nativeInvocation, nativeReview, verdictEvidence } from "./review-fixtures.js"
 import type { HostReviewEvidence } from "../src/host-evidence.js"
-import { rpcTestAccess, type RPCTestClient } from "./companion-rpc-access.js"
 
 const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "judge" })
 const answer = (content = '{"safe":true,"reason":"Decisive reason.","desc":"Bounded effects."}') => new Response(JSON.stringify({ choices: [{ message: { content } }] }))
@@ -54,19 +53,22 @@ test("a fixed session snapshot survives transport retry and exact format correct
 
 test("guidance is captured before evidence collection, not immediately before the POST", async () => {
   const invocation = nativeInvocation("shell", { command: "pwd" })
-  const client = nativeClient(invocation, new FileAccess())
-  const get = client.permission.get.bind(client.permission)
+  const { client, access } = nativeReview(invocation, new FileAccess())
+  const read = access.read
   let saved = rules, loaded = 0, evidenceStarted = false
-  client.permission.get = (async (...args: Parameters<typeof get>) => {
-    evidenceStarted = true; saved = "Newly saved rules"; return get(...args)
-  }) as typeof client.permission.get
+  access.read = (...args) => {
+    evidenceStarted = true
+    saved = "Newly saved rules"
+    return read(...args)
+  }
   let system = ""
   await evaluateHostReview(client, invocation.snapshot, config, BUILTIN_PROMPTS, new AbortController().signal, () => {}, {
-    access: rpcTestAccess(client as unknown as RPCTestClient, invocation.snapshot.scope),
+    access,
     loadSessionInstructions: async () => { assert.equal(evidenceStarted, false); loaded++; return saved },
     fetcher: async (_, init) => { system = JSON.parse(String(init?.body)).messages[0].content; return answer() },
   })
   assert.equal(loaded, 1)
+  assert.equal(evidenceStarted, true)
   assert.ok(system.includes(rules))
   assert.ok(!system.includes("Newly saved rules"))
 })

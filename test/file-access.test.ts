@@ -1,6 +1,5 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { rpcTestAccess, type RPCTestClient } from "./companion-rpc-access.js"
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises"
 import { open } from "node:fs/promises"
 import type { FileHandle } from "node:fs/promises"
@@ -11,7 +10,7 @@ import { evaluateHostReview } from "../src/host-evaluate.js"
 import { collectHostOperation } from "../src/host-evidence.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
 import { ownedReview } from "../src/review-admission.js"
-import { nativeInvocation, nativeClient } from "./review-fixtures.js"
+import { nativeInvocation, nativeReview } from "./review-fixtures.js"
 import { parseConfig } from "../src/config.js"
 
 const timing = { totalMs: 80, pathMs: 15, concurrency: 2 }
@@ -180,12 +179,12 @@ for (const outcome of ["slow", "timeout", "cancel"] as const) {
     const entered = deferred<void>()
     const history = deferred<Awaited<ReturnType<HostContextReader["message"]["list"]>>>()
     const owned = nativeInvocation("shell", { command: "cat source" }, undefined, "/virtual", ["cat source"])
-    const reader = nativeClient(owned, access)
+    const { client: reader, access: companion } = nativeReview(owned, access)
     reader.message.list = async () => { entered.resolve(); return history.promise }
     const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", retrieval: false })
     let evidence: any, posts = 0
     const pending = withDeadline(parent.signal, 1500, s => evaluateHostReview(reader, owned.snapshot, config, BUILTIN_PROMPTS, s, () => {}, {
-      access: rpcTestAccess(reader as unknown as RPCTestClient, owned.snapshot.scope),
+      access: companion,
       observeEvidence: value => { evidence = value }, fetcher: async () => { posts++; return Response.json({ choices: [{ message: { content: '{"safe":true,"reason":"Decisive reason.","desc":"Captured."}' } }] }) },
     }))
     try {

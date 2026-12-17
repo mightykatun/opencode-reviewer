@@ -2,8 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { boundedCopy } from "../src/tool-evidence.js"
 import type { PermissionRequest } from "@opencode/client"
-import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, readHostInvocation, readHostRequest, readHostScope, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON, hostRequestWire } from "../src/host-request.js"
-import { readHostEnvelope } from "./companion-rpc-access.js"
+import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, readHostInvocation, readHostRequest, readHostScope, readPendingInventory, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON, hostRequestWire } from "../src/host-request.js"
 
 const at = () => ({ location: { directory: "/project/A", workspaceID: "workspace-A" }, epoch: "connection-A" })
 
@@ -178,17 +177,22 @@ test("preprocessing uses one finite byte ceiling without truncating large comman
   assert.equal(boundedHostJSON("x".repeat(hostJSONBytes - 2)), "x".repeat(hostJSONBytes - 2))
   assert.equal(boundedHostJSON("x".repeat(hostJSONBytes - 1)), undefined)
   assert.equal(boundedHostJSON("é".repeat(hostJSONBytes / 2)), undefined)
+  assert.equal(serverRequestJSON({ ...shell(), metadata: { preview: "x".repeat(hostJSONBytes) } }), undefined)
   assert.equal(readHostInvocation({ ...invocation(), input: { command: "x".repeat(hostJSONBytes) } }), undefined)
 })
 
-test("depth and value limits reject whole mandatory structures", () => {
+test("request and operation caps preserve the same independent depth and value limits", () => {
   let deep: unknown = null
-  for (let index = 0; index < 33; index++) deep = { child: deep }
-  assert.equal(boundedHostJSON(deep), undefined)
+  for (let index = 0; index < 32; index++) deep = { child: deep }
+  for (const cap of [hostJSONBytes, hostOperationJSONBytes]) {
+    assert.deepEqual(boundedHostJSON(deep, cap), deep)
+    assert.equal(boundedHostJSON({ child: deep }, cap), undefined)
+    const accepted = boundedHostJSON(Array(16383).fill(null), cap)
+    assert.ok(Array.isArray(accepted))
+    assert.equal(accepted.length, 16383)
+    assert.equal(boundedHostJSON(Array(16384).fill(null), cap), undefined)
+  }
   assert.equal(readHostRequest({ ...shell(), metadata: { values: Array(16384).fill(null) } }), undefined)
-  const accepted = boundedHostJSON(Array(16383).fill(null))
-  assert.ok(Array.isArray(accepted))
-  assert.equal(accepted.length, 16383)
 })
 
 test("captured invocation retains independent location, project, epoch, input and IDs", () => {
@@ -287,56 +291,34 @@ test("canonical reuse preserves object order, array order, negative zero and mut
   assert.equal(sameHostJSON(frozen, { nested: { value: "before" } }), false)
 })
 
-test("fixed envelopes independently own large request, invocation and operation-result components", () => {
-  const budgets = { request: hostJSONBytes, invocation: hostJSONBytes, result: hostOperationJSONBytes }
+test("the direct request and invocation boundaries own independent immutable copies", () => {
   const content = "x".repeat(9 * 1024 * 1024)
-  const raw = {
-    request: { ...shell(), metadata: { preview: content } },
-    invocation: { ...invocation(), tool: "write", input: { path: "target.txt", content } },
-    result: { status: "ready", evidence: { command: content, operation: { input: { command: content } } } },
-  }
-  assert.equal(boundedHostJSON(raw), undefined)
-  const copy = readHostEnvelope(raw, budgets)!
-  assert.ok(copy)
-  assert.deepEqual(copy, raw)
-  assert.ok(Object.isFrozen(copy))
-  assert.equal(boundedHostJSON(copy.request), copy.request)
-  assert.equal(boundedHostJSON(copy.invocation), copy.invocation)
-  assert.equal(readHostInvocation(copy.invocation), copy.invocation)
-  assert.equal(boundedHostJSON(copy.result), undefined)
-  assert.equal(boundedHostJSON(copy.result, hostOperationJSONBytes), copy.result)
-  assert.equal(readHostEnvelope(copy, budgets)!.result, copy.result)
-  for (const [key, budget] of Object.entries(budgets)) {
-    assert.equal(readHostEnvelope({ ...raw, [key]: "x".repeat(budget) }, budgets), undefined, key)
-  }
+  const raw = { ...shell(), metadata: { preview: content } }
+  const call = { ...invocation(), input: { command: content } }
+  assert.equal(boundedHostJSON([raw, call]), undefined)
+  const request = serverRequestJSON(raw), captured = readHostInvocation(call)
+  assert.deepEqual(request, raw)
+  assert.deepEqual(captured, call)
+  assert.ok(Object.isFrozen(request) && Object.isFrozen(captured))
+  assert.equal(boundedHostJSON(request), request)
+  assert.equal(readHostInvocation(captured), captured)
 })
 
-test("outer envelope shape, descriptors and proxies are rejected before getters or components run", () => {
-  const budgets = { request: hostJSONBytes, invocation: hostJSONBytes }
-  const raw = { request: shell(), invocation: invocation() }
+test("inventory and direct request boundaries reject hostile descriptors without executing them", () => {
+  const raw = { location: at().location, data: [shell()] }
   let evaluated = 0
-  const proxy = new Proxy(raw, { ownKeys() { evaluated++; throw Error("Must not run") }, getPrototypeOf() { evaluated++; throw Error("Must not run") } })
-  const getter = Object.defineProperty({ ...raw }, "invocation", { enumerable: true, get() { evaluated++; return invocation() } })
-  const hidden = Object.defineProperty({ ...raw }, "invocation", { enumerable: false, value: invocation() })
-  const frozenGetter = Object.freeze({ request: raw.request, get invocation() { evaluated++; return invocation() } })
-  for (const value of [null, [], {}, { request: raw.request, extra: raw.invocation }, { ...raw, result: {} },
-    { ...raw, [Symbol("extra")]: true }, Object.assign(Object.create({ inherited: true }), raw), proxy, getter, hidden, frozenGetter,
-    { ...raw, request: new Proxy(raw.request, { ownKeys() { evaluated++; throw Error("Must not run") } }) },
-  ]) assert.equal(readHostEnvelope(value, budgets), undefined)
+  const trap = (): never => { evaluated++; throw Error("Must not run") }
+  const traps = { ownKeys: trap, getPrototypeOf: trap, getOwnPropertyDescriptor: trap, get: trap }
+  for (const value of [null, [], {}, { location: raw.location, extra: raw.data }, { ...raw, extra: true },
+    { ...raw, [Symbol("extra")]: true }, Object.assign(Object.create({ inherited: true }), raw), new Proxy(raw, traps),
+    Object.freeze({ location: raw.location, get data() { return trap() } }),
+    Object.defineProperty({ ...raw }, "data", { enumerable: false }),
+    { ...raw, data: new Proxy(raw.data, traps) }, { ...raw, data: Object.defineProperty([shell()], "0", { get: trap }) },
+  ]) assert.equal(readPendingInventory(value, at()), undefined)
+  assert.equal(readPendingInventory(Object.assign(Object.create(null), raw), at())?.length, 1)
+  for (const value of [new Proxy(shell(), traps), Object.freeze({ ...shell(), get metadata() { return trap() } }),
+    Object.defineProperty(shell(), "message", { value: "hidden" }), { ...shell(), [Symbol("extra")]: true },
+    { ...shell(), metadata: new Proxy({}, traps) },
+  ]) assert.equal(serverRequestJSON(value), undefined)
   assert.equal(evaluated, 0)
-  assert.ok(readHostEnvelope(Object.assign(Object.create(null), raw), budgets))
-  for (const invalid of [{ ...budgets, result: hostJSONBytes }, { ...budgets, request: Infinity },
-    { request: hostJSONBytes }, { ...budgets, extra: hostJSONBytes },
-  ]) assert.equal(readHostEnvelope(raw, invalid), undefined)
-})
-
-test("envelope components retain independent depth and value limits, including enlarged operation caps", () => {
-  const budgets = { request: hostJSONBytes, invocation: hostJSONBytes, result: hostOperationJSONBytes }
-  let deep: unknown = null
-  for (let index = 0; index < 32; index++) deep = { child: deep }
-  const accepted = { request: deep, invocation: Array(16383).fill(null), result: Array(16383).fill(null) }
-  assert.ok(readHostEnvelope(accepted, budgets))
-  assert.equal(readHostEnvelope({ ...accepted, request: { child: deep } }, budgets), undefined)
-  assert.equal(readHostEnvelope({ ...accepted, result: Array(16384).fill(null) }, budgets), undefined)
-  assert.equal(boundedHostJSON({ child: deep }, hostOperationJSONBytes), undefined)
 })

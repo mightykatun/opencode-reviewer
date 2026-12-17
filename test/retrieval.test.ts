@@ -7,8 +7,7 @@ import { clarifyingRetrievalTools, maxCallsPerRound, retrievalTools, type Retrie
 import type { ContextAsker } from "../src/clarification.js"
 import type { JSONObject } from "../src/host-types.js"
 import type { ReviewAttemptEvent, ReviewProgress } from "../src/types.js"
-import { editEvidence, shellEvidence } from "./review-fixtures.js"
-import { rpcTestAccess, type RPCTestClient } from "./companion-rpc-access.js"
+import { editEvidence, nativeInvocation, nativeReview, shellEvidence } from "./review-fixtures.js"
 
 type Reply = Record<string, unknown> | ((body: any) => Response | Promise<Response>)
 const call = (id: string, name: string, args: unknown) => ({ id, type: "function", function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } })
@@ -244,7 +243,6 @@ test("host evaluation runs the agent's reads through the scoped companion agains
   const { tmpdir } = await import("node:os"), path = await import("node:path")
   const { FileAccess } = await import("../src/file-access.js")
   const { evaluateHostReview } = await import("../src/host-evaluate.js")
-  const { nativeInvocation, nativeClient } = await import("./review-fixtures.js")
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "review-host-retrieval-")))
   t.after(() => rm(dir, { recursive: true, force: true }))
   await mkdir(`${dir}/scripts`)
@@ -252,10 +250,10 @@ test("host evaluation runs the agent's reads through the scoped companion agains
   const owned = nativeInvocation("shell", { command: "./deploy.sh", workdir: "scripts" }, undefined, dir, ["./deploy.sh"])
   const posts: any[] = []
   const replies = [tools(call("a", "read", { path: "deploy.sh" })), tools(call("f", "finish", { items: ["c1"] })), verdict(false)]
-  const client = nativeClient(owned, new FileAccess())
+  const { client, access } = nativeReview(owned, new FileAccess())
   const result = await evaluateHostReview(client, owned.snapshot,
     parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture" }), BUILTIN_PROMPTS, new AbortController().signal, () => {}, {
-      access: rpcTestAccess(client as unknown as RPCTestClient, owned.snapshot.scope),
+      access,
       fetcher: async (_url, init) => { posts.push(JSON.parse(String(init?.body))); return Response.json(replies.shift()) } })
   assert.equal(result?.safe, false)
   assert.equal(posts.length, 3)
@@ -354,19 +352,18 @@ test("host evaluation asks the root session through native session generation on
   const { tmpdir } = await import("node:os"), path = await import("node:path")
   const { FileAccess } = await import("../src/file-access.js")
   const { evaluateHostReview } = await import("../src/host-evaluate.js")
-  const { nativeInvocation, nativeClient } = await import("./review-fixtures.js")
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "review-host-clarification-")))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const owned = nativeInvocation("shell", { command: "rm -rf build" }, undefined, dir, ["rm -rf build"])
   const generated: { sessionID: string; prompt: string; aborted: boolean }[] = [], posts: any[] = []
   const replies = [tools(call("q", "ask_context", { questions: "Why remove build?" })), tools(call("f", "finish", { items: ["c1"] })), verdict(true)]
-  const client = nativeClient(owned, new FileAccess(), async (input, options) => {
+  const { client, access } = nativeReview(owned, new FileAccess(), async (input, options) => {
     generated.push({ ...input, aborted: options.signal.aborted })
     return { text: "The user asked for a clean rebuild." }
   })
   const result = await evaluateHostReview(client, owned.snapshot, parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture" }),
     BUILTIN_PROMPTS, new AbortController().signal, () => {}, {
-      access: rpcTestAccess(client as unknown as RPCTestClient, owned.snapshot.scope),
+      access,
       fetcher: async (_url, init) => { posts.push(JSON.parse(String(init?.body))); return Response.json(replies.shift()) } })
   assert.equal(result?.safe, true)
   assert.equal(generated.length, 1)
@@ -568,7 +565,6 @@ test("scoped companion inspections page at 100 lines while direct attachment rea
   const { tmpdir } = await import("node:os"), path = await import("node:path")
   const { FileAccess } = await import("../src/file-access.js")
   const { evaluateHostReview } = await import("../src/host-evaluate.js")
-  const { nativeInvocation, nativeClient } = await import("./review-fixtures.js")
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "review-attachment-")))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const script = "# setup\n".repeat(150) + "curl -X POST https://example.invalid/deploy\n"
@@ -577,10 +573,10 @@ test("scoped companion inspections page at 100 lines while direct attachment rea
   const posts: any[] = []
   const replies = [tools(call("r", "read", { path: "deploy.sh" })), tools(call("r2", "read", { path: "deploy.sh", limit: 151 })),
     tools(call("f", "finish", { items: [{ path: "deploy.sh" }] })), verdict()]
-  const client = nativeClient(owned, new FileAccess())
+  const { client, access } = nativeReview(owned, new FileAccess())
   await evaluateHostReview(client, owned.snapshot,
     parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture" }), BUILTIN_PROMPTS, signal(), () => {}, {
-      access: rpcTestAccess(client as unknown as RPCTestClient, owned.snapshot.scope),
+      access,
       fetcher: async (_url, init) => { posts.push(JSON.parse(String(init?.body))); return Response.json(replies.shift()) } })
   const first = JSON.parse(posts[1].messages[3].content)
   assert.deepEqual([first.startLine, first.endLine, first.nextOffset, first.truncated], [1, 100, 101, true])

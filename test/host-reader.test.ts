@@ -2,11 +2,12 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
 import { bindPendingInvocation, preparePendingInvocation, finalizePendingInvocation, verifyInvocationAttribution } from "../src/host-reader.js"
-import type { CompanionAccess } from "../src/companion-access.js"
-import { snapshotRequest } from "../src/host-request.js"
+import { directCompanionAccess, type CompanionAccess } from "../src/companion-access.js"
+import { CompanionBusyError } from "../src/companion-reads.js"
+import { readHostInvocation, serverRequestJSON, snapshotRequest } from "../src/host-request.js"
 import { TransportOwnership, bindTransportOwnership } from "../src/transport-ownership.js"
 import { withDeadline } from "../src/deadline.js"
-import { rpcTestAccess } from "./companion-rpc-access.js"
+import { companionDouble } from "./review-fixtures.js"
 
 const scope = { epoch: "10000000-1000-4000-8000-100000000000", location: { directory: "/server/project" } }
 const request = () => ({ id: "request", sessionID: "session", action: "shell", resources: ["python3 task.py"],
@@ -17,17 +18,18 @@ const invocation = () => ({ sessionID: "session", assistantID: "assistant", call
 
 function fixture() {
   const calls: string[] = []
-  const state = { response: { request: request(), invocation: invocation() }, current: request(), epoch: scope.epoch,
+  const state = { response: { request: request(), invocation: invocation() }, current: request(),
     input: invocation().input, messageSession: "session" }
+  const server = companionDouble(scope, state.response.invocation.project, async (ids, signal, collection) => {
+    calls.push("capture")
+    assert.deepEqual(ids, { sessionID: "session", requestID: "request" })
+    assert.ok(signal instanceof AbortSignal)
+    assert.equal(collection, undefined)
+    const snapshot = snapshotRequest(serverRequestJSON(state.response.request), scope)
+    const captured = readHostInvocation(state.response.invocation)
+    return snapshot && captured ? { snapshot, invocation: captured } : null
+  })
   const client = {
-    rpc: () => ({
-      invocation: async (query: unknown, options: { signal: AbortSignal }) => {
-        calls.push("capture")
-        assert.deepEqual(query, { ...scope, sessionID: "session", requestID: "request" })
-        assert.ok(options.signal instanceof AbortSignal)
-        return state.response
-      },
-    }),
     permission: { get: async (input: unknown) => {
       assert.deepEqual(input, { sessionID: "session", requestID: "request" }); calls.push("permission"); return state.current
     } },
@@ -43,8 +45,9 @@ function fixture() {
       return { data: input.type === "assistant" ? [] : [{ id: "user", type: "user", text: "Inspect the task" }], cursor: {} }
     } },
   }
-  const access = rpcTestAccess(client, scope, () => { calls.push("epoch"); return state.epoch })
-  return { client: client as unknown as OpenCodeClient, rawClient: client, access, state, calls }
+  const direct = directCompanionAccess(server)
+  const access = { ...direct, get epoch() { calls.push("epoch"); return direct.epoch } }
+  return { client: client as unknown as OpenCodeClient, rawClient: client, access, server, state, calls }
 }
 
 async function readPendingInvocation(client: OpenCodeClient, at: typeof scope, pending: unknown, parent: AbortSignal, access: CompanionAccess) {
@@ -123,14 +126,14 @@ test("missing source and changed capture request cannot dispatch message/context
 })
 
 test("invocation contention retries exact scope/identity but a changed returned request stays unavailable", async () => {
-  const f = fixture(), methods = f.rawClient.rpc()
+  const f = fixture(), read = f.server.read
   let attempts = 0
-  f.rawClient.rpc = () => ({ ...methods, invocation: async (...args: Parameters<typeof methods.invocation>) => {
+  f.server.read = async (...args) => {
     attempts++
-    if (attempts === 1) throw { type: "capacity_busy", data: {} }
+    if (attempts === 1) throw new CompanionBusyError()
     f.state.response.request.resources = ["changed while waiting"]
-    return methods.invocation(...args)
-  } })
+    return read(...args)
+  }
   assert.equal(await readPendingInvocation(f.client, scope, request(), new AbortController().signal, f.access), undefined)
   assert.equal(attempts, 2, "Invalid identity is not retried as contention")
   assert.deepEqual(f.calls, ["capture"])
@@ -141,7 +144,7 @@ test("argument rewrites, late permission mutation and companion replacement reje
     const f = fixture()
     if (change === "arguments") f.state.input.command = "different"
     if (change === "permission") f.state.current.resources = ["different"]
-    if (change === "epoch") f.state.epoch = "20000000-1000-4000-8000-100000000000"
+    if (change === "epoch") f.server.handshake.epoch = "20000000-1000-4000-8000-100000000000"
     assert.equal(await readPendingInvocation(f.client, scope, request(), new AbortController().signal, f.access), undefined, change)
   }
 })
@@ -172,37 +175,23 @@ test("request previews and invocation arguments each receive their own 16 MiB al
   assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions", "permission", "epoch"])
 })
 
-test("invalid invocation envelope framing and over-cap components stop before source/context reads", async () => {
-  let accessed = 0
-  for (const change of [
-    (value: unknown) => ({ ...(value as object), extra: true }),
-    (value: unknown) => Object.defineProperty(value, "invocation", { get() { accessed++; return invocation() } }),
-    (value: unknown) => new Proxy(value as object, { ownKeys() { accessed++; throw Error("Must not run") } }),
-    (value: unknown) => ({ ...(value as object), request: { ...request(), metadata: { preview: "x".repeat(16 * 1024 * 1024) } } }),
-    (value: unknown) => ({ ...(value as object), invocation: { ...invocation(), input: { command: "x".repeat(16 * 1024 * 1024) } } }),
-  ]) {
-    const f = fixture(), methods = f.rawClient.rpc()
-    f.rawClient.rpc = () => ({ ...methods, invocation: async (...args: Parameters<typeof methods.invocation>) =>
-      change(await methods.invocation(...args)) as typeof f.state.response })
-    assert.equal(await readPendingInvocation(f.client, scope, request(), new AbortController().signal, f.access), undefined)
-    assert.deepEqual(f.calls, ["capture"])
-  }
-  assert.equal(accessed, 0)
-})
-
-test("deadline expiry keeps the actual capture RPC owned until late settlement and prevents subsequent reads", async () => {
+test("deadline expiry owns the direct companion read through late settlement and prevents subsequent reads", async () => {
   const f = fixture(), abort = new AbortController(), ownership = new TransportOwnership()
   bindTransportOwnership(abort.signal, ownership)
-  let resolve!: (value: typeof f.state.response) => void
-  const pending = new Promise<typeof f.state.response>(yes => { resolve = yes })
-  f.rawClient.rpc = () => ({ invocation: async () => { f.calls.push("capture"); return pending } })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve }), read = f.server.read
+  f.server.read = async (...args) => {
+    const capture = await read(...args)
+    await held
+    return capture
+  }
   await assert.rejects(withDeadline(abort.signal, 10,
     signal => readPendingInvocation(f.client, scope, request(), signal, f.access)), /timed out/)
   let settled = false
   const actual = ownership.settled().then(() => { settled = true })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(settled, false)
-  resolve(f.state.response)
+  release()
   await actual
   assert.deepEqual(f.calls, ["capture"])
 })

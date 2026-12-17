@@ -1,8 +1,12 @@
 import type { HostDirectoryEvidence, HostEditEvidence, HostShellEvidence, HostSkillEvidence } from "../src/host-evidence.js"
 import type { HostInvocationRead } from "../src/host-reader.js"
 import { readHostInvocation, snapshotRequest } from "../src/host-request.js"
-import type { JSONObject } from "../src/host-types.js"
+import type { HostInvocation, HostScope, JSONObject } from "../src/host-types.js"
 import type { OpenCodeClient } from "@opencode/client"
+import { directCompanionAccess } from "../src/companion-access.js"
+import type { CompanionServer } from "../src/companion-reads.js"
+import { companionProtocol } from "../src/companion-protocol.js"
+import { InvocationCapture } from "../src/invocation-capture.js"
 import { collectHostOperation } from "../src/host-evidence.js"
 import { runRetrievalTool } from "../src/retrieval-tools.js"
 import { hostRequestWire } from "../src/host-request.js"
@@ -81,22 +85,24 @@ export function nativeInvocation(tool: string, input: JSONObject, metadata?: JSO
 
 type SessionGenerate = (input: { sessionID: string; prompt: string }, options: { signal: AbortSignal }) => Promise<{ text: string }>
 
+export function companionDouble(scope: HostScope, project: HostInvocation["project"], read: CompanionServer["read"],
+  retrieve: CompanionServer["retrieve"] = async () => { throw Error("Unexpected retrieval") }): CompanionServer {
+  const handshake: CompanionServer["handshake"] = { protocol: companionProtocol, hostVersion: "development", ...scope, project }
+  return { handshake, captures: new InvocationCapture(handshake), read, retrieve }
+}
+
 /** Offline public-client seam with the real server operation collector.
  * Session generation (the /btw backend) is unavailable unless supplied. */
-export function nativeClient(owned: HostInvocationRead, files: FileAccess,
-  generate: SessionGenerate = async () => { throw Error("Session generation unavailable") }): OpenCodeClient {
+export function nativeReview(owned: HostInvocationRead, files: FileAccess,
+  generate: SessionGenerate = async () => { throw Error("Session generation unavailable") }) {
   const { snapshot, invocation, conversation } = owned
   const request = hostRequestWire(snapshot)
-  const { scope } = snapshot
-  return {
-    rpc: () => ({
-      handshake: async () => ({ protocol: 2, hostVersion: "2.0.26", ...scope, project: invocation.project }),
-      invocation: async () => ({ request, invocation }),
-      evidence: async (query: any, options: { signal: AbortSignal }) => ({ request, invocation,
-        result: await collectHostOperation(owned, query.options, options.signal, files) }),
-      retrieve: async (query: any, options: { signal: AbortSignal }) => runRetrievalTool(query.call, { base: query.base, home: "/home/fixture",
-        maxBytes: query.maxBytes, io: files.io, signal: options.signal, softEnd: performance.now() + query.timeoutMs }),
-    }),
+  const server = companionDouble(snapshot.scope, invocation.project, async (ids, signal, collection) => {
+    if (ids.sessionID !== snapshot.request.sessionID || ids.requestID !== snapshot.request.id) return null
+    return { snapshot, invocation, result: collection && await collectHostOperation(owned, collection.options, signal, files) }
+  }, (query, signal) => runRetrievalTool(query.call, { base: query.base, home: "/home/fixture",
+    maxBytes: query.maxBytes, io: files.io, signal, softEnd: performance.now() + query.timeoutMs }))
+  const client = {
     permission: { get: async () => request },
     session: {
       get: async () => conversation.current,
@@ -108,4 +114,5 @@ export function nativeClient(owned: HostInvocationRead, files: FileAccess,
     message: { list: async (input: { type?: string }) => ({ data: input.type === "assistant" ? []
       : [{ id: "user", type: "user", text: conversation.userPrompt ?? "" }], cursor: {} }) },
   } as unknown as OpenCodeClient
+  return { client, access: directCompanionAccess(server) }
 }

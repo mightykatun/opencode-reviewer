@@ -9,7 +9,8 @@ import { readHostInvocation, snapshotRequest } from "../src/host-request.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
 import type { ReviewAttemptEvent } from "../src/types.js"
 import type { SteeringRecord } from "../src/steering-follow-up.js"
-import { rpcTestAccess } from "./companion-rpc-access.js"
+import { directCompanionAccess } from "../src/companion-access.js"
+import { companionDouble } from "./review-fixtures.js"
 
 const scope = { epoch: "10000000-1000-4000-8000-100000000000", location: { directory: "/server/project" } }
 const project = { id: "project", directory: "/server", canonical: "/server" }
@@ -24,17 +25,15 @@ function fixture() {
   const calls: string[] = [], posts: any[] = []
   const state = { missing: false, invalidEvidence: false, response: '{"safe":true,"reason":"Decisive reason.","desc":"A bounded isolated text replacement."}' }
   const io = new FileAccess({ open: async () => { throw Error("Edits must not read files") }, realpath: async () => { throw Error("Edits must not resolve files") } } as unknown as FileIO)
+  const server = companionDouble(scope, project, async (ids, signal, collection) => {
+    assert.deepEqual(ids, { requestID: raw.id, sessionID: raw.sessionID })
+    calls.push(collection ? "evidence" : "invocation")
+    if (state.missing) return null
+    const result = collection && await collectHostOperation({ snapshot, invocation }, collection.options, signal, io)
+    if (state.invalidEvidence && result?.status === "ready") result.evidence.kind = "shell"
+    return { snapshot, invocation, result }
+  })
   const client = {
-    rpc: () => ({
-      handshake: async () => ({ protocol: 2, hostVersion: "2.0.26", ...scope, project }),
-      invocation: async () => { calls.push("invocation"); return state.missing ? null : { request: raw, invocation } },
-      evidence: async (query: any, { signal }: { signal: AbortSignal }) => {
-        calls.push("evidence")
-        const result = await collectHostOperation({ snapshot, invocation }, query.options, signal, io)
-        return { request: raw, invocation, result: state.invalidEvidence && result.status === "ready"
-          ? { ...result, evidence: { ...result.evidence, kind: "shell" } } : result }
-      },
-    }),
     session: { get: async () => ({ id: "session", projectID: project.id, location: scope.location }),
       message: { get: async () => ({ id: "assistant", type: "assistant", content: [{ id: "call", type: "tool", name: "write", state: { status: "running", input } }] }) } },
     message: { list: async () => ({ data: [{ id: "root-user", type: "user", text: "Update the isolated target.txt" },
@@ -46,7 +45,7 @@ function fixture() {
     posts.push(JSON.parse(String(init?.body)))
     return Response.json({ choices: [{ message: { role: "assistant", content: state.response }, finish_reason: "stop" }] })
   }
-  return { client: client as unknown as OpenCodeClient, access: rpcTestAccess(client, scope), snapshot, calls, posts, state, fetcher }
+  return { client: client as unknown as OpenCodeClient, access: directCompanionAccess(server), snapshot, calls, posts, state, fetcher }
 }
 
 test("native evaluation sends exact V2 evidence as data under the correct guidance, not a fabricated legacy request", async () => {
