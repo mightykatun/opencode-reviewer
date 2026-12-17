@@ -43,6 +43,8 @@ test("all review kinds use named assessment files and one fixed correction contr
     const assessment = (await readFile(new URL(`../${inventory[kind]}`, import.meta.url), "utf8")).trim()
     assert.equal(BUILTIN_PROMPTS[kind].instructions, assessment)
     assert.match(assessment, /one-time allowance \(Allow once\)/)
+    assert.match(assessment, /userHistory.*userPrompt.*latest-prompt.*later answers/, kind)
+    assert.doesNotMatch(assessment, /userHistory, then (?:the latest )?userPrompt/, kind)
     assert.match(assessment, /Do not explain, warn about, or rate.*Allow always/)
     assert.ok(!("correction" in BUILTIN_PROMPTS[kind]))
   }
