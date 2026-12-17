@@ -57,7 +57,7 @@ export function chatTransport(stage: "Reviewer" | "Retrieval", connection: Model
         response = await abortable(pending, signal, ownership, cancelBody)
       } catch (error) {
         signal.throwIfAborted()
-        throw networkFailure(error, `${stage} network request failed`)
+        throw networkFailure(error, stage === "Reviewer" ? "Reviewer network request failed" : "Retrieval network request failed")
       }
       return await parse(response, accounting)
     } catch (error) {
