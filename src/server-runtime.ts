@@ -440,7 +440,14 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const transport = hostPermissionTransport(permissions, scope, access, { verify })
     /** One consistent publication of a pending inventory: snapshots, event ownership,
      * per-session heads and steering pairing together. */
-    const publish = (values: readonly HostPendingSnapshot[]) => {
+    const commitInventory = (values: readonly HostPendingSnapshot[]) => {
+      if (!current()) return
+      const orderChanged = values.length !== inventory.length || values.some(({ request }, i) => {
+        const previous = inventory[i]!.request
+        return previous.id !== request.id || previous.sessionID !== request.sessionID
+      })
+      reconcileLedger(values)
+      if (!current()) return
       inventory = values
       snapshots.clear()
       heads.clear()
@@ -455,6 +462,11 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       }
       // Steering pairing follows native arrival order, before review admission.
       if (config.autoRejectSteering) for (const { request } of values) if (!("unavailable" in request)) followUps.asked(request)
+      acceptedEvents = events
+      controller.reconcile(values.map(value => value.request), controller.revision)
+      if (eventsPendingReconcile) { eventsPendingReconcile = false; eventsHealthy = true }
+      controller.refreshApprovalEligibility()
+      if (orderChanged) changed()
     }
     const pending = (signal: AbortSignal) => owned(transport.pendingScope(signal))
     const current = () => !lifecycle.signal.aborted && serverGeneration === generationID && client() === verified && engine === engineInstance
@@ -490,13 +502,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.
       // The ledger needs this owner's observed birth and the recorded fingerprint.
       approvalReady: (request, root) => {
-        if (!root || !current() || !eventsHealthy || !ledgerHealthy) return false
+        if (!root || !current() || !eventsHealthy || acceptedEvents !== events || !ledgerHealthy) return false
         const recorded = fingerprints.get(request.id), key = identity(request)
         return recorded?.root.id === root && !pendingResolutions.has(key) && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
       },
       sessionHead: sessionID => heads.get(sessionID),
       manualOnly: (request, decision) => manualOnly(request) || (decision === "reject" && steeringBlocked(request, inventory)),
-      reserve: request => ledgerHealthy && current() && eventsHealthy && withLedger(store => {
+      reserve: request => ledgerHealthy && current() && eventsHealthy && acceptedEvents === events && withLedger(store => {
         store.reserve(identity(request), nonce, fingerprint(request))
         return true
       }) === true,
@@ -529,7 +541,12 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         || (request.action === "edit" && config.reviewEdits) || (request.action === "external_directory" && config.reviewExternalDirectories)
         || (request.action === "skill" && config.reviewSkills) || config.reviewTools),
       nativeApproval: {
-        list: async signal => { const values = await pending(signal); publish(values); return values.map(value => value.request) },
+        list: async (signal, request, decision) => {
+          const values = await pending(signal)
+          if (decision === "reject" && steeringBlocked(request, values)) return []
+          return values.map(value => value.request)
+        },
+        recover: () => refresh.refresh(),
         once: (request, signal, dispatch) => {
           const snapshot = snapshots.get(request.id)
           return snapshot ? owned(transport.once(snapshot, signal, dispatch)) : Promise.resolve({ status: "unavailable" as const })
@@ -540,21 +557,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         },
       },
     })
-    let events = 0
-    const refresh = new PendingRefresh<readonly HostPendingSnapshot[]>({ get revision() { return controller.revision + events },
-      reconcile(requests) {
-        reconcileLedger(requests)
-        publish(requests)
-        controller.reconcile(requests.map(value => value.request), controller.revision)
-        controller.refreshApprovalEligibility()
-        if (eventsPendingReconcile) { eventsPendingReconcile = false; eventsHealthy = true }
-        changed()
-      },
+    let events = 0, acceptedEvents = -1
+    const refresh: PendingRefresh<readonly HostPendingSnapshot[]> = new PendingRefresh({ get revision() { return controller.revision },
+      reconcile: commitInventory,
     }, signal => permissionReads.track(pending(signal)), lifecycle.signal)
     const timer = setInterval(() => {
       // A failed mode or ancestry read (for example at read capacity) is retried only from
       // an accepted fresh snapshot, so give the periodic refresh a new revision to reconcile.
-      if (controller.suspendedUnavailable()) events++
       void refresh.refresh()
       modes.refresh(lifecycle.signal, controller.modeRoots(), root => { controller.modeChanged(root); void refresh.refresh() })
       controller.refreshApprovalEligibility()
@@ -563,10 +572,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const engineInstance: ServerEngine = {
       generation: generationID, client: verified, controller, refresh, heads, snapshots,
       event(event) {
+        events++
+        controller.invalidateVerification()
         if (event.type === "stream.lost") followUps.clear()
-        if (event.type === "permission.asked") { events++; void refresh.refresh() }
-        else if (event.type === "permission.replied") {
-          events++
+        if (event.type === "permission.replied") {
           const data = event.data as { sessionID: string; requestID: string; reply: string }
           if (eventOwners.get(data.requestID) === data.sessionID) {
             transport.resolved({ sessionID: data.sessionID, requestID: data.requestID, decision: data.reply })
@@ -575,15 +584,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             controller.permissionReplied({ sessionID: data.sessionID, requestID: data.requestID, decision: data.reply })
           }
           eventOwners.delete(data.requestID)
-          void refresh.refresh()
         } else if (event.type === "session.deleted") {
-          events++
           const id = (event.data as { sessionID: string }).sessionID
           routes.deleted(id); followUps.deleted(id); ancestry.deleted(id)
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
-          void refresh.refresh()
-        } else { events++; void refresh.refresh() }
+        }
+        void refresh.refresh()
       },
       async dispose() {
         clearInterval(timer)
