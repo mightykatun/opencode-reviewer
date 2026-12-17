@@ -78,10 +78,10 @@ export function readHostScope(value: unknown): HostScope | undefined {
   return scope(copy) ? copy : undefined
 }
 
-/** The inventory envelope and each permission are independently bounded. A bad
- * component retains only its exact public identity as a manual native blocker;
- * it cannot starve valid requests in independent conversations. */
-export function readPendingInventory(value: unknown, scope: HostScope): readonly HostPendingSnapshot[] | undefined {
+/** The location client returns a wire envelope. A direct session read returns
+ * an array with optional undefined fields. Both retain unreadable permissions
+ * by their exact public identity as manual native blockers. */
+export function readPendingInventory(value: unknown, scope: HostScope, direct?: { sessionID: string }): readonly HostPendingSnapshot[] | undefined {
   try {
     const record = (value: unknown) => {
       if (!value || typeof value !== "object" || types.isProxy(value) || Array.isArray(value)) throw Error("Invalid inventory record")
@@ -94,23 +94,26 @@ export function readPendingInventory(value: unknown, scope: HostScope): readonly
       if (!property?.enumerable || !Object.hasOwn(property, "value")) throw Error("Invalid inventory property")
       return property.value
     }
-    const outer = record(value), keys = Reflect.ownKeys(outer)
-    if (keys.length !== 2 || !keys.includes("location") || !keys.includes("data")) return
-    const at = boundedHostJSON(own(outer, "location"))
-    if (!location(at) || at.directory !== scope.location.directory
-      || (at.workspaceID !== undefined && at.workspaceID !== scope.location.workspaceID)) return
-    const data = own(outer, "data")
+    let data = value
+    if (!direct) {
+      const outer = record(value), keys = Reflect.ownKeys(outer)
+      if (keys.length !== 2 || !keys.includes("location") || !keys.includes("data")) return
+      const at = boundedHostJSON(own(outer, "location"))
+      if (!location(at) || at.directory !== scope.location.directory
+        || (at.workspaceID !== undefined && at.workspaceID !== scope.location.workspaceID)) return
+      data = own(outer, "data")
+    }
     if (!Array.isArray(data) || types.isProxy(data) || Object.getPrototypeOf(data) !== Array.prototype
       || data.length > 16384 || Reflect.ownKeys(data).length !== data.length + 1) return
     const result: HostPendingSnapshot[] = [], ids = new Set<string>()
     for (let index = 0; index < data.length; index++) {
-      const raw = own(data, String(index)), item = record(raw)
+      const item = record(own(data, String(index)))
       const id = own(item, "id"), sessionID = own(item, "sessionID")
       const valid = (value: unknown): value is string => typeof value === "string" && value.length > 0
         && value.length <= 16384 && !value.includes("\0")
-      if (!valid(id) || !valid(sessionID) || ids.has(id)) return
+      if (!valid(id) || !valid(sessionID) || ids.has(id) || (direct && sessionID !== direct.sessionID)) return
       ids.add(id)
-      const snapshot = snapshotRequest(raw, scope)
+      const snapshot = snapshotRequest(direct ? serverRequestJSON(item) : item, scope)
       result.push(snapshot ?? { scope, request: Object.freeze({ id, sessionID, unavailable: true }) })
     }
     return result

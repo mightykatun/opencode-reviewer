@@ -6,6 +6,7 @@ import { transportOwnership } from "./transport-ownership.js"
 import type { CompanionAccess } from "./companion-access.js"
 import type { HostInvocation, HostRequestSnapshot } from "./host-types.js"
 import { registeredInvocationProject, type ProjectReader } from "./host-project.js"
+import type { PermissionClient } from "./host-permissions.js"
 import { SessionAncestry } from "./session-ancestry.js"
 
 export interface HostInvocationRead {
@@ -19,9 +20,7 @@ export interface HostInvocationRead {
 type InvocationReader = { session: { message: Pick<OpenCodeClient["session"]["message"], "get"> } }
 type AttributionReader = ProjectReader & Pick<HostContextReader, "session">
 type PreparationReader = InvocationReader & HostContextReader & ProjectReader
-type FinalizationReader = AttributionReader & {
-  permission: { get(...args: Parameters<OpenCodeClient["permission"]["get"]>): Promise<unknown> }
-}
+type FinalizationReader = AttributionReader & { permission: Pick<PermissionClient["permission"], "get"> }
 export type HostReaderClient = PreparationReader & FinalizationReader
 
 /** Bind the exact pending request to its captured direct or outer Code Mode invocation.

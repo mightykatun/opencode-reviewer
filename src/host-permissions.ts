@@ -1,6 +1,6 @@
-import type { OpenCodeClient } from "@opencode/client"
+import type { OpenCodeClient, SessionInfo } from "@opencode/client"
 import type { CompanionAccess } from "./companion-access.js"
-import { hostRequestWire, readHostScope, readPendingInventory, sameRequest, snapshotRequest } from "./host-request.js"
+import { hostRequestWire, readHostScope, readPendingInventory, sameRequest, serverRequestJSON, snapshotRequest } from "./host-request.js"
 import { transportOwnership } from "./transport-ownership.js"
 import type { HostPendingRequest, HostPendingSnapshot, HostRequestSnapshot, HostScope } from "./host-types.js"
 
@@ -42,21 +42,35 @@ export interface HostPermissionTransport extends NativeApprovalTransport<HostReq
   readonly retainedReservations: number
   /** Complete location snapshot, not one session's native queue. */
   pendingScope(signal: AbortSignal): Promise<readonly HostPendingSnapshot[]>
-  listScope(signal: AbortSignal): Promise<readonly HostRequestSnapshot[]>
-  list(sessionID: string, signal: AbortSignal): Promise<readonly HostRequestSnapshot[]>
+  /** Session verification preserves native queue order, including manual blockers. */
+  list(sessionID: string, signal: AbortSignal): Promise<readonly HostPendingSnapshot[]>
   get(sessionID: string, requestID: string, signal: AbortSignal): Promise<HostRequestSnapshot | undefined>
 }
 
-/** No persistent grants, tool execution or rule-writing surface. The only
- * rejection is a steering reject with its message. Each instance is pinned to
- * one connected client/location/companion epoch.
- */
-/** Native permission reads and writes the transport needs. The server engine supplies
- * its in-process context for writes and the verified self-client for the
- * location-wide pending list. */
-export type PermissionClient = {
-  permission: Pick<OpenCodeClient["permission"], "get" | "list" | "reply"> & { request: Pick<OpenCodeClient["permission"]["request"], "list"> }
-  session: Pick<OpenCodeClient["session"], "get">
+type Permission = OpenCodeClient["permission"]
+type DirectClient = {
+  session: { get(...args: Parameters<OpenCodeClient["session"]["get"]>): Promise<Pick<SessionInfo, "id" | "location">> }
+  permission: {
+    get(...args: Parameters<Permission["get"]>): Promise<unknown>
+    list(...args: Parameters<Permission["list"]>): Promise<unknown>
+    reply: Permission["reply"]
+  }
+}
+type InventoryClient = { permission: { request: Pick<Permission["request"], "list"> } }
+export type PermissionClient = DirectClient & InventoryClient
+
+/** Only the location inventory uses the verified self-client. The direct list
+ * stays opaque until readPendingInventory checks its array and item descriptors. */
+export function permissionClient(ctx: DirectClient, verified: InventoryClient): PermissionClient {
+  return {
+    session: ctx.session,
+    permission: {
+      get: async (input, options) => serverRequestJSON(await ctx.permission.get(input, options)),
+      list: (input, options) => ctx.permission.list(input, options),
+      reply: ctx.permission.reply,
+      request: verified.permission.request,
+    },
+  }
 }
 
 export interface HostPermissionTransportOptions {
@@ -65,10 +79,10 @@ export interface HostPermissionTransportOptions {
   verify?: (snapshot: HostRequestSnapshot, signal: AbortSignal) => Promise<boolean>
 }
 
-export function hostPermissionTransport(client: PermissionClient, at: HostScope, access: CompanionAccess, transportOptions: HostPermissionTransportOptions = {}): HostPermissionTransport {
+export function hostPermissionTransport(client: PermissionClient, at: HostScope, companion: Pick<CompanionAccess, "epoch">,
+  transportOptions: HostPermissionTransportOptions = {}): HostPermissionTransport {
   const scope = readHostScope(at)
   if (!scope) throw Error("Permission connection scope unavailable")
-  const companion = access
   type Reservation = { decision: NativeDecision; dispatched: boolean; acknowledged: boolean; uncertain?: boolean; resolution?: string; cleanup?: () => void }
   const reservations = new Map<string, Reservation>()
   // Keep original snapshots spent without strongly retaining successful IDs.
@@ -153,11 +167,6 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
       if (reservation.resolution === undefined || event.decision !== reservation.decision) reservation.resolution = event.decision
       prune(key, reservation)
     },
-    async listScope(signal) {
-      const values = await this.pendingScope(signal)
-      if (values.some(value => "unavailable" in value.request)) throw Error("Pending permission evidence unavailable")
-      return values as readonly HostRequestSnapshot[]
-    },
     async pendingScope(signal) {
       if (!currentEpoch(signal)) throw Error("Pending permission scope unavailable")
       const raw = await owned(signal, client.permission.request.list({ location: scope.location }, options(signal)))
@@ -169,15 +178,10 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     },
     async list(sessionID, signal) {
       if (!await session(sessionID, signal) || !currentEpoch(signal)) throw Error("Pending permission scope unavailable")
-      const raw = await owned(signal, client.permission.list({ sessionID }, options(signal)))
+      const raw = await owned(signal, client.permission.list({ sessionID }, { signal }))
       signal.throwIfAborted()
-      if (!Array.isArray(raw) || raw.length > 16384) throw Error("Pending permissions unavailable")
-      const requests: HostRequestSnapshot[] = [], ids = new Set<string>()
-      for (const value of raw) {
-        const projected = snapshotRequest(value, scope)
-        if (!projected || projected.request.sessionID !== sessionID || ids.has(projected.request.id)) throw Error("Pending permission identity unavailable")
-        ids.add(projected.request.id); requests.push(projected)
-      }
+      const requests = readPendingInventory(raw, scope, { sessionID })
+      if (!requests) throw Error("Pending permission identity unavailable")
       if (!currentEpoch(signal)) throw Error("Pending permission connection replaced")
       return requests
     },

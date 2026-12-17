@@ -1,16 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import type { OpenCodeClient } from "@opencode/client"
-import { hostPermissionTransport } from "../src/host-permissions.js"
-import { snapshotRequest } from "../src/host-request.js"
+import { hostPermissionTransport, permissionClient } from "../src/host-permissions.js"
+import { sameRequest, snapshotRequest } from "../src/host-request.js"
 import { ApprovalTransaction } from "../src/approval-transaction.js"
 import { withDeadline } from "../src/deadline.js"
 import { setImmediate as tick } from "node:timers/promises"
 import { getEventListeners } from "node:events"
 import { Controller, type ApprovalFact, type ReviewLifecycleFact } from "../src/controller.js"
-import type { HostRequest, HostRequestSnapshot } from "../src/host-types.js"
+import type { HostPendingSnapshot, HostRequest, HostRequestSnapshot } from "../src/host-types.js"
 import { monotonicTimers } from "./reviewer-clock.js"
-import { rpcTestAccess } from "./companion-rpc-access.js"
 
 const location = { directory: "/invocation", workspaceID: "workspace" }, scope = { location, epoch: "10000000-1000-4000-8000-100000000000" }
 const raw = (id = "request", sessionID = "session") => ({ id, sessionID, action: "shell", resources: ["python3 fixture.py"], save: ["python3 *"] })
@@ -22,29 +20,34 @@ function gate() {
   const promise = new Promise<void>(resolve => { release = resolve })
   return { promise, release }
 }
+function available(values: readonly HostPendingSnapshot[]) {
+  assert.ok(values.every((value): value is HostRequestSnapshot => !("unavailable" in value.request)))
+  return values
+}
 function fixture() {
   const request = raw(), child = raw("child-request", "child")
   const state = {
-    epoch: scope.epoch, directory: location.directory, request, calls: [] as unknown[], reject: false, reads: 0,
+    epoch: scope.epoch, directory: location.directory, request, calls: [] as unknown[], reject: false, reads: 0, inventories: 0,
     pending: new Map([request, child].map(item => [key(item.sessionID, item.id), item])),
     replyGate: undefined as Promise<void> | undefined, getGate: undefined as Promise<void> | undefined,
     onReply: undefined as (() => void) | undefined,
   }
-  const client = {
-    rpc: () => ({ handshake: async () => ({ protocol: 2, hostVersion: "2.0.26", epoch: state.epoch, location,
-      project: { id: "project", directory: "/project", canonical: "/canonical" } }) }),
+  const verified = { permission: { request: { list: async () => {
+    state.inventories++
+    return { location: { directory: state.directory }, data: [...state.pending.values()] }
+  } } } }
+  const ctx: Parameters<typeof permissionClient>[0] = {
     session: { get: async () => ({ id: "session", location: { directory: state.directory } }) },
     permission: {
-      request: { list: async () => ({ location: { directory: state.directory }, data: [...state.pending.values()] }) },
-      get: async ({ sessionID, requestID }: { sessionID: string; requestID: string }) => {
+      get: async ({ sessionID, requestID }) => {
         state.reads++
         if (state.getGate) await state.getGate
         const request = state.pending.get(key(sessionID, requestID))
         if (!request) throw Error("Permission not pending")
         return state.request.id === requestID && state.request.sessionID === sessionID ? state.request : request
       },
-      list: async ({ sessionID }: { sessionID: string }) => [...state.pending.values()].filter(item => item.sessionID === sessionID),
-      reply: async (input: { sessionID: string; requestID: string }, options: unknown) => {
+      list: async ({ sessionID }) => [...state.pending.values()].filter(item => item.sessionID === sessionID),
+      reply: async (input, options) => {
         state.calls.push({ input, options })
         state.onReply?.()
         if (state.replyGate) await state.replyGate
@@ -54,7 +57,7 @@ function fixture() {
     },
   }
   return {
-    state, transport: hostPermissionTransport(client as unknown as OpenCodeClient, scope, rpcTestAccess(client, scope, () => state.epoch)),
+    state, ctx, transport: hostPermissionTransport(permissionClient(ctx, verified), scope, state),
     add(request: ReturnType<typeof raw>) {
       state.request = request
       state.pending.set(key(request.sessionID, request.id), request)
@@ -63,14 +66,72 @@ function fixture() {
   }
 }
 
-test("permission transport retains exact ordered pending data and only submits once in invocation scope", async () => {
-  const f = fixture(), snapshot = snapshotRequest(raw(), scope)!
-  assert.deepEqual(await f.transport.list("session", signal()), [snapshot])
-  assert.equal((await f.transport.once(snapshot, signal(), () => true)).status, "submitted")
+test("permission transport verifies and submits once in invocation scope without reading unrelated queues", async () => {
+  const f = fixture(), snapshot = snapshotRequest(raw(), scope)!, parent = signal()
+  for (let i = 0; i < 500; i++) {
+    const other = { ...raw(`other-${i}`, `session-${i}`), metadata: { invalid: undefined } }
+    f.state.pending.set(key(other.sessionID, other.id), other)
+  }
+  assert.deepEqual(await f.transport.list("session", parent), [snapshot])
+  assert.equal((await f.transport.once(snapshot, parent, () => true)).status, "submitted")
   assert.equal((await f.transport.once(snapshot, signal(), () => true)).status, "unavailable")
-  assert.equal(f.state.calls.length, 1)
-  assert.deepEqual((f.state.calls[0] as any).input, { sessionID: "session", requestID: "request", decision: "once" })
-  assert.deepEqual((f.state.calls[0] as any).options.location, location)
+  assert.deepEqual(f.state.calls, [{ input: { sessionID: "session", requestID: "request", decision: "once" },
+    options: { location, signal: parent } }])
+  assert.equal(f.state.inventories, 0)
+})
+
+test("direct list and get omit only the four optional undefined fields and preserve wire identity", async () => {
+  const f = fixture(), parent = signal()
+  const { id, sessionID, action, resources } = raw()
+  const wire = { id, sessionID, action, resources }
+  const direct = { ...wire, save: undefined, source: undefined, metadata: undefined, message: undefined }
+  const expected = snapshotRequest(wire, scope)!
+  f.ctx.permission.list = async (input, options) => {
+    assert.deepEqual(input, { sessionID })
+    assert.deepEqual(options, { signal: parent })
+    return [direct]
+  }
+  f.ctx.permission.get = async () => direct
+  const [head] = available(await f.transport.list(sessionID, parent))
+  assert.ok(head && sameRequest(expected, head))
+  assert.ok(sameRequest(expected, (await f.transport.get(sessionID, id, parent))!))
+  assert.equal(f.state.inventories, 0)
+  for (const invalid of [{ ...direct, metadata: { required: undefined } }, { ...wire, unknown: undefined }]) {
+    f.ctx.permission.get = async () => invalid
+    assert.equal(await f.transport.get(sessionID, id, parent), undefined)
+    assert.equal((await f.transport.once(expected, parent, () => assert.fail("invalid request admitted"))).status, "unavailable")
+  }
+})
+
+test("direct verification retains unavailable siblings in native order without inspecting accessors", async () => {
+  const f = fixture()
+  let accessed = 0
+  const first = Object.defineProperty(raw("z"), "metadata", { enumerable: true, get() { accessed++; return {} } })
+  const last = { ...raw("a"), metadata: { required: undefined } }
+  f.ctx.permission.list = async () => [first, raw(), last]
+  const blocker = (id: string) => ({ scope, request: { id, sessionID: "session", unavailable: true } })
+  assert.deepEqual(await f.transport.list("session", signal()), [blocker("z"), snapshotRequest(raw(), scope), blocker("a")])
+  assert.equal(accessed, 0)
+  assert.equal(f.state.inventories, 0)
+})
+
+test("direct verification refuses duplicate, foreign, unowned and unreadable queue identities", async () => {
+  const f = fixture()
+  let accessed = 0
+  const accessor = { enumerable: true, get() { accessed++; return raw() } }
+  const proxy = new Proxy([raw()], { get(target, key) {
+    if (key !== "then") accessed++
+    return Reflect.get(target, key)
+  } })
+  for (const invalid of [proxy, Object.defineProperty([], "0", accessor), [Object.defineProperty(raw(), "id", accessor)],
+    new Array(1), new Array(16385), [raw(), { id: "request", sessionID: "session" }],
+    [raw(), raw("foreign", "child")], [raw(), { id: "foreign", sessionID: "child" }]]) {
+    f.ctx.permission.list = async () => invalid
+    await assert.rejects(f.transport.list("session", signal()), /identity unavailable/)
+  }
+  await assert.rejects(f.transport.list("child", signal()), /scope unavailable/)
+  assert.equal(accessed, 0)
+  assert.equal(f.state.inventories, 0)
 })
 
 for (const decision of ["once", "reject"] as const) test(`${decision} rechecks managed policy before admitting a reservation`, async () => {
@@ -93,10 +154,13 @@ for (const decision of ["once", "reject"] as const) test(`${decision} rechecks m
 
 test("location reconciliation retains root and descendant requests instead of mistaking one session for a complete snapshot", async () => {
   const f = fixture()
-  const all = await f.transport.listScope(signal())
+  const all = available(await f.transport.pendingScope(signal()))
   assert.deepEqual(all.map(item => [item.request.sessionID, item.request.id]), [["session", "request"], ["child", "child-request"]])
+  const invalid = { ...raw("child-request", "child"), message: undefined }
+  f.state.pending.set(key(invalid.sessionID, invalid.id), invalid)
+  assert.deepEqual((await f.transport.pendingScope(signal()))[1]?.request, { id: "child-request", sessionID: "child", unavailable: true })
   f.state.directory = "/other"
-  await assert.rejects(f.transport.listScope(signal()), /location unavailable/)
+  await assert.rejects(f.transport.pendingScope(signal()), /location unavailable/)
 })
 
 test("location inventory bounds each preview independently rather than rejecting their aggregate", async () => {
@@ -105,11 +169,11 @@ test("location inventory bounds each preview independently rather than rejecting
   for (const request of requests) {
     assert.ok(snapshotRequest(request, scope), "Individual native preview remains supported")
     f.state.pending.clear(); f.add(request)
-    assert.equal((await f.transport.listScope(signal())).length, 1)
+    assert.equal(available(await f.transport.pendingScope(signal())).length, 1)
   }
   f.state.pending.clear()
   for (const request of requests) f.add(request)
-  assert.equal((await f.transport.listScope(signal())).length, 2)
+  assert.equal(available(await f.transport.pendingScope(signal())).length, 2)
   assert.equal(f.state.calls.length, 0)
 })
 
@@ -354,7 +418,7 @@ for (const outcome of ["rejected acknowledgement", "acknowledgement timeout", "c
     }, () => {}, { candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
       reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
       nativeApproval: {
-        list: async signal => (await f.transport.listScope(signal)).map(value => value.request),
+        verify: async (signal, request) => available(await f.transport.list(request.sessionID, signal)).map(value => value.request),
         once: (request, signal, dispatch) => {
           preparations++
           return f.transport.once(snapshots.get(request.id)!, signal, dispatch)
@@ -363,7 +427,7 @@ for (const outcome of ["rejected acknowledgement", "acknowledgement timeout", "c
     })
     t.after(async () => { physical.release(); report.release(); await controller.dispose() })
     const refresh = async () => {
-      const requests = await f.transport.listScope(signal())
+      const requests = available(await f.transport.pendingScope(signal()))
       snapshots.clear(); for (const snapshot of requests) snapshots.set(snapshot.request.id, snapshot)
       controller.reconcile(requests.map(value => value.request), controller.revision)
       await tick()
@@ -411,13 +475,13 @@ test("controller + native transport: exact resolution after disappearance confir
     await report.promise; return safe
   }, () => {}, { candidate: () => true, sessionHead: session => session === request.sessionID ? request.id : undefined, approvalReady: () => true,
     reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, fastMode: true, stream: true },
-    nativeApproval: { list: async signal => (await f.transport.listScope(signal)).map(value => value.request),
+    nativeApproval: { verify: async (signal, request) => available(await f.transport.list(request.sessionID, signal)).map(value => value.request),
       once: (_request, signal, dispatch) => f.transport.once(snapshot, signal, dispatch) },
     onApproval: fact => { facts.push(fact) }, onLifecycle: fact => { lifecycle.push(fact) },
   })
   t.after(async () => { report.release(); await controller.dispose() })
   controller.asked(snapshot.request); await invoked.promise; await tick()
-  controller.reconcile((await f.transport.listScope(signal())).map(value => value.request), controller.revision)
+  controller.reconcile(available(await f.transport.pendingScope(signal())).map(value => value.request), controller.revision)
   assert.equal(controller.views[0]?.resolved, true)
   assert.equal(f.transport.retainedReservations, 1)
   const event = resolution(request)
@@ -432,11 +496,11 @@ test("controller + native transport: exact resolution after disappearance confir
 })
 
 test("steering reject sends one native reject with its message and confirms only on a reject resolution", async () => {
-  const f = fixture(), snapshot = snapshotRequest(raw(), scope)!
+  const f = fixture(), snapshot = snapshotRequest(raw(), scope)!, parent = signal()
   const message = "Rejected by opencode-reviewer: Too broad. Please narrow it."
-  assert.equal((await f.transport.reject(snapshot, signal(), () => true, message)).status, "submitted")
-  assert.deepEqual((f.state.calls[0] as any).input, { sessionID: "session", requestID: "request", decision: "reject", message })
-  assert.deepEqual((f.state.calls[0] as any).options.location, location)
+  assert.equal((await f.transport.reject(snapshot, parent, () => true, message)).status, "submitted")
+  assert.deepEqual(f.state.calls, [{ input: { sessionID: "session", requestID: "request", decision: "reject", message },
+    options: { location, signal: parent } }])
   assert.equal((await f.transport.reject(snapshot, signal(), () => true, message)).status, "unavailable", "never resent")
   assert.equal((await f.transport.once(snapshot, signal(), () => true)).status, "unavailable", "one reply per permission")
   assert.equal(f.state.calls.length, 1)
