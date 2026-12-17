@@ -186,6 +186,18 @@ captured invocation directory for other categories. Absolute paths and `~/` path
 verdict each allow up to two extra transport POSTs within their existing deadlines.
 Normal retrieval turns are not counted as retries.
 
+Per review, retrieval retains up to 32 MiB of successful tool results, measured
+as UTF-8 JSON. Each retrieval request body can be up to 32 MiB. Together they
+can total 128 MiB, including repeated messages, retries and forced `finish`.
+The trace has 2 MiB for up to 1,024 ordinary calls and 4,096 attachment entries,
+including skipped calls. After 32 failed attachment reads, no more files are
+attached. These fixed limits are independent of `maxEvidenceBytes` and `maxFiles`.
+
+When a limit prevents more work, retrieval stops and tells the verdict model
+why. A full trace can omit later calls. If time remains, the verdict uses the
+retained results from a valid selection, or retained successes in call order
+when there was no selection. The usual forwarding limits still apply.
+
 ### Automatic approval
 
 | Option | Type | Default | Accepted values and behavior |

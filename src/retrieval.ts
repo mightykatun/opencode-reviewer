@@ -12,6 +12,7 @@ import { leadingLines, lineCount } from "./truncate.js"
 import { sumUsage, usageAttempt, type PricingLookup, type Usage } from "./usage.js"
 import type { ReviewAttemptEvent } from "./types.js"
 import { retrievalArguments, type RetrievalToolName } from "./retrieval-arguments.js"
+import { RetrievalLimit, RetrievalRequests, RetrievalResults, retrievalLimits, type RetrievalLimits } from "./retrieval-limits.js"
 import { askContext, askContextTool, clarificationEnabled, clarificationQuestions, invalidQuestions, type ContextAsker } from "./clarification.js"
 
 /** One read-only operation executed by the scoped server companion. */
@@ -25,7 +26,7 @@ export class RetrievalCompletionError extends Error {
 }
 
 export type RetrievalEndReason = "finish" | "no-finish" | "retrieval-timeout" | "tools-rejected" | "provider-error"
-  | "transport-error" | "malformed-response"
+  | "transport-error" | "malformed-response" | "resource-limit"
 export type RetrievalSection = { status: "disabled" | "unavailable" } | {
   status: "completed"
   selection: "agent" | "all-in-order"
@@ -35,7 +36,7 @@ export type RetrievalSection = { status: "disabled" | "unavailable" } | {
   trace: JSONObject[]
   items: JSONObject[]
 }
-export interface RetrievalOutcome { section: RetrievalSection; limitations: string[]; posts: number; toolCalls: number; usage?: Usage }
+export interface RetrievalOutcome { section: RetrievalSection; limitations: string[]; posts: number; toolCalls: number; usage?: Usage; retainedBytes: number }
 
 export const maxCallsPerRound = 10
 
@@ -118,6 +119,8 @@ interface Dependencies {
   executor: RetrievalExecutor
   /** Offered only when clarificationEnabled holds for this review. */
   asker?: ContextAsker
+  /** Smaller ceilings for offline boundary tests. */
+  limits?: Partial<RetrievalLimits>
 }
 
 /** The retrieval stage: a tool-calling loop that chooses documents, then a
@@ -127,15 +130,15 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
   const base = evidence.kind === "shell" ? evidence.cwd : evidence.location.directory
   const cached = (text: string) => isOpenRouter(config.baseURL)
     ? [{ type: "text", text, cache_control: { type: "ephemeral" } }] : text
-  const messages: Record<string, unknown>[] = [
-    { role: "system", content: cached([prompts[evidence.kind].instructions, prompts.retrieval, RETRIEVAL_CONTRACT].join("\n\n")) },
-    { role: "user", content: cached(JSON.stringify({ ...evidence, relativePathBase: base })) },
-  ]
   const retries = new TransportRetries(), ownership = new TransportOwnership(transportOwnership(signal))
-  const results = new Map<string, JSONObject>(), trace: JSONObject[] = []
+  const limits = { ...retrievalLimits, ...deps.limits }
+  const retained = new RetrievalResults(limits), { results, trace } = retained
   const asker = deps.asker && clarificationEnabled(config, evidence) ? deps.asker : undefined
   const tools = asker ? clarifyingRetrievalTools : retrievalTools
-  let posts = 0, usage: Usage | undefined, rounds = 0, nextID = 1, toolCalls = 0, asked = false
+  const requests = new RetrievalRequests(limits, (messages, forced) => ({ model: config.model, messages, tools,
+    ...(forced ? { tool_choice: { type: "function", function: { name: "finish" } } } : {}),
+    max_tokens: config.maxOutputTokens, ...reasoningRequest(config), stream: false }))
+  let posts = 0, usage: Usage | undefined, rounds = 0, toolCalls = 0, asked = false
   let selection: Selection | undefined, endReason: RetrievalEndReason = "no-finish", stopDetail = ""
   let completionFailure: RetrievalCompletionError | undefined
   let key: string | undefined
@@ -147,12 +150,13 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
       throw error
     }))
 
-  const post = async (toolChoice: unknown, stage: AbortSignal) => {
-    const body = JSON.stringify({ model: config.model, messages, tools, ...(toolChoice ? { tool_choice: toolChoice } : {}),
-      max_tokens: config.maxOutputTokens, ...reasoningRequest(config), stream: false })
+  const post = async (stage: AbortSignal, forced = false) => {
+    const request = requests.prepare(forced)
     for (let attempt = 0; ; attempt++) {
       reviewStage(stage, "Retrieval response")
       if (attempt) deps.progress("retrieving")
+      stage.throwIfAborted()
+      request.charge()
       const accounting = usageAttempt(config.baseURL, config.model, deps.pricing, deps.onUsage), attemptID = randomUUID()
       const requestAbort = new AbortController()
       let failure: unknown, dispatched = false
@@ -164,7 +168,7 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
           try {
             pending = deps.fetcher(`${config.baseURL}/chat/completions`, { method: "POST", redirect: "error",
               signal: AbortSignal.any([stage, requestAbort.signal]),
-              headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, body })
+              headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, body: request.body })
           } finally {
             deps.observe({ type: "dispatched", review: deps.review, attempt: attemptID, retry: attempt ? "transport" : "initial" })
             if (attempt) { try { void Promise.resolve(deps.onRetry?.()).catch(() => {}) } catch {} }
@@ -201,6 +205,7 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
         }
       }
       stage.throwIfAborted()
+      if (transientFailure(failure)) request.check()
       if (failure instanceof RetrievalStop || !await retries.wait(failure, stage, () => deps.progress("retrieval-retrying"))) {
         if (failure instanceof RetrievalStop) throw failure
         throw new RetrievalStop("transport-error", failure instanceof Error ? failure.message : "Retrieval request failed")
@@ -210,7 +215,16 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
   }
 
   const answer = (call: ToolCall, result: JSONObject) => {
-    messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) })
+    requests.append({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) })
+  }
+  const beginInspection = (call: ToolCall, args: JSONValue) => {
+    retained.beforeRead()
+    return retained.record(rounds, call.name, args, { status: "error", reason: "inspection interrupted before completion" })
+  }
+  const completeInspection = (id: string, call: ToolCall, result: JSONObject) => {
+    retained.update(id, summary(result))
+    retained.retain(id, result)
+    answer(call, { id, ...result })
   }
   const finishArgs = (call: ToolCall): Finish | undefined => {
     try {
@@ -220,50 +234,65 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
         return { items: value.items, ...(typeof value.notes === "string" && value.notes ? { notes: value.notes } : {}) }
     } catch {}
   }
-  const record = (round: number, call: Pick<ToolCall, "name">, args: JSONValue, entry: Partial<JSONObject>) => {
-    trace.push({ id: `c${nextID++}`, round, tool: call.name, arguments: args, ...entry } as JSONObject)
-    return trace.at(-1)!.id as string
-  }
-  const finishSelection = async (finished: Finish, stage: AbortSignal) => {
-    // Bind references before allocating attachment IDs. A guessed future ID is
-    // not a reference to a result the retriever actually received.
-    const known = new Set(results.keys())
+  const finishSelection = async (finished: Finish, stage: AbortSignal, calls: ToolCall[], finish: ToolCall, forced = false) => {
+    // Bind all references against the inspection results before reading any
+    // attachments. A guessed future ID cannot select an attachment.
     const selected: Selection = { items: [], unknown: [], ...(finished.notes ? { notes: finished.notes } : {}) }
     selection = selected
     endReason = "finish"
-    const pending = finished.items.map(item => {
-      if (typeof item === "string") {
-        if (known.has(item)) selected.items.push(item)
-        else selected.unknown.push(item)
-        return item
+    let overflow: RetrievalLimit | undefined
+    const pending: (string | { id: string; args: Attachment })[] = []
+    // Even if trace space runs out, later references to inspected results
+    // still belong to this selection. Only traced attachments may run.
+    const record = (tool: string, args: JSONValue, fields: Partial<JSONObject>) => {
+      if (overflow) return
+      try { return retained.record(rounds, tool, args, fields) }
+      catch (error) {
+        if (!(error instanceof RetrievalLimit)) throw error
+        overflow = error
       }
-      const id = record(rounds, { name: "read" }, item,
-        { delivery: "reviewer", status: "not-executed", reason: "not executed: retrieval ended before attachment read" })
-      selected.items.push(id)
-      return { id, args: item, entry: trace.at(-1)! as Record<string, JSONValue> }
-    })
+    }
+    for (const [index, call] of calls.entries()) {
+      if (call === finish || (forced && index < maxCallsPerRound)) continue
+      record(call.name, call.arguments,
+        { status: "not-executed", reason: index >= maxCallsPerRound ? "not executed: per-round call limit" : "not executed: finish called" })
+    }
+    for (const item of finished.items) {
+      if (typeof item === "string") {
+        if (results.has(item)) { selected.items.push(item); pending.push(item) }
+        else selected.unknown.push(item)
+      } else {
+        const id = record("read", item,
+          { delivery: "reviewer", status: "not-executed", reason: "not executed: retrieval ended before attachment collection" })
+        if (id) { selected.items.push(id); pending.push({ id, args: item }) }
+      }
+    }
     const budget = forwarding(config, finished.notes), seen = new Set<string>()
+    let failed = 0
     for (const item of pending) {
       if (typeof item === "string") {
-        if (known.has(item) && !seen.has(item)) { budget.add(item, results.get(item)!); seen.add(item) }
+        if (!seen.has(item)) { budget.add(item, results.get(item)!); seen.add(item) }
         continue
       }
       reviewStage(stage, "Retrieval attachments")
       if (!budget.capacity) {
-        item.entry.reason = "not executed: attachment forwarding capacity exhausted"
+        retained.update(item.id, { reason: "not executed: attachment forwarding capacity exhausted" })
         continue
       }
+      if (failed >= limits.failedAttachments) throw new RetrievalLimit("failed attachment read count")
+      retained.beforeRead()
       const timeout = Math.min(3600000, remainingTime(stage))
       if (timeout <= 0) throw new DeadlineError("Retrieval")
-      item.entry.status = "error"
-      item.entry.reason = "attachment read interrupted before completion"
+      retained.update(item.id, { status: "error", reason: "attachment read interrupted before completion" })
       deps.observe({ type: "toolDispatched", review: deps.review, call: String(++toolCalls), tool: "read" })
       const result = await execute({ tool: "read", arguments: item.args }, timeout, stage)
       stage.throwIfAborted()
-      delete item.entry.reason
-      Object.assign(item.entry, summary(result))
-      if (result.status === "ok") { results.set(item.id, result); budget.add(item.id, result) }
+      retained.update(item.id, summary(result))
+      retained.retain(item.id, result)
+      if (result.status === "ok") budget.add(item.id, result)
+      else failed++
     }
+    if (overflow) throw overflow
   }
 
   try {
@@ -271,13 +300,13 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
       const finishTurn = async () => {
         deps.progress("retrieving")
         try {
-          const { calls } = await post({ type: "function", function: { name: "finish" } }, stage)
+          const { calls } = await post(stage, true)
           const finish = calls.slice(0, maxCallsPerRound).find(call => call.name === "finish")
-          for (const call of calls.slice(maxCallsPerRound)) record(rounds, call, call.arguments,
-            { status: "not-executed", reason: "not executed: per-round call limit" })
           const finished = finish && finishArgs(finish)
-          if (finished) await finishSelection(finished, stage)
-          else stopDetail = "The forced finish turn returned no valid finish call."
+          if (finish && finished) return await finishSelection(finished, stage, calls, finish, true)
+          for (const call of calls.slice(maxCallsPerRound)) retained.record(rounds, call.name, call.arguments,
+            { status: "not-executed", reason: "not executed: per-round call limit" })
+          stopDetail = "The forced finish turn returned no valid finish call."
         } catch (error) {
           if (!(error instanceof RetrievalStop)) throw error
           stopDetail = `The forced finish turn failed (${error.message}).`
@@ -285,36 +314,34 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
       }
       try { key = modelApiKey(config, deps.environment ?? process.env) }
       catch { throw new RetrievalStop("provider-error", "Retrieval API key environment variable is unset or empty") }
+      requests.append({ role: "system", content: cached([prompts[evidence.kind].instructions, prompts.retrieval, RETRIEVAL_CONTRACT].join("\n\n")) })
+      requests.append({ role: "user", content: cached(JSON.stringify({ ...evidence, relativePathBase: base })) })
       for (;;) {
         if (rounds >= config.maxRetrievalRounds) return finishTurn()
         deps.progress("retrieving")
-        const { message, calls } = await post(undefined, stage)
+        const { message, calls } = await post(stage)
         rounds++
         if (!calls.length) return finishTurn()
+        const finish = calls.slice(0, maxCallsPerRound).find(call => call.name === "finish")
+        const finished = finish && finishArgs(finish)
+        if (finish && finished) return finishSelection(finished, stage, calls, finish)
         // Echo provider continuation data unchanged: Gemini rejects a later turn
         // without its thought signatures. It is bounded by the response cap and
         // never reaches evidence, reports or history.
-        messages.push({ role: "assistant", content: typeof message.content === "string" ? message.content : null,
+        requests.append({ role: "assistant", content: typeof message.content === "string" ? message.content : null,
           ...Object.fromEntries(continuation.filter(key => message[key] != null).map(key => [key, message[key]])),
           tool_calls: calls.map(call => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments },
             ...(call.extra ? { extra_content: call.extra } : {}) })) })
-        const finish = calls.slice(0, maxCallsPerRound).find(call => call.name === "finish")
-        const finished = finish && finishArgs(finish)
-        if (finished) {
-          for (const [index, call] of calls.entries()) if (call !== finish) record(rounds, call, call.arguments,
-            { status: "not-executed", reason: index >= maxCallsPerRound ? "not executed: per-round call limit" : "not executed: finish called" })
-          return finishSelection(finished, stage)
-        }
         for (const [index, call] of calls.entries()) {
           let args: JSONValue = call.arguments
           try { args = JSON.parse(call.arguments) as JSONValue } catch {}
           if (index >= maxCallsPerRound) {
-            const id = record(rounds, call, args, { status: "not-executed", reason: "not executed: per-round call limit" })
+            const id = retained.record(rounds, call.name, args, { status: "not-executed", reason: "not executed: per-round call limit" })
             answer(call, { id, status: "error", reason: "not executed: per-round call limit" })
             continue
           }
           if (call === finish) {
-            const id = record(rounds, call, args, { status: "error", reason: invalidFinish })
+            const id = retained.record(rounds, call.name, args, { status: "error", reason: invalidFinish })
             answer(call, { id, status: "error", reason: invalidFinish })
             continue
           }
@@ -322,47 +349,46 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
             const questions = clarificationQuestions(args)
             if (!questions || asked) {
               const [status, reason] = questions ? ["not-executed", `not executed: ${askContextTool} is allowed once per review`] : ["error", invalidQuestions]
-              const id = record(rounds, call, args, { status, reason })
+              const id = retained.record(rounds, call.name, args, { status, reason })
               answer(call, { id, tool: call.name, status: "error", reason })
               continue
             }
-            asked = true
             stage.throwIfAborted()
+            const id = beginInspection(call, args)
+            asked = true
             deps.observe({ type: "toolDispatched", review: deps.review, call: String(++toolCalls), tool: "ask_context" })
             deps.progress("asking")
             const result = await ownership.track(askContext(asker, prompts.clarification, evidence, questions, config.maxEvidenceBytes, stage))
             stage.throwIfAborted()
             deps.progress("retrieving")
-            const id = record(rounds, call, args, summary(result))
-            if (result.status === "ok") results.set(id, result)
-            answer(call, { id, ...result })
+            completeInspection(id, call, result)
             continue
           }
           const validated = retrievalArguments(call.name, args)
           if (!validated.ok) {
             const reason = validated.reason
-            const id = record(rounds, call, args, { status: "error", reason })
+            const id = retained.record(rounds, call.name, args, { status: "error", reason })
             answer(call, { id, tool: call.name, status: "error", reason })
             continue
           }
           const timeout = Math.min(3600000, remainingTime(stage))
           if (timeout <= 0) throw new DeadlineError("Retrieval")
           stage.throwIfAborted()
+          const id = beginInspection(call, args)
           deps.observe({ type: "toolDispatched", review: deps.review, call: String(++toolCalls), tool: call.name as RetrievalToolName })
           const requested = validated.args
           const inspection = { ...requested, limit: requested.limit === undefined ? (call.name === "read" ? 100 : 50) : requested.limit }
           const result = await execute({ tool: call.name as RetrievalToolName, arguments: inspection }, timeout, stage)
           stage.throwIfAborted()
-          const id = record(rounds, call, args, summary(result))
-          if (result.status === "ok") results.set(id, result)
-          answer(call, { id, ...result })
+          completeInspection(id, call, result)
         }
       }
     }, "Retrieval")
   } catch (error) {
     // The review's own deadline or cancellation ends the whole review.
     if (signal.aborted || remainingTime(signal) <= 0) throw error
-    if (error instanceof RetrievalStop) { endReason = error.reason; stopDetail = `${error.message}.` }
+    if (error instanceof RetrievalLimit) { endReason = "resource-limit"; stopDetail = `${error.message}.` }
+    else if (error instanceof RetrievalStop) { endReason = error.reason; stopDetail = `${error.message}.` }
     else if (error instanceof DeadlineError) { endReason = "retrieval-timeout"; stopDetail = "The retrieval time budget (retrievalTimeoutMs) expired." }
     else throw error
   }
@@ -371,12 +397,14 @@ export async function retrieveDocuments(evidence: HostReviewEvidence, config: Co
   if (completionFailure) throw completionFailure
   const forwarded = forward(trace, results, selection, config)
   const limitations = [...forwarded.limitations]
-  if (!selection) limitations.unshift(`Retrieval ended without a valid finish selection (${endReason}). ${stopDetail} All successful results were forwarded in call order within the forwarding budget.`.replace("  ", " "))
-  else if (endReason !== "finish") limitations.unshift(`Retrieval ended after a valid finish selection (${endReason}). ${stopDetail} Completed selected results were retained within the forwarding budget.`)
-  if (trace.some(entry => entry.delivery === "reviewer" && entry.status !== "ok"))
-    limitations.push("Some selected attachments failed or were not read. The retrieval trace states which reads failed, were interrupted or were not executed.")
-  return { posts, toolCalls, usage, limitations, section: { status: "completed", selection: selection ? "agent" : "all-in-order", endReason, base,
-    ...(forwarded.notes ? { notes: forwarded.notes } : {}), trace, items: forwarded.items } }
+  if (!selection) limitations.unshift(`Retrieval ended without a valid finish selection (${endReason}). ${stopDetail} Retained successful results were forwarded in call order within the forwarding budget.`.replace("  ", " "))
+  else if (endReason !== "finish") limitations.unshift(`Retrieval ended after a valid finish selection (${endReason}). ${stopDetail} Retained results from that selection were forwarded within the forwarding budget.`)
+  const entries = [...trace.values()]
+  if (entries.some(entry => entry.delivery === "reviewer" && entry.status !== "ok"))
+    limitations.push("Some selected attachments failed or were not read.")
+  return { posts, toolCalls, usage, retainedBytes: retained.retainedBytes, limitations,
+    section: { status: "completed", selection: selection ? "agent" : "all-in-order", endReason, base,
+      ...(forwarded.notes ? { notes: forwarded.notes } : {}), trace: entries, items: forwarded.items } }
 }
 
 /** Trace metadata for one executed call, without content or echoed questions,
@@ -392,13 +420,13 @@ function summary(result: JSONObject): Partial<JSONObject> {
 
 /** Forward selected (or all) successful results within maxFiles read items and
  * maxEvidenceBytes of content, truncating to exact leading lines or entries. */
-function forward(trace: JSONObject[], results: Map<string, JSONObject>, selection: Selection | undefined,
+function forward(trace: Map<string, Record<string, JSONValue>>, results: Map<string, JSONObject>, selection: Selection | undefined,
   config: Pick<Config, "maxFiles" | "maxEvidenceBytes">) {
   const mark = (id: string, forwarded: string, reason?: string) => {
-    const entry = trace.find(item => item.id === id) as Record<string, JSONValue> | undefined
+    const entry = trace.get(id)
     if (entry) { entry.forwarded = forwarded; if (reason) entry.omittedReason = reason }
   }
-  for (const entry of trace) if (entry.status === "ok") (entry as Record<string, JSONValue>).forwarded = "not-selected"
+  for (const id of results.keys()) mark(id, "not-selected")
   const output = forwarding(config, selection?.notes, mark)
   const order = selection ? [...new Set(selection.items)] : [...results.keys()]
   for (const id of order) {
