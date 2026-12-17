@@ -1,7 +1,7 @@
 import { add, empty, validate } from "./lifetime.js"
 import type { LifetimeTotals } from "./lifetime.js"
 import { count, decodeEvent, entryID, HISTORY_DESCRIPTION_BYTES, HISTORY_RECORD_BYTES as bytes, HISTORY_TEXT_BYTES, HistoryInvalid, opaque, reviewID, rootID, sessionID, validatePayload, validateQuery, validateReview } from "./history-records.js"
-import { browsingSchema, HistoryBrowsing } from "./history-browsing.js"
+import { browsingSchema, HistoryBrowsing, type BrowsingIndex } from "./history-browsing.js"
 import { historyDelta, permissionStatistic, permissionStatisticsSchema, replacePermissionStatistic, validatePermissionStatistic } from "./history-statistics.js"
 import { cleanupHistory, privacySchema } from "./history-privacy.js"
 import type { HistoryCleanup } from "./history-privacy.js"
@@ -33,6 +33,34 @@ export type HistoryResult = HistorySelection | HistoryTotals | HistoryConversati
 
 /** Ledger key of the lifetime automatic-rejection count. Conversation keys are 64-hex root IDs. */
 const AUTO_REJECTION_LIFETIME = "lifetime"
+
+type ReviewKeys = { root: string; session: string; review: string; entry: string }
+type Resolution = HistoryOutcome | "conflict"
+type BrowseQuery = Extract<HistoryQuery, { type: "history" }>
+const visibleHistory = "root=? AND outcome IS NOT NULL"
+
+/** A cancellation supplies no new decision. Opposing native decisions remain in conflict. */
+function mergeResolution(prior: Resolution | undefined, next: HistoryOutcome): Resolution {
+  if (!prior || prior === "cancelled") return next
+  if (next === "cancelled") return prior
+  if (prior === "conflict" || (prior === "rejected") !== (next === "rejected")) return "conflict"
+  if (prior === "auto" || next === "auto") return "auto"
+  if (prior === "manual" || next === "manual") return "manual"
+  return next
+}
+
+function savedOutcome(resolution: Resolution, approval: "auto" | "manual" | undefined, uncertain: boolean): HistoryOutcome | null {
+  if (resolution === "conflict" || (resolution === "rejected" && approval)) return null
+  if (approval) return approval
+  return resolution === "cancelled" && uncertain ? null : resolution
+}
+
+/** If the selected entry disappeared, resume at its nearest newer neighbor first. */
+function navigate(q: BrowseQuery, selected: Row | undefined, adjacent: (row: Row, newer: boolean) => Row | undefined) {
+  if (selected && q.direction) return adjacent(selected, q.direction === "newer") ?? selected
+  if (!selected && q.order) return adjacent(q.order, true) ?? adjacent(q.order, false)
+  return selected
+}
 
 const schema = `
 CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, revision INTEGER NOT NULL, totals TEXT NOT NULL);
@@ -164,8 +192,9 @@ export class HistorySQL {
       entry, root, next, at)
   }
   private event(e: Exclude<HistoryEvent, { type: "sessionDeleted" }>) {
-    const c = e.context, root = rootID(c), session = sessionID(c)
-    const context = e.context, review = reviewID(context), entry = entryID(context)
+    const context = e.context
+    const keys = { root: rootID(context), session: sessionID(context), review: reviewID(context), entry: entryID(context) }
+    const { root, session, review, entry } = keys
     if (!this.get("SELECT id FROM conversation_totals WHERE id=?", root)) {
       this.conversation(root)
       this.run("INSERT INTO conversation_totals VALUES (?,?)", root, JSON.stringify(empty()))
@@ -183,85 +212,88 @@ export class HistorySQL {
     if (pendingOwner && (pendingOwner.root !== root || pendingOwner.session !== session)) throw new HistoryInvalid("Conflicting permission ownership")
     this.run("INSERT OR IGNORE INTO reviews (id,entry,root,session,context,reviewer_version,opencode_version) VALUES (?,?,?,?,?,?,?)",
       review, entry, root, session, JSON.stringify(context), e.versions?.reviewer ?? null, e.versions?.opencode ?? null)
-    const delta = historyDelta(e)
     if (e.type === "attemptDispatched" || e.type === "attemptFinalized") {
       const attempt = opaque(review, e.attempt)
       this.run("INSERT OR IGNORE INTO attempts VALUES (?,?,NULL,NULL)", attempt, review)
       if (e.type === "attemptDispatched") this.run("UPDATE attempts SET dispatched=COALESCE(dispatched,?) WHERE id=?", JSON.stringify({ at: e.at, retry: e.retry }), attempt)
       else this.run("UPDATE attempts SET finalized=COALESCE(finalized,?) WHERE id=?", JSON.stringify({ at: e.at, usage: e.usage, reportedModel: e.reportedModel }), attempt)
-      this.contribute(opaque(e.type, attempt), delta, root)
+      this.contribute(opaque(e.type, attempt), historyDelta(e), root)
     } else if (e.type === "toolDispatched") {
       const call = opaque(review, e.call)
       this.run("INSERT OR IGNORE INTO retrieval_calls VALUES (?,?,?,?)", call, review, e.at, e.tool ?? null)
-      this.contribute(opaque(e.type, call), delta, root)
-    } else if (e.type === "rejectionConfirmed") {
-      this.run("INSERT OR IGNORE INTO auto_rejections VALUES (?,?,?,?,?,?)", entry, root, session, review, e.steering, e.at)
-      this.countOutcome(entry, root, "rejected", e.at)
-      this.revision(root)
-      // Multiple writers may confirm the same native resolution.
-      const key = opaque(e.type, entry)
-      if (!this.get("SELECT id FROM contributions WHERE id=?", key)) {
-        this.run("INSERT INTO contributions VALUES (?)", key)
-        for (const id of [AUTO_REJECTION_LIFETIME, root])
-          this.run("INSERT INTO auto_rejection_totals VALUES (?,1) ON CONFLICT(id) DO UPDATE SET count=count+1", id)
-        this.run("UPDATE meta SET revision=revision+1 WHERE id=1")
-      }
+      this.contribute(opaque(e.type, call), historyDelta(e), root)
     } else if (e.type === "reviewAccepted") {
       this.run("UPDATE reviews SET accepted=COALESCE(accepted,?) WHERE id=?", JSON.stringify(e.accepted), review)
-      this.contribute(opaque(e.type, review), delta, root)
-    } else if (e.type === "approvalConfirmed" || e.type === "approvalDispatched" || e.type === "approvalSettled") {
-      const id = opaque(entry, e.approval)
-      const old = this.get("SELECT * FROM approvals WHERE id=?", id)
-      if (old && (old.review !== review || ("automatic" in e && old.automatic !== -1 && old.automatic !== Number(e.automatic))))
-        throw new HistoryInvalid("Conflicting approval identity")
-      const state = e.type === "approvalConfirmed" ? "confirmed" : e.type === "approvalSettled" ? e.result : "pending"
-      // A late dispatch cannot undo a settlement/confirmation from another client.
-      if (!old || (old.state !== "confirmed" && e.type !== "approvalDispatched")) {
-        this.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,automatic=excluded.automatic,at=excluded.at",
-          id, entry, root, session, review, state, "automatic" in e ? Number(e.automatic) : old?.automatic ?? -1, e.at)
-      } else if (old.automatic === -1 && "automatic" in e)
-        this.run("UPDATE approvals SET automatic=? WHERE id=?", Number(e.automatic), id)
-      this.countOutcome(entry, root, this.outcome(entry), e.at); this.revision(root)
-      if (e.type === "approvalConfirmed" && e.automatic) {
-        this.contribute(opaque("approvalConfirmed", entry), delta, root)
-      }
+      this.contribute(opaque(e.type, review), historyDelta(e), root)
+    } else if (e.type === "rejectionConfirmed") {
+      this.recordRejection(e, keys)
     } else if (e.type === "permissionResolved" || e.type === "permissionOutcome") {
-      const old = this.get("SELECT id,root,session,review,completed,resolution FROM history WHERE entry=?", entry)
-      if (old && (old.root !== root || old.session !== session || old.review !== old.id)) throw new HistoryInvalid("Conflicting saved report identity")
-      if (e.type === "permissionOutcome" && !old) return
-      const prior = old?.resolution
-      const resolution = !prior || prior === "cancelled" ? e.outcome : e.outcome === "cancelled" ? prior
-        : prior === "conflict" || ((prior === "rejected") !== (e.outcome === "rejected")) ? "conflict"
-        : prior === "auto" || e.outcome === "auto" ? "auto"
-        : prior === "manual" || e.outcome === "manual" ? "manual" : e.outcome
-      if (e.type === "permissionResolved" && !existing?.superseded && (!old || old.id === review || e.payload.completedAt >= old.completed)) {
-        const id = review
-        if (old && old.id !== id) {
-          this.run("DELETE FROM history WHERE id=?", old.id)
-          this.run("UPDATE reviews SET reason=NULL,superseded=1 WHERE id=?", old.review)
-        }
-        if (e.reason) this.run("UPDATE reviews SET reason=COALESCE(reason,?) WHERE id=?", e.reason, review)
-        this.run(`INSERT INTO history VALUES (?,?,?,?,?,?,NULL,?,NULL,?,?) ON CONFLICT(id) DO UPDATE SET
-          completed=excluded.completed,resolution=excluded.resolution,resolvedAt=excluded.resolvedAt
-          WHERE completed IS NOT excluded.completed OR resolution IS NOT excluded.resolution OR resolvedAt IS NOT excluded.resolvedAt`,
-          id, root, session, e.payload.completedAt, context.review, review, resolution, e.at, entry)
-        // An identical body needs no privacy checkpoint for replaced text.
-        this.run("INSERT INTO payloads VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE body IS NOT excluded.body", id, JSON.stringify(e.payload))
-      }
-      this.run("UPDATE history SET resolution=? WHERE entry=? AND resolution IS NOT ?", resolution, entry, resolution)
-      this.countOutcome(entry, root, this.outcome(entry), e.at); this.revision(root)
+      this.recordResolution(e, keys, !!existing?.superseded)
+    } else {
+      this.recordApproval(e, keys)
     }
+  }
+  private recordRejection(e: Extract<HistoryEvent, { type: "rejectionConfirmed" }>, { root, session, review, entry }: ReviewKeys) {
+    this.run("INSERT OR IGNORE INTO auto_rejections VALUES (?,?,?,?,?,?)", entry, root, session, review, e.steering, e.at)
+    this.countOutcome(entry, root, "rejected", e.at)
+    this.revision(root)
+    // Multiple writers may confirm the same native resolution.
+    const key = opaque(e.type, entry)
+    if (this.get("SELECT id FROM contributions WHERE id=?", key)) return
+    this.run("INSERT INTO contributions VALUES (?)", key)
+    for (const id of [AUTO_REJECTION_LIFETIME, root])
+      this.run("INSERT INTO auto_rejection_totals VALUES (?,1) ON CONFLICT(id) DO UPDATE SET count=count+1", id)
+    this.run("UPDATE meta SET revision=revision+1 WHERE id=1")
+  }
+  private recordApproval(e: Extract<HistoryEvent, { type: "approvalConfirmed" | "approvalDispatched" | "approvalSettled" }>,
+    { root, session, review, entry }: ReviewKeys) {
+    const id = opaque(entry, e.approval)
+    const old = this.get("SELECT * FROM approvals WHERE id=?", id)
+    if (old && (old.review !== review || ("automatic" in e && old.automatic !== -1 && old.automatic !== Number(e.automatic))))
+      throw new HistoryInvalid("Conflicting approval identity")
+    const state = e.type === "approvalConfirmed" ? "confirmed" : e.type === "approvalSettled" ? e.result : "pending"
+    // A late dispatch cannot undo a settlement/confirmation from another client.
+    if (!old || (old.state !== "confirmed" && e.type !== "approvalDispatched")) {
+      this.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,automatic=excluded.automatic,at=excluded.at",
+        id, entry, root, session, review, state, "automatic" in e ? Number(e.automatic) : old?.automatic ?? -1, e.at)
+    } else if (old.automatic === -1 && "automatic" in e)
+      this.run("UPDATE approvals SET automatic=? WHERE id=?", Number(e.automatic), id)
+    this.countOutcome(entry, root, this.outcome(entry), e.at)
+    this.revision(root)
+    if (e.type === "approvalConfirmed" && e.automatic) this.contribute(opaque(e.type, entry), historyDelta(e), root)
+  }
+  private recordResolution(e: Extract<HistoryEvent, { type: "permissionResolved" | "permissionOutcome" }>,
+    { root, session, review, entry }: ReviewKeys, superseded: boolean) {
+    const old = this.get("SELECT id,root,session,review,completed,resolution FROM history WHERE entry=?", entry)
+    if (old && (old.root !== root || old.session !== session || old.review !== old.id)) throw new HistoryInvalid("Conflicting saved report identity")
+    if (e.type === "permissionOutcome" && !old) return
+    const resolution = mergeResolution(old?.resolution, e.outcome)
+    if (e.type === "permissionResolved" && !superseded && (!old || old.id === review || e.payload.completedAt >= old.completed)) {
+      if (old && old.id !== review) {
+        this.run("DELETE FROM history WHERE id=?", old.id)
+        this.run("UPDATE reviews SET reason=NULL,superseded=1 WHERE id=?", old.review)
+      }
+      if (e.reason) this.run("UPDATE reviews SET reason=COALESCE(reason,?) WHERE id=?", e.reason, review)
+      this.run(`INSERT INTO history VALUES (?,?,?,?,?,?,NULL,?,NULL,?,?) ON CONFLICT(id) DO UPDATE SET
+        completed=excluded.completed,resolution=excluded.resolution,resolvedAt=excluded.resolvedAt
+        WHERE completed IS NOT excluded.completed OR resolution IS NOT excluded.resolution OR resolvedAt IS NOT excluded.resolvedAt`,
+        review, root, session, e.payload.completedAt, e.context.review, review, resolution, e.at, entry)
+      // An identical body needs no privacy checkpoint for replaced text.
+      this.run("INSERT INTO payloads VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE body IS NOT excluded.body", review, JSON.stringify(e.payload))
+    }
+    this.run("UPDATE history SET resolution=? WHERE entry=? AND resolution IS NOT ?", resolution, entry, resolution)
+    this.countOutcome(entry, root, this.outcome(entry), e.at)
+    this.revision(root)
   }
   private outcome(entry: string): HistoryOutcome | undefined {
     const row = this.get("SELECT resolution FROM history WHERE entry=?", entry)
     const auto = this.get("SELECT review FROM approvals WHERE entry=? AND state='confirmed' AND automatic=1 ORDER BY id LIMIT 1", entry)
     const manual = this.get("SELECT review FROM approvals WHERE entry=? AND state='confirmed' AND automatic=0 ORDER BY id LIMIT 1", entry)
-    if (!row) return auto ? "auto" : manual ? "manual" : undefined
+    const approval = auto ? "auto" : manual ? "manual" : undefined
+    if (!row) return approval
     const uncertain = this.get("SELECT id FROM approvals WHERE entry=? AND state IN ('pending','uncertain') LIMIT 1", entry)
-    const outcome = row.resolution === "conflict" || (row.resolution === "rejected" && (auto || manual)) ? null
-      : row.resolution === "rejected" ? "rejected" : auto ? "auto" : manual ? "manual"
-      : row.resolution === "cancelled" && uncertain ? null : row.resolution
-    const resolution = row.resolution === "approved" ? auto ? "auto" : manual ? "manual" : row.resolution : row.resolution
+    const outcome = savedOutcome(row.resolution, approval, !!uncertain)
+    const resolution = row.resolution === "approved" && approval ? approval : row.resolution
     const approving = auto?.review ?? manual?.review ?? null
     this.run(`UPDATE history SET outcome=?,approving=?,resolution=? WHERE entry=?
       AND (outcome IS NOT ? OR approving IS NOT ? OR resolution IS NOT ?)`, outcome, approving, resolution, entry, outcome, approving, resolution)
@@ -283,98 +315,101 @@ export class HistorySQL {
         const conversation = this.conversation(rootID(q))
         return { revision, ...conversation, totals: this.withAutoRejected(conversation.totals, rootID(q)) }
       }
-      if (q.type === "resolution") {
-        const entry = opaque(q.permission), root = rootID(q), session = sessionID(q)
-        const invalid = this.get(`SELECT 1 AS invalid FROM approvals WHERE entry=? AND
-          (root!=? OR session!=? OR state NOT IN ('pending','confirmed','uncertain','not-sent') OR automatic NOT IN (-1,0,1)
-          OR (state='confirmed' AND automatic=-1)) LIMIT 1`, entry, root, session)
-        const invalidReview = this.get("SELECT 1 AS invalid FROM reviews WHERE entry=? AND (root!=? OR session!=?) LIMIT 1", entry, root, session)
-        const rejection = this.get(`SELECT a.root,a.session,r.entry AS reviewEntry,r.root AS reviewRoot,r.session AS reviewSession
-          FROM auto_rejections a LEFT JOIN reviews r ON r.id=a.review WHERE a.entry=?`, entry)
-        const history = this.get(`SELECT CASE WHEN length(root)=64 THEN root END AS root,
-          CASE WHEN length(session)=64 THEN session END AS session,
-          CASE WHEN length(CAST(resolution AS BLOB))<=16 THEN resolution END AS resolution FROM history WHERE entry=?`, entry)
-        if (invalid || invalidReview || (rejection && (rejection.root !== root || rejection.session !== session
-          || rejection.reviewEntry !== entry || rejection.reviewRoot !== root || rejection.reviewSession !== session))
-          || (history && (history.root !== root || history.session !== session
-          || !["auto", "manual", "approved", "rejected", "cancelled", "conflict"].includes(history.resolution)))) throw new HistoryInvalid("Invalid resolution ownership")
-        const auto = !!this.get("SELECT id FROM approvals WHERE entry=? AND state='confirmed' AND automatic=1 LIMIT 1", entry)
-        const manual = !!this.get("SELECT id FROM approvals WHERE entry=? AND state='confirmed' AND automatic=0 LIMIT 1", entry)
-        const uncertain = !!this.get("SELECT id FROM approvals WHERE entry=? AND state IN ('pending','uncertain') LIMIT 1", entry)
-        const rejected = !!rejection || history?.resolution === "rejected"
-        const conflict = history?.resolution === "conflict" || (rejected && (auto || manual
-          || ["auto", "manual", "approved"].includes(history?.resolution)))
-        const outcome = conflict ? undefined : rejected ? "rejected" : auto ? "auto" : manual ? "manual"
-          : ["auto", "manual", "approved", "rejected"].includes(history?.resolution) ? history!.resolution : undefined
-        return { outcome, uncertain, conflict, deleted: false }
-      }
-      const root = rootID(q), revision = this.get("SELECT revision FROM roots WHERE id=?", root)?.revision ?? 0
-      const base = "root=? AND outcome IS NOT NULL"
-      const generation = this.get("SELECT generation FROM history_generations WHERE id=?", root)?.generation ?? 0
-      if (!count(generation) || !count(revision)) throw new HistoryInvalid("Invalid history index")
-      let index = this.browsing.get(root, generation)
-      if (!index) {
-        // Validate once per structural generation, never caching selected text.
-        const invalid = this.get(`SELECT id FROM history WHERE root=? AND
-          (typeof(completed)!='integer' OR completed<0 OR completed>8640000000000000 OR length(id)!=64 OR length(session)!=64 OR length(entry)!=64
-          OR length(review)!=64
-          OR typeof(tie)!='text' OR length(tie)=0 OR length(CAST(tie AS BLOB))>${HISTORY_TEXT_BYTES}
-          OR length(CAST(resolution AS BLOB))>16 OR length(approving)>64
-          OR outcome NOT IN ('auto','manual','approved','rejected','cancelled')) LIMIT 1`, root)
-        const invalidOwner = this.get(`SELECT h.id FROM history h LEFT JOIN reviews r ON r.id=h.review
-          LEFT JOIN sessions s ON s.id=h.session WHERE h.root=? AND
-          (r.id IS NULL OR r.entry!=h.entry OR r.root!=h.root OR r.session!=h.session OR s.id IS NULL OR s.root!=h.root) LIMIT 1`, root)
-        if (invalid || invalidOwner) throw new HistoryInvalid("Invalid history index")
-        const total = this.get(`SELECT count(*) AS n FROM history WHERE ${base}`, root)!.n
-        if (!count(total)) throw new HistoryInvalid("History count overflow")
-        index = this.browsing.save(root, generation, total)
-      }
-      const total = index.total
-      const byID = (id: string | null) => id === null ? undefined : this.get(`SELECT * FROM history WHERE ${base} AND id=?`, root, id)
-      const seek = (row?: Row, newer = false) => {
-        const order = newer ? "ASC" : "DESC"
-        return this.get(`SELECT * FROM history WHERE ${base}
-          ${row ? `AND (completed,tie,id) ${newer ? ">" : "<"} (?,?,?)` : ""}
-          ORDER BY completed ${order},tie ${order},id ${order} LIMIT 1`, root, ...(row ? [row.completed, row.tie, row.id] : []))
-      }
-      let selected: Row | undefined
-      if (q.permission) selected = this.get(`SELECT * FROM history WHERE ${base} AND entry=? AND session=?
-        ORDER BY completed DESC,tie DESC,id DESC LIMIT 1`, root, opaque(q.permission.permission), sessionID({ ...q, session: q.permission.session }))
-      else if (q.entry) selected = byID(q.entry)
-      else if (index.latest !== undefined) selected = byID(index.latest)
-      else { selected = seek(); index.latest = selected?.id ?? null }
-      const adjacent = (row: Row, newer: boolean) => {
-        const key = opaque(String(row.completed), row.tie, row.id, String(newer))
-        if (index.neighbors.has(key)) return byID(index.neighbors.get(key)!)
-        const candidate = seek(row, newer)
-        this.browsing.neighbor(index, key, candidate?.id ?? null)
-        return candidate
-      }
-      if (selected && q.direction) selected = adjacent(selected, q.direction === "newer") ?? selected
-      if (!selected && q.order) selected = adjacent(q.order, true) ?? adjacent(q.order, false)
-      if (!selected) return { revision, total, rank: 0 }
-      const s = selected
-      if (s.id !== s.review || s.review !== opaque(s.tie)) throw new HistoryInvalid("Invalid history ownership")
-      const rank = index.ranks.get(s.id) ?? this.get(`SELECT count(*) AS n FROM history WHERE ${base} AND (completed,tie,id)<=(?,?,?)`, root, s.completed, s.tie, s.id)!.n
-      if (!count(rank) || rank < 1 || rank > total) throw new HistoryInvalid("Invalid history rank")
-      this.browsing.rank(index, s.id, rank)
-      const result: HistorySelection = { revision, total, rank, entry: s.id, order: { completed: s.completed, tie: s.tie, id: s.id }, older: adjacent(s, false)?.id, newer: adjacent(s, true)?.id }
-      const contextRow = this.get(`SELECT CASE WHEN length(CAST(context AS BLOB))<=${bytes.context} THEN context END AS context FROM reviews WHERE id=? AND root=? AND session=?`, s.review, root, s.session)
-      if (typeof contextRow?.context !== "string") throw new HistoryInvalid("Invalid history ownership")
-      const context: HistoryReview = JSON.parse(contextRow.context); validateReview(context)
-      if (rootID(context) !== root || sessionID(context) !== s.session
-        || entryID(context) !== s.entry
-        || reviewID(context) !== s.review) throw new HistoryInvalid("Invalid history ownership")
-      result.session = context.session
-      try {
-        const body = this.get(`SELECT CASE WHEN length(CAST(body AS BLOB))<=${bytes.payload} THEN body END AS body FROM payloads WHERE id=?`, s.id)?.body
-        if (typeof body !== "string" || Buffer.byteLength(body) > bytes.payload) throw new Error()
-        const payload = validatePayload(JSON.parse(body))
-        if (payload.completedAt !== s.completed) throw new Error()
-        result.record = { context, payload, outcome: s.outcome, approvingReview: s.approving ?? undefined, ...this.steeringDetails(s.review, s.entry) }
-      } catch { result.unreadable = true }
-      return result
+      return q.type === "resolution" ? this.readResolution(q) : this.browse(q)
     }, false)
+  }
+  private readResolution(q: Extract<HistoryQuery, { type: "resolution" }>): HistoryResolution {
+    const entry = opaque(q.permission), root = rootID(q), session = sessionID(q)
+    const invalid = this.get(`SELECT 1 AS invalid FROM approvals WHERE entry=? AND
+      (root!=? OR session!=? OR state NOT IN ('pending','confirmed','uncertain','not-sent') OR automatic NOT IN (-1,0,1)
+      OR (state='confirmed' AND automatic=-1)) LIMIT 1`, entry, root, session)
+    const invalidReview = this.get("SELECT 1 AS invalid FROM reviews WHERE entry=? AND (root!=? OR session!=?) LIMIT 1", entry, root, session)
+    const rejection = this.get(`SELECT a.root,a.session,r.entry AS reviewEntry,r.root AS reviewRoot,r.session AS reviewSession
+      FROM auto_rejections a LEFT JOIN reviews r ON r.id=a.review WHERE a.entry=?`, entry)
+    const history = this.get(`SELECT CASE WHEN length(root)=64 THEN root END AS root,
+      CASE WHEN length(session)=64 THEN session END AS session,
+      CASE WHEN length(CAST(resolution AS BLOB))<=16 THEN resolution END AS resolution FROM history WHERE entry=?`, entry)
+    if (invalid || invalidReview || (rejection && (rejection.root !== root || rejection.session !== session
+      || rejection.reviewEntry !== entry || rejection.reviewRoot !== root || rejection.reviewSession !== session))
+      || (history && (history.root !== root || history.session !== session
+      || !["auto", "manual", "approved", "rejected", "cancelled", "conflict"].includes(history.resolution)))) throw new HistoryInvalid("Invalid resolution ownership")
+    const auto = !!this.get("SELECT id FROM approvals WHERE entry=? AND state='confirmed' AND automatic=1 LIMIT 1", entry)
+    const manual = !!this.get("SELECT id FROM approvals WHERE entry=? AND state='confirmed' AND automatic=0 LIMIT 1", entry)
+    const uncertain = !!this.get("SELECT id FROM approvals WHERE entry=? AND state IN ('pending','uncertain') LIMIT 1", entry)
+    const rejected = !!rejection || history?.resolution === "rejected"
+    const conflict = history?.resolution === "conflict" || (rejected && (auto || manual
+      || ["auto", "manual", "approved"].includes(history?.resolution)))
+    const outcome = conflict ? undefined : rejected ? "rejected" : auto ? "auto" : manual ? "manual"
+      : ["auto", "manual", "approved", "rejected"].includes(history?.resolution) ? history!.resolution : undefined
+    return { outcome, uncertain, conflict, deleted: false }
+  }
+  /** Validate once per structural generation, never caching selected text. */
+  private browsingIndex(root: string, revision: number): BrowsingIndex {
+    const generation = this.get("SELECT generation FROM history_generations WHERE id=?", root)?.generation ?? 0
+    if (!count(generation) || !count(revision)) throw new HistoryInvalid("Invalid history index")
+    const index = this.browsing.get(root, generation)
+    if (index) return index
+    const invalid = this.get(`SELECT id FROM history WHERE root=? AND
+      (typeof(completed)!='integer' OR completed<0 OR completed>8640000000000000 OR length(id)!=64 OR length(session)!=64 OR length(entry)!=64
+      OR length(review)!=64
+      OR typeof(tie)!='text' OR length(tie)=0 OR length(CAST(tie AS BLOB))>${HISTORY_TEXT_BYTES}
+      OR length(CAST(resolution AS BLOB))>16 OR length(approving)>64
+      OR outcome NOT IN ('auto','manual','approved','rejected','cancelled')) LIMIT 1`, root)
+    const invalidOwner = this.get(`SELECT h.id FROM history h LEFT JOIN reviews r ON r.id=h.review
+      LEFT JOIN sessions s ON s.id=h.session WHERE h.root=? AND
+      (r.id IS NULL OR r.entry!=h.entry OR r.root!=h.root OR r.session!=h.session OR s.id IS NULL OR s.root!=h.root) LIMIT 1`, root)
+    if (invalid || invalidOwner) throw new HistoryInvalid("Invalid history index")
+    const total = this.get(`SELECT count(*) AS n FROM history WHERE ${visibleHistory}`, root)!.n
+    if (!count(total)) throw new HistoryInvalid("History count overflow")
+    return this.browsing.save(root, generation, total)
+  }
+  private browse(q: BrowseQuery): HistorySelection {
+    const root = rootID(q), revision = this.get("SELECT revision FROM roots WHERE id=?", root)?.revision ?? 0
+    const index = this.browsingIndex(root, revision), total = index.total
+    const byID = (id: string | null) => id === null ? undefined : this.get(`SELECT * FROM history WHERE ${visibleHistory} AND id=?`, root, id)
+    const seek = (row?: Row, newer = false) => {
+      const order = newer ? "ASC" : "DESC"
+      return this.get(`SELECT * FROM history WHERE ${visibleHistory}
+        ${row ? `AND (completed,tie,id) ${newer ? ">" : "<"} (?,?,?)` : ""}
+        ORDER BY completed ${order},tie ${order},id ${order} LIMIT 1`, root, ...(row ? [row.completed, row.tie, row.id] : []))
+    }
+    let selected: Row | undefined
+    if (q.permission) selected = this.get(`SELECT * FROM history WHERE ${visibleHistory} AND entry=? AND session=?
+      ORDER BY completed DESC,tie DESC,id DESC LIMIT 1`, root, opaque(q.permission.permission), sessionID({ ...q, session: q.permission.session }))
+    else if (q.entry) selected = byID(q.entry)
+    else if (index.latest !== undefined) selected = byID(index.latest)
+    else { selected = seek(); index.latest = selected?.id ?? null }
+    const adjacent = (row: Row, newer: boolean) => {
+      const key = opaque(String(row.completed), row.tie, row.id, String(newer))
+      if (index.neighbors.has(key)) return byID(index.neighbors.get(key)!)
+      const candidate = seek(row, newer)
+      this.browsing.neighbor(index, key, candidate?.id ?? null)
+      return candidate
+    }
+    const s = navigate(q, selected, adjacent)
+    if (!s) return { revision, total, rank: 0 }
+    if (s.id !== s.review || s.review !== opaque(s.tie)) throw new HistoryInvalid("Invalid history ownership")
+    const rank = index.ranks.get(s.id) ?? this.get(`SELECT count(*) AS n FROM history WHERE ${visibleHistory} AND (completed,tie,id)<=(?,?,?)`, root, s.completed, s.tie, s.id)!.n
+    if (!count(rank) || rank < 1 || rank > total) throw new HistoryInvalid("Invalid history rank")
+    this.browsing.rank(index, s.id, rank)
+    return { revision, total, rank, entry: s.id, order: { completed: s.completed, tie: s.tie, id: s.id },
+      older: adjacent(s, false)?.id, newer: adjacent(s, true)?.id, ...this.readReport(root, s) }
+  }
+  private readReport(root: string, s: Row): Pick<HistorySelection, "session" | "record" | "unreadable"> {
+    const contextRow = this.get(`SELECT CASE WHEN length(CAST(context AS BLOB))<=${bytes.context} THEN context END AS context FROM reviews WHERE id=? AND root=? AND session=?`, s.review, root, s.session)
+    if (typeof contextRow?.context !== "string") throw new HistoryInvalid("Invalid history ownership")
+    const context: HistoryReview = JSON.parse(contextRow.context)
+    validateReview(context)
+    if (rootID(context) !== root || sessionID(context) !== s.session
+      || entryID(context) !== s.entry
+      || reviewID(context) !== s.review) throw new HistoryInvalid("Invalid history ownership")
+    try {
+      const body = this.get(`SELECT CASE WHEN length(CAST(body AS BLOB))<=${bytes.payload} THEN body END AS body FROM payloads WHERE id=?`, s.id)?.body
+      if (typeof body !== "string" || Buffer.byteLength(body) > bytes.payload) throw new Error()
+      const payload = validatePayload(JSON.parse(body))
+      if (payload.completedAt !== s.completed) throw new Error()
+      return { session: context.session, record: { context, payload, outcome: s.outcome, approvingReview: s.approving ?? undefined, ...this.steeringDetails(s.review, s.entry) } }
+    } catch { return { session: context.session, unreadable: true } }
   }
   cleanup(): HistoryCleanup { return cleanupHistory(this.db) }
   close() { this.db.close() }

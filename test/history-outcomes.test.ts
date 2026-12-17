@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { HistorySQL, type HistoryTotals } from "../src/history-schema.js"
-import { encodeEvent, type HistoryEvent, type HistoryOutcome, type HistoryReview } from "../src/history-records.js"
+import { HistorySQL, type HistorySelection, type HistoryTotals } from "../src/history-schema.js"
+import { encodeEvent, reviewID, type HistoryEvent, type HistoryOutcome, type HistoryReview } from "../src/history-records.js"
 
 const context: HistoryReview = { root: "root", session: "child", permission: "permission", review: "review",
   category: "bash", configuredModel: "fixture", provider: "https://example.com/v1" }
@@ -97,5 +97,34 @@ test("manual confirmation before a report is counted once when the final report 
   assert.deepEqual(outcomes(f.totals()), { lifetime: [1, 0], conversation: [1, 0] })
   f.apply(resolved("approved"))
   f.apply({ type: "approvalConfirmed", context, at: 1, approval: "write", automatic: false })
+  assert.deepEqual(outcomes(f.totals()), { lifetime: [1, 0], conversation: [1, 0] })
+})
+
+test("supersession, attribution and privacy cleanup commit together across a warm reader and writer replay", t => {
+  const f = fixture(t), writer = f.reopen()
+  const read = () => f.sql.query({ type: "history", root: context.root }) as HistorySelection
+  const privacy = () => Number(f.db.prepare("SELECT generation FROM history_privacy").get()!.generation)
+  const first = { type: "permissionResolved", context, at: 2, outcome: "approved", reason: "First reason",
+    payload: { safe: true, completedAt: 1, desc: "First report" } } as const
+  f.apply(first)
+  const before = read(), generation = privacy()
+  const later = { ...context, review: "later" }
+  const event = encodeEvent({ ...first, context: later, outcome: "manual", reason: "Later reason",
+    payload: { safe: true, completedAt: 3, desc: "Later report" }, at: 4 })
+  assert.throws(() => writer.apply("replacement", 1, event, () => { throw Error("rollback") }), /rollback/)
+  assert.deepEqual(read(), before)
+  assert.equal(privacy(), generation)
+  assert.deepEqual(outcomes(f.totals()), { lifetime: [0, 0], conversation: [0, 0] })
+  assert.equal(writer.apply("replacement", 1, event).replay, false)
+  assert.equal(f.sql.apply("replacement", 1, event).replay, true)
+  assert.ok(privacy() > generation)
+  const after = read()
+  assert.equal(after.total, 1)
+  assert.equal(after.entry, reviewID(later))
+  assert.equal(after.record?.reason, "Later reason")
+  assert.equal(after.record?.payload.desc, "Later report")
+  assert.equal(after.record?.outcome, "manual")
+  assert.equal(f.db.prepare("SELECT reason FROM reviews WHERE id=?").get(reviewID(context))!.reason, null)
+  assert.equal(f.db.prepare("SELECT id FROM payloads WHERE id=?").get(reviewID(context)), undefined)
   assert.deepEqual(outcomes(f.totals()), { lifetime: [1, 0], conversation: [1, 0] })
 })
