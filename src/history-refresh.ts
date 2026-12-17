@@ -19,11 +19,11 @@ export class HistoryRefresh {
   private again = false
   private stopped = false
   private abort = new AbortController()
-  private timer: ReturnType<typeof setInterval>
+  private timer?: ReturnType<typeof setInterval>
   private offCommit: () => void
   private offFailure: () => void
   constructor(private store: HistoryReader,
-    private query: HistoryQuery, private publish: (result: HistoryResult | undefined) => void) {
+    private query: HistoryQuery, private publish: (result: HistoryResult | undefined) => void, polling = true) {
     this.query = snapshotQuery(query)
     this.offCommit = store.onCommit(() => this.request())
     // A write outage does not hide readable history. Analytics retains its unavailable policy.
@@ -31,6 +31,18 @@ export class HistoryRefresh {
       if ((this.query.type !== "totals" && this.query.type !== "conversationTotals") || this.stopped) return
       this.revision++; this.again = false; this.publish(undefined)
     }) ?? (() => {})
+    this.poll(polling)
+  }
+  /** Pause unused aggregates without freeing an unfinished read's physical slot. */
+  poll(enabled: boolean) {
+    if (this.stopped || enabled === !!this.timer) return
+    if (!enabled) {
+      clearInterval(this.timer)
+      this.timer = undefined
+      this.again = false
+      this.revision++
+      return
+    }
     // A healthy read taking over two seconds must still be publishable.
     this.timer = setInterval(() => this.request(), 2000)
     this.request()
@@ -45,7 +57,7 @@ export class HistoryRefresh {
     this.request()
   }
   private request() {
-    if (this.stopped) return
+    if (this.stopped || !this.timer) return
     if (this.active) { this.again = true; return }
     this.start()
   }

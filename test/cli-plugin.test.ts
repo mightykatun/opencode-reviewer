@@ -4,7 +4,7 @@ import { setImmediate as tick } from "node:timers/promises"
 import { EventEmitter, on } from "node:events"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { KeymapLayer } from "@opencode/plugin/tui/context"
-import { getOwner, onCleanup } from "solid-js"
+import { getOwner, onCleanup, runWithOwner } from "solid-js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import { viewerFeed } from "../src/viewer-feed.js"
 import { setupCli } from "../src/cli-plugin.js"
@@ -227,9 +227,11 @@ test("tab churn and reconnect dispose each location's commands and leave one own
   const clock = monotonicTimers(t, true), f = viewerFixture(), life = new PluginLifecycle()
   t.after(() => Promise.all([life.stop(), f.life.stop()]))
   const layers = new Set<KeymapLayer>(), slots = new Set<string>()
+  const mounts = new Map<string, NonNullable<ReturnType<typeof getOwner>>>()
+  let selected = f.ctx.location
   let connected!: () => void, tab = false
   const ctx = {
-    location: f.ctx.location, renderer: f.ctx.renderer,
+    get location() { return selected }, renderer: f.ctx.renderer,
     client: { ...f.ctx.client, rpc: () => ({
       events: { async *subscribe(_name: string, { signal }: { signal: AbortSignal }) {
         yield* on(new EventEmitter(), "changed", { signal })
@@ -249,13 +251,24 @@ test("tab churn and reconnect dispose each location's commands and leave one own
       slot(value: { prepend?: string; append?: string }) {
         const id = `${value.append ?? value.prepend}:${slots.size}`
         slots.add(id)
-        return () => slots.delete(id)
+        if (value.append === "app") mounts.set(id, getOwner()!)
+        return () => { slots.delete(id); mounts.delete(id) }
       } },
   } as unknown as Plugin.Context
-  setupCli(ctx, life, {})
+  const cli = setupCli(ctx, life, {})
+  const mounted = new WeakSet<object>()
   const active = () => [...layers].filter(layer => typeof layer.enabled === "function" && layer.enabled())
   const assertOwners = (count: number) => {
     assert.equal(slots.size, count * 2, "one app and one sidebar slot per location")
+    assert.equal(mounts.size, count)
+    // Mount the command portion of each app slot under its actual location owner.
+    for (const [index, owner] of [...mounts.values()].entries()) {
+      if (mounted.has(owner)) continue
+      selected = index ? f.sessions.get("other")!.location : f.ctx.location
+      runWithOwner(owner, () => cli.runtime!.registerCommands())
+      mounted.add(owner)
+    }
+    selected = f.ctx.location
     assert.equal(layers.size, count * 5)
     assert.deepEqual(active().flatMap(layer => layer.commands?.map(c => c.id)).sort(),
       ["reviewer.disable", "reviewer.enable", "reviewer.history", "reviewer.history.toggle", "reviewer.instructions", "reviewer.lifetime"])

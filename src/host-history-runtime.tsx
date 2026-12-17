@@ -30,7 +30,7 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
   const [statisticsState, setStatisticsState] = createSignal<StatisticsState>({
     open: false, view: "lifetime", unavailable: false, ancestry: "none",
   })
-  const statistics = new StatisticsController(options.reader, setStatisticsState)
+  const statistics = new StatisticsController(options.reader, setStatisticsState, false)
   const statisticsUI = setupHostStatistics(context, options.layer, statistics, statisticsState, connected)
   lifecycle.addCleanup(() => {
     statisticsUI.close()
@@ -38,7 +38,7 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
     browser.dispose()
   })
   const selected = () => connected() ? options.rootRoute() : undefined
-  options.layer(() => ({ mode: "global", commands: [{
+  const historyCommand = () => options.layer(() => ({ mode: "global", commands: [{
     id: "reviewer.history", title: uiText.commands.history, group: uiText.commands.category,
     slash: { name: "reviewer-history" }, enabled: () => !!selected(),
     run: () => {
@@ -46,7 +46,7 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
       if (session) browser.open(session)
     },
   }] }))
-  options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
+  const toggleCommand = () => options.layer(() => ({ priority: 100, mode: "global", enabled: () => !!selected(), commands: [{
     id: "reviewer.history.toggle", title: uiText.commands.history, group: uiText.commands.category,
     bind: "alt+h", palette: true,
     run: (_input, event) => {
@@ -69,5 +69,6 @@ export function setupHostHistory(context: Plugin.Context, lifecycle: PluginLifec
         input={historyInput} />
     }</Show>
   }
-  return { browser, state, statistics, statisticsState, lifetimeText: statisticsUI.text, render, historyInput }
+  const register = () => { statisticsUI.register(); historyCommand(); toggleCommand() }
+  return { browser, state, statistics, statisticsState, lifetimeText: statisticsUI.text, render, historyInput, register }
 }

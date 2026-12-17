@@ -93,9 +93,8 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
       .then(value => { if ((value as { result: string }).result === "unavailable") failed() }, failed)
       .finally(() => { void feed.refresh() })
   }
-  setupHostModeCommands(ctx, layer, available, (sessionID, set) => rpc.mode({ sessionID, set }, options))
   let instructionLimit = 131072
-  setupHostSessionInstructions(ctx, life, { layer, root: () => available() ? rootRoute() : undefined, maxBytes: () => instructionLimit,
+  const instructions = setupHostSessionInstructions(ctx, life, { layer, root: () => available() ? rootRoute() : undefined, maxBytes: () => instructionLimit,
     read: async (sessionID, signal) => {
       const result = await rpc.instructions({ sessionID }, { location, signal }) as { root: string
         text: string; limit?: number }
@@ -169,39 +168,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     stopDesktop()
     await Promise.allSettled(retiring)
   })
-  // A caller without a feed cursor requests a full refresh.
-  const changed = (source: ViewerLocation, change: ViewerChange = "history") => {
-    const snapshot = home.snapshot()
-    if (source === home && change !== "live") history.changed()
-    // Only a received snapshot decides delivery settings. A reviewer RPC outage keeps the last
-    // validated settings and the native observer, so manual attention continues from native events.
-    const next = snapshot ? JSON.stringify(snapshot.tui) : settings
-    if (settings !== next) {
-      const checkpoint = delivery?.notifications.checkpoint() ?? previousNotifications
-      previousNotifications = undefined
-      stopDesktop()
-      settings = next
-      if (snapshot?.tui && typeof snapshot.tui === "object") {
-        const { customSounds, notify, notifySound, notifications, staleReminderSeconds } = snapshot.tui as Record<string, unknown>
-        try {
-          if (typeof notify !== "boolean" || typeof notifySound !== "boolean" || typeof customSounds !== "boolean"
-            || typeof staleReminderSeconds !== "number" || !notifications || typeof notifications !== "object") return
-          const notificationConfig = parseNotificationConfig({ notify, notifySound, notifications, staleReminderSeconds })
-          desktop = new PluginLifecycle()
-          delivery = setupHostNotificationOnly(ctx, { dependencies, notificationConfig,
-            automation: sessionID => owner(sessionID)?.snapshot()?.automation,
-            sound: customSounds === true ? async (kind, signal, format) =>
-              await rpc.sound({ kind, format }, { location, signal }) as BundledSound | null : undefined }, desktop, {
-            location, cache, checkpoint, openHistory, nativeQueue: front.nativeQueue,
-            project: request => {
-              const row = find(request.sessionID, request.id)
-              if (row) return { ...row.view, request }
-              return { request, status: owner(request.sessionID)?.snapshot()?.review.enabled ? "identifying" : "unavailable" }
-            },
-          })
-        } catch { stopDesktop() }
-      }
-    }
+  const decisionsFor = (source: ViewerLocation, change: ViewerChange) => {
     const current = source.snapshot()
     // Snapshot reconciliation is silent. The first snapshot of a source after a gap, or ever,
     // only records the decisions it carries. Later revisions deliver new decisions once each.
@@ -229,13 +196,61 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     }
     if (current) recorded.set(source, seen)
     else recorded.delete(source)
+    return decisions
+  }
+  // A caller without a feed cursor requests a full refresh.
+  const changed = (source: ViewerLocation, change: ViewerChange = "history") => {
+    const snapshot = home.snapshot()
+    if (source === home && change !== "live") {
+      history.changed()
+      records.statistics.follow(!!snapshot && !!rootRoute())
+    }
+    // Only a received snapshot decides delivery settings. A reviewer RPC outage keeps the last
+    // validated settings and the native observer, so manual attention continues from native events.
+    const next = source === home && snapshot ? JSON.stringify(snapshot.tui) : settings
+    if (settings !== next) {
+      const checkpoint = delivery?.notifications.checkpoint() ?? previousNotifications
+      previousNotifications = undefined
+      stopDesktop()
+      settings = next
+      if (snapshot?.tui && typeof snapshot.tui === "object") {
+        const { customSounds, notify, notifySound, notifications, staleReminderSeconds } = snapshot.tui as Record<string, unknown>
+        try {
+          if (typeof notify !== "boolean" || typeof notifySound !== "boolean" || typeof customSounds !== "boolean"
+            || typeof staleReminderSeconds !== "number" || !notifications || typeof notifications !== "object") return
+          const notificationConfig = parseNotificationConfig({ notify, notifySound, notifications, staleReminderSeconds })
+          desktop = new PluginLifecycle()
+          delivery = setupHostNotificationOnly(ctx, { dependencies, notificationConfig,
+            automation: sessionID => owner(sessionID)?.snapshot()?.automation,
+            sound: customSounds === true ? async (kind, signal, format) =>
+              await rpc.sound({ kind, format }, { location, signal }) as BundledSound | null : undefined }, desktop, {
+            location, cache, checkpoint, openHistory, nativeQueue: front.nativeQueue,
+            project: request => {
+              const row = find(request.sessionID, request.id)
+              if (row) return { ...row.view, request }
+              return { request, status: owner(request.sessionID)?.snapshot()?.review.enabled ? "identifying" : "unavailable" }
+            },
+          })
+        } catch { stopDesktop() }
+      }
+    }
+    const decisions = decisionsFor(source, change)
     delivery?.changed?.(decisions)
   }
+  // The native keymap provider is available inside the app slot. Its Solid
+  // owner removes the commands on unmount, including during a reconnect.
+  const registerCommands = () => {
+    records.register()
+    setupHostModeCommands(ctx, layer, available, (sessionID, set) => rpc.mode({ sessionID, set }, options))
+    instructions.register()
+  }
   life.addCleanup(ctx.ui.slot({ append: "app", render: () => {
+    registerCommands()
     const routedRoot = createMemo(rootRoute)
     createEffect(() => {
-      routedRoot()
+      const root = routedRoot()
       untrack(() => {
+        records.statistics.follow(!!root && available())
         setPrevious(undefined)
         front.invalidate()
       })
@@ -260,6 +275,7 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
       }}</Show>
       {records.render()}</box>
   } }))
-  return { changed, records, rootRoute, sidebar, geometry, selected, openHistory, control,
+  return { changed, records, rootRoute, sidebar, geometry, selected, openHistory, control, registerCommands,
+    baseline: (source: ViewerLocation) => { decisionsFor(source, "baseline") },
     checkpoint: () => delivery?.notifications.checkpoint() ?? previousNotifications }
 }

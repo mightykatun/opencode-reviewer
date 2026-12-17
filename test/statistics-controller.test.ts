@@ -17,7 +17,7 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-function fixture(t: any) {
+function fixture(t: any, inline = true) {
   const queries: HistoryQuery[] = [], calls: {
     value: ReturnType<typeof deferred<HistoryResult>>
     cleanup: ReturnType<typeof deferred<void>>
@@ -32,7 +32,7 @@ function fixture(t: any) {
     },
     onCommit(fn) { commits.add(fn); return () => { commits.delete(fn) } },
     onWriteFailure(fn) { failures.add(fn); return () => { failures.delete(fn) } },
-  }, () => {})
+  }, () => {}, inline)
   const finish = (index: number, input = 10) => {
     const totals = { ...empty(), requests: 1, tokenRequests: 1, input, output: 2, since: 1 }
     const q = queries[index]!
@@ -47,6 +47,39 @@ function fixture(t: any) {
   return { controller, state: () => controller.state, calls, queries, finish, reject,
     fail: () => failures.forEach(fn => fn()), commit: () => commits.forEach(fn => fn()) }
 }
+
+test("hidden statistics pause idle reads, retaining the physical slot across route and dialog changes", async t => {
+  const clock = monotonicTimers(t, true), f = fixture(t, false)
+  f.commit()
+  clock.tick(4000)
+  assert.equal(f.calls.length, 0)
+  f.controller.follow(true)
+  assert.equal(f.calls.length, 1)
+  f.controller.follow(false)
+  f.commit()
+  clock.tick(4000)
+  const token = f.controller.open("child")
+  f.controller.select("conversation")
+  f.controller.follow(false)
+  f.calls[0]!.value.resolve({ revision: 0, totals: empty() })
+  await settle()
+  assert.equal(f.state().totals, undefined)
+  assert.equal(f.calls.length, 1)
+  f.calls[0]!.cleanup.resolve()
+  await settle()
+  assert.deepEqual(f.queries[1], { type: "totals", conversation: { root: "child" } })
+  f.finish(1)
+  await settle()
+  clock.tick(2000)
+  assert.equal(f.calls.length, 3, "the dialog still polls for other writers")
+  f.controller.close(token)
+  f.finish(2)
+  await settle()
+  clock.tick(4000)
+  assert.equal(f.calls.length, 3)
+  f.controller.follow(true)
+  assert.deepEqual(f.queries[3], { type: "totals" })
+})
 
 test("conversation reads address the selected descendant and both views share one coalesced snapshot read", async t => {
   const f = fixture(t)
