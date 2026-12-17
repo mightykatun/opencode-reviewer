@@ -123,6 +123,8 @@ export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
   /** Current server automation policy. False is a
    * recoverable wait, never cancellation. Rechecked at the native write boundary. */
   approvalReady?: (request: R, root: string | undefined) => boolean
+  /** Managed decisions and potentially affected siblings need native controls. */
+  manualOnly?: (request: R, decision: NativeDecision) => boolean
   onApproval?: ApprovalObserver<R>
   onLifecycle?: ReviewLifecycleObserver<R>
   /** Review category named in the steering message's closing sentence. */
@@ -160,6 +162,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private session?: ControllerOptions<R>["session"]
   private candidate: NonNullable<ControllerOptions<R>["candidate"]>
   private approvalReady?: ControllerOptions<R>["approvalReady"]
+  private manualOnly?: ControllerOptions<R>["manualOnly"]
   private approvalObserver?: ApprovalObserver<R>
   private lifecycleObserver?: ReviewLifecycleObserver<R>
   private unavailable?: ControllerOptions<R>["unavailable"]
@@ -170,7 +173,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   constructor(private evaluate: Evaluate<R>, private changed: (views: View<R>[]) => void,
     { reviewOptions = { reviewBash: true, reviewEdits: true }, nativeApproval, clock: time = clock, modes,
       onApproval, onLifecycle, session, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
-      sessionHead, reserve, cancelled }: ControllerOptions<R> = {}) {
+      sessionHead, reserve, cancelled, manualOnly }: ControllerOptions<R> = {}) {
+    this.manualOnly = manualOnly
     this.unavailable = unavailable
     this.category = steeringCategory
     this.sessionHead = sessionHead
@@ -193,6 +197,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   get reconciling() { return this.reconciliation > 0 }
   get views(): View<R>[] {
     return [...this.entries.values()].map(entry => {
+      if (!entry.approvalDispatched && !this.manual.has(entry.view.request.id) && this.managed(entry))
+        return { ...entry.view, autoApproval: { status: "failed" }, approvalPendingConfirmed: true, steerable: undefined, steering: undefined }
       if (this.manual.get(entry.view.request.id) !== "preparation-failed") return entry.view
       // The missing record fences any write. It is a visible decision failure
       // only while the verdict qualifies for a configured automatic decision.
@@ -466,6 +472,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     return !!decision && (!entry.decision || entry.decision === decision)
   }
 
+  private managed(entry: Entry<R>) {
+    const decision = this.automatic(entry)
+    return !!decision && this.manualOnly?.(entry.view.request, decision)
+  }
+
   private approvalState(entry: Entry<R>): "pending" | "ready" {
     if (!this.nativeApproval || !this.sessionHead || !this.approvalReady || !this.active(entry) || entry.view.resolved
       || entry.fastApproval || (this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
@@ -478,7 +489,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
 
   private eligible(entry: Entry<R>) {
-    if (this.manual.has(entry.view.request.id) || entry.approvalPaused || !this.matches(entry)) return false
+    if (this.manual.has(entry.view.request.id) || entry.approvalPaused || !this.matches(entry) || this.managed(entry)) return false
     const state = this.approvalState(entry)
     return state === "ready"
   }

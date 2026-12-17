@@ -367,6 +367,9 @@ steering rejection, below.
   session's first request is decided independently, so a subagent's request can
   be approved while its parent waits for you. A request behind one that is
   waiting for you stays pending.
+- Requests that OpenCode marks as requiring a fresh decision stay manual, as
+  do requests with an invalid `required` flag. You can still read the report.
+  Neither expedited approval nor automatic rejection overrides this protection.
 - Decisions are made on the server. They don't need a terminal, a visible panel
   or an open tab, and they continue while you look at another conversation or at
   a subagent. A report that is still open shows when you return to that
@@ -423,6 +426,11 @@ The agent reads it as the tool's error and continues. OpenCode controls its colo
 it normally appears red, but text matching native denial phrases such as
 `rejected permission` can appear muted.
 
+- OpenCode may also reject pending siblings from the same session and assistant
+  message. Only the request the reviewer answered counts as an automatic
+  rejection. The reviewer defers rejection if a sibling requires your decision
+  or the affected group cannot be verified. A sibling can still arrive between
+  the final check and OpenCode processing the reply.
 - The panel shows **Steering:** and the text in red italics while the rejection
   is armed or sent, and **Rejected in Ns**, **Checking…**, **Rejecting…**,
   **Auto-rejection canceled** or **Auto-rejection unavailable. Use
@@ -439,8 +447,9 @@ it normally appears red, but text matching native denial phrases such as
   and what the agent wrote, reasoned and called in between (up to 16 KiB, newest
   kept). It goes to the first request of the same type, in the same session,
   from a later agent step. The reviewer ignores the context when the request is
-  unrelated. This link lives in the server's memory and ends with a service
-  restart or a policy change. In the main conversation, a new message from you
+  unrelated. This link lives in the server's memory and ends on engine replacement,
+  a service restart or a gap in native events. A `tui`-only edit preserves it.
+  In the main conversation, a new message from you
   also ends it.
 - If the plugin can't confirm that a rejection went through, it never resends it.
 

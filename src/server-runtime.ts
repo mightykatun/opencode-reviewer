@@ -6,7 +6,7 @@ import timers from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
-import { hostPermissionTransport, type PermissionClient } from "./host-permissions.js"
+import { hostPermissionTransport, manualOnly, steeringBlocked, type PermissionClient } from "./host-permissions.js"
 import { evaluateHostReview } from "./host-evaluate.js"
 import { bindPendingInvocation, verifyInvocationAttribution, type ReviewedAttribution } from "./host-reader.js"
 import { serverRequestJSON } from "./host-request.js"
@@ -397,6 +397,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     // reads too. Only conversation reads (messages, sessions, projects) use the self-client.
     const evaluationClient = { ...verified, permission: { ...verified.permission, get: permissions.permission.get, list: permissions.permission.list } } as unknown as OpenCodeClient
     const snapshots = new Map<string, HostRequestSnapshot>()
+    let inventory: readonly HostPendingSnapshot[] = []
     const heads = new Map<string, string>()
     const eventOwners = new Map<string, string>()
     const followUps = new SteeringFollowUps()
@@ -439,6 +440,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     /** One consistent publication of a pending inventory: snapshots, event ownership,
      * per-session heads and steering pairing together. */
     const publish = (values: readonly HostPendingSnapshot[]) => {
+      inventory = values
       snapshots.clear()
       heads.clear()
       for (const value of values) {
@@ -493,6 +495,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         return recorded?.root.id === root && !pendingResolutions.has(key) && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
       },
       sessionHead: sessionID => heads.get(sessionID),
+      manualOnly: (request, decision) => manualOnly(request) || (decision === "reject" && steeringBlocked(request, inventory)),
       reserve: request => ledgerHealthy && current() && eventsHealthy && withLedger(store => {
         store.reserve(identity(request), nonce, fingerprint(request))
         return true

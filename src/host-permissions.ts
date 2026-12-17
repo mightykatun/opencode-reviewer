@@ -2,7 +2,23 @@ import type { OpenCodeClient } from "@opencode/client"
 import type { CompanionAccess } from "./companion-access.js"
 import { hostRequestWire, readHostScope, readPendingInventory, sameRequest, snapshotRequest } from "./host-request.js"
 import { transportOwnership } from "./transport-ownership.js"
-import type { HostPendingSnapshot, HostRequestSnapshot, HostScope } from "./host-types.js"
+import type { HostPendingRequest, HostPendingSnapshot, HostRequestSnapshot, HostScope } from "./host-types.js"
+
+/** Only an absent flag or explicit false permits an automated decision. */
+export function manualOnly(request: HostPendingRequest) {
+  if ("unavailable" in request) return true
+  const metadata = request.metadata
+  return !!metadata && Object.hasOwn(metadata, "required") && metadata.required !== false
+}
+
+/** Native Reject may settle the whole assistant step. An unreadable sibling
+ * cannot prove that it belongs to another step. */
+export function steeringBlocked(request: HostPendingRequest, pending: readonly HostPendingSnapshot[]) {
+  if ("unavailable" in request || !request.source) return true
+  const step = request.source.assistantID
+  return pending.some(({ request: other }) => other.sessionID === request.sessionID &&
+    ("unavailable" in other || !other.source || (other.source.assistantID === step && manualOnly(other))))
+}
 
 export type OnceSubmission = { status: "submitted" | "unavailable" | "uncertain" }
 /** Automatic native replies: once for approval, reject with a message for steering. */
@@ -87,7 +103,7 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     decision: NativeDecision, message?: string): Promise<OnceSubmission> => {
     const key = identity(snapshot.request.sessionID, snapshot.request.id)
     const bound = snapshotRequest(hostRequestWire(snapshot), scope)
-    if (!bound || !sameRequest(bound, snapshot) || reservations.has(key) || dispatchedSnapshots.has(snapshot)) return { status: "unavailable" }
+    if (!bound || manualOnly(bound.request) || !sameRequest(bound, snapshot) || reservations.has(key) || dispatchedSnapshots.has(snapshot)) return { status: "unavailable" }
     // Reserve before awaited reads so concurrent contenders cannot race past
     // the fresh identity check. No retries after dispatch, even on rejection.
     const reservation: Reservation = { decision, dispatched: false, acknowledged: false }
@@ -100,7 +116,7 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     try {
       signal.throwIfAborted()
       const current = await get(snapshot.request.sessionID, snapshot.request.id, signal)
-      if (!current || !sameRequest(current, snapshot)) return { status: "unavailable" }
+      if (!current || manualOnly(current.request) || !sameRequest(current, snapshot)) return { status: "unavailable" }
       signal.throwIfAborted()
       if (transportOptions.verify && !await owned(signal, transportOptions.verify(snapshot, signal))) return { status: "unavailable" }
       signal.throwIfAborted()
