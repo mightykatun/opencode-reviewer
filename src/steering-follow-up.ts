@@ -1,9 +1,8 @@
-import type { OpenCodeClient } from "@opencode/client"
 import { remainingTime, withDeadline } from "./deadline.js"
 import type { HostReviewEvidence } from "./host-evidence.js"
 import type { HostRequest, JSONValue } from "./host-types.js"
 import { codeModeToolAction } from "./host-tool-kind.js"
-import { transportOwnership } from "./transport-ownership.js"
+import { messagePages, type MessageReader } from "./host-message-pages.js"
 import { lineCount, trailingLines } from "./truncate.js"
 import type { ReviewKind } from "./types.js"
 
@@ -185,11 +184,9 @@ export interface SteeringFollowUpEvidence {
   omittedOlderItems?: number
 }
 
-export type FollowUpReader = { message: Pick<OpenCodeClient["message"], "list"> }
+export type FollowUpReader = MessageReader
 
 const outputBytes = 16384
-const pageSize = 100
-const maxPages = 4
 
 class InvalidOutput extends Error {}
 
@@ -254,28 +251,11 @@ export async function readSteeringFollowUp(reader: FollowUpReader, record: Steer
   try {
     return await withDeadline(signal, Math.min(5000, remainingTime(signal) / 3), async readSignal => {
       const between: Part[][] = []
-      let cursor: string | undefined, foundCurrent = false
-      const messages = new Set<string>(), cursors = new Set<string>()
-      for (let page = 0; page < maxPages; page++) {
-        readSignal.throwIfAborted()
-        const pending = reader.message.list(cursor === undefined
-          ? { sessionID: record.sessionID, type: "assistant", order: "desc", limit: pageSize }
-          : { sessionID: record.sessionID, type: "assistant", cursor, limit: pageSize }, { signal: readSignal })
-        transportOwnership(readSignal)?.track(pending)
-        const result = await pending
-        readSignal.throwIfAborted()
-        if (!result || !Array.isArray(result.data) || result.data.length > pageSize) throw new InvalidOutput()
-        const next = result.cursor?.next
-        if (next !== undefined && next !== null) {
-          if (typeof next !== "string" || !next || cursors.has(next)) throw new InvalidOutput()
-          cursors.add(next)
-        }
-        const pageMessages = (result.data as unknown[]).map(parts)
-        for (const message of pageMessages) {
-          if (messages.has(message.id)) throw new InvalidOutput()
-          messages.add(message.id)
-        }
-        for (const message of pageMessages) {
+      const readPage = messagePages(reader, record.sessionID, "assistant", parts)
+      let foundCurrent = false
+      while (true) {
+        const page = await readPage(readSignal)
+        for (const message of page.messages) {
           if (!foundCurrent) {
             if (message.id !== source.assistantID) continue
             foundCurrent = true
@@ -294,10 +274,8 @@ export async function readSteeringFollowUp(reader: FollowUpReader, record: Steer
           }
           between.push(message.content)
         }
-        if (typeof next !== "string" || !next || !result.data.length) return undefined
-        cursor = next
+        if (!page.more) return undefined
       }
-      return undefined
     }, "Steering follow-up lookup")
   } catch {
     // Parent cancellation still propagates. Every other failure means no follow-up.

@@ -1,6 +1,5 @@
-import type { OpenCodeClient } from "@opencode/client"
 import { remainingTime, withDeadline } from "./deadline.js"
-import { transportOwnership } from "./transport-ownership.js"
+import { maxHistoryMessages, messagePages, type MessageReader } from "./host-message-pages.js"
 
 /** One question the native question tool showed the user. Option descriptions are omitted. */
 export interface AskedQuestion {
@@ -27,7 +26,7 @@ export interface QuestionHistory {
   limitations: string[]
 }
 
-export type QuestionReader = { message: Pick<OpenCodeClient["message"], "list"> }
+export type QuestionReader = MessageReader
 
 /** The native question tool's registered name. It never runs inside Code Mode. */
 const questionTool = "question"
@@ -35,8 +34,6 @@ const questionTool = "question"
  * failure whose message is the user's text. Declines and plain dismissals are
  * recorded as aborted, and permission denials carry their own error type. */
 const typedDismissalError = "tool.execution"
-const pageSize = 100
-const maxPages = 4
 
 class InvalidQuestionHistory extends Error {}
 
@@ -102,27 +99,12 @@ function assistantMessage(message: unknown): AssistantMessage {
  * settled before `since` are outside the read prompt window and are skipped. */
 async function collect(reader: QuestionReader, sessionID: string, since: number | undefined, signal: AbortSignal): Promise<QuestionHistory> {
   const calls: RecordedQuestionCall[] = []
-  let malformed = 0, cursor: string | undefined
-  const messages = new Set<string>(), cursors = new Set<string>()
-  for (let page = 0; page < maxPages; page++) {
-    signal.throwIfAborted()
-    const pending = reader.message.list(cursor === undefined
-      ? { sessionID, type: "assistant", order: "desc", limit: pageSize }
-      : { sessionID, type: "assistant", cursor, limit: pageSize }, { signal })
-    transportOwnership(signal)?.track(pending)
-    const result = await pending
-    signal.throwIfAborted()
-    if (!result || !Array.isArray(result.data) || result.data.length > pageSize || !isRecord(result.cursor)) throw new InvalidQuestionHistory()
-    const next = result.cursor.next
-    if (next !== undefined && next !== null) {
-      if (!isString(next) || !next || cursors.has(next)) throw new InvalidQuestionHistory()
-      cursors.add(next)
-    }
+  const readPage = messagePages(reader, sessionID, "assistant", assistantMessage)
+  let malformed = 0
+  while (true) {
+    const page = await readPage(signal)
     let reachedSince = false
-    for (const raw of result.data as unknown[]) {
-      const message = assistantMessage(raw)
-      if (messages.has(message.id)) throw new InvalidQuestionHistory()
-      messages.add(message.id)
+    for (const message of page.messages) {
       for (const part of message.parts) {
         if (part.type !== "tool" || part.name !== questionTool) continue
         const outcome = questionPart(part)
@@ -131,15 +113,13 @@ async function collect(reader: QuestionReader, sessionID: string, since: number 
       }
       if (since !== undefined && message.created < since) reachedSince = true
     }
-    if (reachedSince || !next || !result.data.length) return finish(calls, malformed, false)
-    cursor = next
+    if (reachedSince || !page.more) return finish(calls, malformed, !reachedSince && page.truncated)
   }
-  return finish(calls, malformed, true)
 }
 
 function finish(calls: RecordedQuestionCall[], malformed: number, truncated: boolean): QuestionHistory {
   const limitations: string[] = []
-  if (truncated) limitations.push(`Questions were read only from the latest ${maxPages * pageSize} root assistant messages. Older questions are not included.`)
+  if (truncated) limitations.push(`Questions were read only from the latest ${maxHistoryMessages} root assistant messages. Older questions are not included.`)
   if (malformed) limitations.push(`${malformed} settled question records were inconsistent and are not included.`)
   return { calls: calls.sort((a, b) => a.settledAt - b.settledAt), limitations }
 }

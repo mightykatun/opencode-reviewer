@@ -277,12 +277,24 @@ test("a missing message or call, malformed data or a failed read yields no follo
   assert.equal(await readSteeringFollowUp(reader([[{ id: "a-3", type: "assistant", content: [{ type: "text" }] }, ok[1]]]), record, x, signal), undefined)
   assert.equal(await readSteeringFollowUp(reader([[{ ...ok[0], id: "a-1", content: [tool("x"), tool("rejected")] }]]), record,
     request("x", "a-1", "shell", "session", "x"), signal), undefined, "same step never yields a span")
-  assert.equal(await readSteeringFollowUp(reader(Array.from({ length: 5 }, () => [{ id: "a-9", type: "assistant", content: [] }])), record, x, signal), undefined)
+  const seen: unknown[] = []
+  const middle = Array.from({ length: 3 }, (_, i) => [{ id: `middle-${i}`, type: "assistant", content: [] }])
+  assert.equal(await readSteeringFollowUp(reader([[ok[0]], ...middle, [ok[1]]], seen), record, x, signal), undefined)
+  assert.equal(seen.length, 4)
   const failing: FollowUpReader = { message: { list: (async () => { throw Error("offline") }) as unknown as FollowUpReader["message"]["list"] } }
   assert.equal(await readSteeringFollowUp(failing, record, x, signal), undefined)
   const abort = new AbortController()
   const cancelled: FollowUpReader = { message: { list: (async () => { abort.abort(); throw Error("aborted") }) as unknown as FollowUpReader["message"]["list"] } }
   await assert.rejects(readSteeringFollowUp(cancelled, record, x, abort.signal))
+})
+
+test("a missing or malformed cursor discards a complete steering span", async () => {
+  const data = [{ id: "a-3", type: "assistant", content: [tool("x")] }, { id: "a-1", type: "assistant", content: [tool("rejected")] }]
+  for (const cursor of [undefined, null, [], "invalid", { next: "" }]) {
+    const source: FollowUpReader = { message: { list: (async () => ({ data, cursor })) as unknown as FollowUpReader["message"]["list"] } }
+    assert.equal(await readSteeringFollowUp(source, record, request("x", "a-3", "shell", "session", "x"),
+      new AbortController().signal), undefined)
+  }
 })
 
 test("duplicate pages and cursors cannot duplicate evidence even when the rejected boundary eventually appears", async () => {

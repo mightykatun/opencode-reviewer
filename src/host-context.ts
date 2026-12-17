@@ -1,13 +1,13 @@
-import type { OpenCodeClient, SessionInfo, SessionMessageUser } from "@opencode/client"
+import type { OpenCodeClient, SessionInfo, SessionMessageInfo } from "@opencode/client"
 import { remainingTime, withDeadline } from "./deadline.js"
+import { InvalidHistory, messagePages, type MessageReader } from "./host-message-pages.js"
 import { readQuestionHistory } from "./host-questions.js"
 import { transportOwnership } from "./transport-ownership.js"
 import { buildUserHistory, type UserHistoryEntry } from "./user-history.js"
 
 /** Bind this reader to the invocation's captured connection, never a mutable active client. */
-export interface HostContextReader {
+export interface HostContextReader extends MessageReader {
   session: Pick<OpenCodeClient["session"], "get">
-  message: Pick<OpenCodeClient["message"], "list">
 }
 
 export type HostContextScope = { sessionID: string; location: SessionInfo["location"] }
@@ -25,11 +25,6 @@ export interface HostConversationContext {
 }
 
 const latestBytes = 65536
-/** Page size and page count for delivered root-user messages. */
-const pageSize = 100
-const maxPages = 4
-
-class InvalidHistory extends Error {}
 
 function sessionSnapshot(info: SessionInfo, expectedID: string): HostContextSession {
   if (!info || info.id !== expectedID || !info.projectID || typeof info.location?.directory !== "string"
@@ -40,29 +35,10 @@ function sessionSnapshot(info: SessionInfo, expectedID: string): HostContextSess
     projectID: info.projectID, location: { directory: info.location.directory } }
 }
 
-type UserPage = { messages: SessionMessageUser[]; next?: string }
-
-async function deliveredUserPage(reader: HostContextReader, sessionID: string, cursor: string | undefined,
-  signal: AbortSignal): Promise<UserPage> {
-  signal.throwIfAborted()
-  // The delivered projection filters before pagination and orders by durable
-  // sequence, not timestamps or IDs. Pending inbox inputs are not user intent.
-  // The first page is newest first; cursor.next keeps that order across pages.
-  const pending = reader.message.list(cursor === undefined
-    ? { sessionID, type: "user", order: "desc", limit: pageSize }
-    : { sessionID, type: "user", cursor, limit: pageSize }, { signal })
-  transportOwnership(signal)?.track(pending)
-  const result = await pending
-  signal.throwIfAborted()
-  if (!result || !Array.isArray(result.data) || result.data.length > pageSize || !result.cursor
-    || typeof result.cursor !== "object" || Array.isArray(result.cursor)) throw new InvalidHistory("Root-user history response unavailable or invalid")
-  const next = result.cursor.next
-  if (next !== undefined && next !== null && (typeof next !== "string" || !next)) throw new InvalidHistory("Root-user history cursor invalid")
-  for (const message of result.data) {
-    if (!message || message.type !== "user" || typeof message.id !== "string" || !message.id
-      || typeof message.text !== "string") throw new InvalidHistory("Root-user history message invalid")
-  }
-  return { messages: result.data as SessionMessageUser[], ...(next && result.data.length ? { next } : {}) }
+function deliveredUser(message: SessionMessageInfo) {
+  if (!message || message.type !== "user" || typeof message.id !== "string" || !message.id
+    || typeof message.text !== "string") throw new InvalidHistory("Root-user history message invalid")
+  return message
 }
 
 /** Read only public, session-scoped metadata, delivered root intent and the
@@ -96,29 +72,22 @@ export async function loadHostConversationContext(scope: HostContextScope, reade
     // Parents can legitimately belong to a different location on this connection.
     // V2 messages have no sessionID; ownership comes from the scoped list request.
     // The first page holds the latest message and is mandatory.
-    const first = await deliveredUserPage(reader, root.id, undefined, contextSignal)
-    const messages = [...first.messages]
+    const readPage = messagePages(reader, root.id, "user", deliveredUser)
+    let page = await readPage(contextSignal)
+    const messages = [...page.messages]
     const limitations: string[] = []
-    let next = first.next
-    for (let pages = 1; next !== undefined; pages++) {
-      if (pages >= maxPages) {
-        limitations.push(`Only the latest ${messages.length} delivered root user messages were read; older ones exist and are not included.`)
-        break
-      }
-      const cursor = next
+    while (page.more) {
       try {
         // Earlier pages are optional: a stall or transport failure keeps what was read.
-        const page = await withDeadline(contextSignal, remainingTime(contextSignal) / 2,
-          (pageSignal) => deliveredUserPage(reader, root.id, cursor, pageSignal), "Conversation history lookup")
+        page = await withDeadline(contextSignal, remainingTime(contextSignal) / 2, readPage, "Conversation history lookup")
         messages.push(...page.messages)
-        next = page.next
       } catch (error) {
         if (contextSignal.aborted || error instanceof InvalidHistory) throw error
         limitations.push(`Older root user messages beyond the latest ${messages.length} could not be read and are not included.`)
         break
       }
     }
-    if (new Set(messages.map(message => message.id)).size !== messages.length) throw new Error("Root-user history repeats a message")
+    if (page.truncated) limitations.push(`Only the latest ${messages.length} delivered root user messages were read; older ones exist and are not included.`)
     const [message, ...older] = messages
     let userPrompt: string | null = null
     if (!message) limitations.push("No delivered root user message is available.")

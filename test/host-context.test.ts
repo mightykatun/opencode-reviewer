@@ -109,6 +109,36 @@ test("history reads stop after four pages and state that older messages exist", 
   assert.deepEqual(result.limitations, ["Only the latest 4 delivered root user messages were read; older ones exist and are not included."])
 })
 
+test("a repeated user cursor fails even with unique messages on the last allowed page", async () => {
+  for (const cursors of [["a", "a"], ["a", "b", "c", "a"]]) {
+    const f = fixture([session()], cursors.map((next, i) => ({ data: [user(`m${i}`, `ask ${i}`)], cursor: { next } })))
+    await assert.rejects(loadHostConversationContext(scope, f.reader, signal()), /history cursor invalid/)
+    assert.equal(f.lists.length, cursors.length)
+    assert.deepEqual(f.questionLists, [])
+  }
+})
+
+test("a terminal fourth page needs no omission note or further read", async () => {
+  const pages = ["a", "b", "c", null].map((next, i) => ({ data: [user(`m${i}`, `ask ${i}`)], cursor: { next, previous: `p${i}` } }))
+  const f = fixture([session()], pages)
+  const result = await loadHostConversationContext(scope, f.reader, signal())
+  assert.equal(f.lists.length, 4)
+  assert.equal(result.userHistory.length, 4)
+  assert.deepEqual(result.limitations, [])
+})
+
+test("missing user cursor envelopes and empty pages claiming more history fail on any page", async () => {
+  for (const invalid of [{ data: [user("older", "earlier")] }, { data: [], cursor: { next: "more" } },
+    { data: [], cursor: { previous: 1 } }]) {
+    for (const prefix of [[], [{ data: [user("latest", "now")], cursor: { next: "older" } }]]) {
+      const f = fixture([session()], [...prefix, invalid as SessionMessagesResponse])
+      await assert.rejects(loadHostConversationContext(scope, f.reader, signal()), /history (response|cursor)/)
+      assert.equal(f.lists.length, prefix.length + 1)
+      assert.deepEqual(f.questionLists, [])
+    }
+  }
+})
+
 test("a failed earlier page is a factual omission, while invalid or repeated history fails", async () => {
   const failing = fixture([session()], [{ data: [user("latest", "now"), user("b", "before")], cursor: { next: "c1" } }])
   const list = failing.reader.message.list
@@ -447,11 +477,13 @@ test("question reads follow cursor.next up to four pages and state the omission"
 
 test("failed, invalid or stalled question reads are factual omissions, never review failures", async () => {
   const note = "Questions the agent asked in the root conversation could not be read and are not included."
-  for (const assistantPage of [page(user("wrong", "not an assistant")), { data: [], cursor: null }] as SessionMessagesResponse[]) {
+  for (const assistantPage of [page(user("wrong", "not an assistant")), { data: [], cursor: null },
+    { data: [] }, { data: [], cursor: { next: "more" } }] as SessionMessagesResponse[]) {
     const f = fixture([session()], [page(user("u1", "task", 1))], [assistantPage])
     const result = await loadHostConversationContext(scope, f.reader, signal())
     assert.equal(result.userPrompt, "task")
     assert.deepEqual(result.limitations, [note])
+    assert.equal(f.questionLists.length, 1)
   }
   const stalled = fixture([session()], [page(user("u1", "task", 1))])
   const list = stalled.reader.message.list
