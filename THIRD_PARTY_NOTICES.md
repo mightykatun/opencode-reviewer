@@ -3,8 +3,8 @@
 The following MIT-licensed helpers are bundled for terminal-cell measurement:
 
 - `string-width` 7.2.0: https://github.com/sindresorhus/string-width
-- `strip-ansi` 7.1.2: https://github.com/chalk/strip-ansi
-- `ansi-regex` 6.4.0: https://github.com/chalk/ansi-regex
+- `strip-ansi` 7.2.0: https://github.com/chalk/strip-ansi
+- `ansi-regex` 6.6.0: https://github.com/chalk/ansi-regex
 - `get-east-asian-width` 1.7.0: https://github.com/sindresorhus/get-east-asian-width
 
 ```text
@@ -44,9 +44,9 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-# Bundled dependency: @opencode/theme 2.6.2
+# Bundled dependency: @opencode/theme 2.6.7
 
-https://github.com/anomalyco/opencode/tree/v2.6.2/packages/theme
+https://github.com/anomalyco/opencode/tree/v2.6.7/packages/theme
 
 The terminal bundle includes the theme syntax helper and its color contrast function.
 A build-time adapter replaces its public barrel with a syntax-only re-export.
@@ -55,7 +55,7 @@ The syntax rules remain unchanged. The build excludes unused theme parsers,
 schemas and their Effect dependency.
 Solid and OpenTUI remain host-provided external dependencies.
 
-License source: https://github.com/anomalyco/opencode/blob/v2.6.2/LICENSE
+License source: https://github.com/anomalyco/opencode/blob/v2.6.7/LICENSE
 
 ```text
 MIT License
@@ -83,7 +83,7 @@ SOFTWARE.
 
 # Bundled OpenCode client
 
-The server bundle embeds the OpenCode TypeScript client `@opencode/client` 2.6.2
+The server bundle embeds the OpenCode TypeScript client `@opencode/client` 2.6.7
 (promise client and local service discovery) and the parts of `@opencode/protocol`
 and `@opencode/schema` it imports: https://github.com/anomalyco/opencode
 

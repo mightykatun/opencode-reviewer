@@ -7,7 +7,7 @@ import reviewer from "../package.json" with { type: "json" }
 import { themeSyntaxOnlyPlugin, verifyThemeSyntaxInputs, verifyThemeSyntaxBuild } from "../scripts/theme-syntax-adapter.mjs"
 
 const manifest = {
-  name: "@opencode/theme", version: "2.6.2",
+  name: "@opencode/theme", version: "2.6.7",
   exports: { "./tui": { import: "./dist/tui/index.js" } },
   dependencies: { "@opentui/core": reviewer.devDependencies["@opentui/core"], effect: "4.1.0" },
 }

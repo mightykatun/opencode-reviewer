@@ -65,14 +65,14 @@
     "@opencode/theme": "^2.0.0",
     "@opentui/core": "0.9.18",
     "@opentui/solid": "0.9.18",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
     "babel-preset-solid": "1.9.16",
     "esbuild": "0.28.2",
     "mpg123-decoder": "1.0.3",
     "solid-js": "1.9.17",
     "string-width": "7.2.0",
-    "tsx": "4.23.15",
-    "typescript": "5.9.3"
+    "tsx": "4.23.16",
+    "typescript": "6.0.3"
   },
   "overrides": {
     "@babel/core": "$@babel/core",

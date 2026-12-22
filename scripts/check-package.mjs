@@ -34,6 +34,20 @@ assert.equal(lock.name, manifest.name, "lockfile name must match package.json")
 assert.equal(lock.packages[""].name, manifest.name, "lockfile root name must match package.json")
 assert.equal(lock.version, manifest.version, "lockfile version must match package.json")
 assert.equal(lock.packages[""].version, manifest.version, "lockfile root version must match package.json")
+// Compare the development renderer with the SDK release that supplied its types.
+// The running host is selected independently and never checked against this version.
+const sdk = JSON.parse(await readFile("node_modules/@opencode/plugin/package.json", "utf8"))
+assert.equal(sdk.version, lock.packages["node_modules/@opencode/plugin"].version)
+for (const name of ["@opentui/core", "@opentui/solid", "solid-js"]) {
+  assert.equal(manifest.devDependencies[name], sdk.devDependencies[name], `${name} must match the OpenCode SDK's renderer`)
+}
+const noticeWords = (await readFile("THIRD_PARTY_NOTICES.md", "utf8")).replaceAll("`", "").split(/\s+/)
+for (const name of ["@opencode/client", "@opencode/theme", "string-width", "strip-ansi", "ansi-regex", "get-east-asian-width",
+  "emoji-regex", "mpg123-decoder", "@wasm-audio-decoders/common", "simple-yenc"]) {
+  const version = lock.packages[`node_modules/${name}`].version
+  assert.ok(noticeWords.some((word, i) => word === name && noticeWords[i + 1]?.replace(/[.,:]$/, "") === version),
+    `Update THIRD_PARTY_NOTICES.md for ${name} ${version}`)
+}
 const layout = packageLayout("2.9.0")
 assert.deepEqual(manifest.exports, layout.exports)
 assert.equal(manifest.publishConfig.access, "public")

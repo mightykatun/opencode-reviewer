@@ -123,7 +123,7 @@ const terminal = await build({
 })
 verifyThemeSyntaxBuild(terminal.metafile)
 const serverOnly = new Set(["host-evaluate", "reviewer", "retrieval", "retrieval-tools", "policy", "decision-ledger", "hosting",
-  "history-store", "history-storage-worker", "local-state", "session-mode", "session-instructions", "host-permissions",
+  "history-store", "history-storage-worker", "local-state", "session-mode", "session-yolo", "session-instructions", "host-permissions",
   "controller", "prompts", "steering", "server-runtime", "companion-reads", "companion-access", "approval-transaction"])
 for (const [file, input] of Object.entries(terminal.metafile.outputs["dist/tui.js"].inputs)) {
   if (input.bytesInOutput && serverOnly.has(file.replace(/^src\//, "").replace(/\.ts$/, "")))
