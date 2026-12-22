@@ -142,6 +142,11 @@ export class HistoryCoordinator<R extends RequestIdentity = HostRequest> {
   }
   approval = (fact: ApprovalFact<R>) => {
     if (this.stopped || !fact.approval || !fact.review) return
+    if (fact.yoloRoot) {
+      if (fact.type === "confirmed") this.admit({ type: "yoloConfirmed", at: this.now(),
+        context: { root: fact.yoloRoot, session: fact.request.sessionID, permission: fact.request.id } })
+      return
+    }
     const c = this.candidates.get(fact.request.id)
     const early = this.early.get(fact.request.id)
     // Steering rejections never enter approval accounting. The native reject saves

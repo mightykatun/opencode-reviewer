@@ -10,6 +10,7 @@ export interface LifetimeActivity {
   toolCalls: number
   /** Confirmed automatic steering rejections, read from a separate ledger. Absent when unknown. */
   autoRejected?: number
+  yoloApproved?: number
   timedReviews: number
   meanFullReportMs: number
   meanRatingMs: number
@@ -114,6 +115,7 @@ export function lifetimeReportParts(totals: LifetimeTotals): LifetimeReportPart[
     { text: uiText.lifetime.dialogRating(totals.unsafe, percentage(totals.unsafe)), rating: "unsafe" },
     { text: ["",
     uiText.lifetime.dialogAutoApproved(activity.autoApproved, percentage(activity.autoApproved)),
+    uiText.lifetime.dialogYoloApproved(activity.yoloApproved ?? 0),
     uiText.lifetime.dialogManuallyApproved(activity.manuallyApproved, percentage(activity.manuallyApproved)),
     uiText.lifetime.dialogAutoRejected(autoRejected, percentage(autoRejected)),
     uiText.lifetime.dialogRejected(manuallyRejected, percentage(manuallyRejected)),

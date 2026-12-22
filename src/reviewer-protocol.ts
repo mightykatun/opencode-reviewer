@@ -68,7 +68,7 @@ const history = object({ revision: count, total: count, rank: count }, { entry: 
   session: text, record, unreadable: flag, deleted: flag })
 const since = nullable(count)
 const activity = object({ reviews: count, usageRequests: count, retries: count, autoApproved: count, manuallyApproved: count,
-  rejected: count, toolCalls: count, timedReviews: count, meanFullReportMs: amount, meanRatingMs: amount, since }, { autoRejected: count })
+  rejected: count, toolCalls: count, timedReviews: count, meanFullReportMs: amount, meanRatingMs: amount, since }, { autoRejected: count, yoloApproved: count })
 const totals = object({ requests: count, tokenRequests: count, input: count, output: count, priced: count, cost: amount,
   since, safe: count, unsafe: count, ratingsSince: since, activity })
 const statistics = object({ revision: count, totals }, { conversation: object({ totals, partialHistory: flag }) })

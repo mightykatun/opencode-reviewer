@@ -20,6 +20,25 @@ const payload: HistoryPayload = { safe: true, completedAt: 100, desc: "Resolved 
 const resolve = (c = context, p = payload, outcome: HistoryOutcome = "manual"): HistoryEvent =>
   ({ type: "permissionResolved", context: c, at: 200, outcome, payload: p })
 
+test("YOLO confirmations deduplicate across writers with no report or ordinary outcome", t => {
+  const f = fixture(t)
+  const event = { type: "yoloConfirmed" as const, at: 101, context: { root: "root", session: "child", permission: "p1" } }
+  f.apply(event)
+  const second = f.second()
+  second.apply("writer2", 1, encodeEvent(event))
+  f.apply({ ...event, context: { root: "another", session: "another", permission: "p2" } })
+  const totals = second.query({ type: "totals", conversation: { root: "root" } }) as HistoryTotals
+  assert.equal(totals.totals.activity.yoloApproved, 2)
+  assert.equal(totals.conversation!.totals.activity.yoloApproved, 1)
+  assert.equal(totals.totals.activity.autoApproved, 0)
+  assert.equal(totals.totals.activity.reviews, 0)
+  assert.equal(f.history().total, 0)
+  for (const table of ["reviews", "payloads", "history", "approvals", "attempts"]) {
+    assert.equal(f.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n, 0)
+  }
+  assert.throws(() => encodeEvent({ ...event, context }))
+})
+
 test("validated report controls survive resolved storage and remain escaped for display", t => {
   const f = fixture(t), parser = new StreamingAssessment()
   const desc = "Report\u0000with\u001bcontrols\u202e"

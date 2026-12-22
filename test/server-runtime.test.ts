@@ -838,11 +838,11 @@ function captureShell(f: ReturnType<typeof fakeHost>, request: ReturnType<typeof
   f.hooks.get("execute.before")!({ sessionID: request.sessionID, messageID, id, tool: "shell", input })
 }
 
-async function yoloFixture(t: Parameters<typeof runtimeFixture>[0], options = {}, history = false) {
+async function yoloFixture(t: Parameters<typeof runtimeFixture>[0], options = {}, history?: ServerRuntimeDependencies["history"]) {
   const posts: string[] = []
   const baseURL = await safeJudge(t, posts)
   const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
-  const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, history: history ? {} : undefined,
+  const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, history,
     policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApprove: false, ...options } } })
   await f.runtime.engine()!.refresh.refresh()
   const ask = (id: string, required = false) => {
@@ -907,6 +907,30 @@ test("YOLO off during verification revokes the write and restores advisory revie
   assert.deepEqual(f.replies, [])
   assert.equal(f.posts.length, 1)
   assert.equal(f.ledger.read(key("race"))?.state, "observed")
+})
+
+test("YOLO discards pending history and counts only confirmed replies including a takeover", async t => {
+  const sql = new HistorySQL(new DatabaseSync(":memory:"))
+  const f = await yoloFixture(t, {}, { transport: () => ({
+    async terminate() { sql.close() },
+    async call(message) {
+      if (message.type === "apply") return sql.apply(String(message.writer), Number(message.sequence), String(message.event))
+      if (message.type === "query") return sql.query(message.query as HistoryQuery)
+    },
+  }) })
+  f.ask("pending")
+  await until("report", () => f.runtime.snapshot().views[0]?.view.status === "complete")
+  await f.set(true)
+  await until("takeover", () => f.replies.length === 1)
+  f.ask("new")
+  const totals = () => sql.query({ type: "totals", conversation: { root: "ses_root" } }) as import("../src/history-schema.js").HistoryTotals
+  await until("persisted count", () => totals().totals.activity.yoloApproved === 2)
+  assert.equal(totals().conversation?.totals.activity.yoloApproved, 2)
+  assert.equal(totals().totals.activity.reviews, 1)
+  assert.equal(totals().totals.activity.autoApproved, 0)
+  assert.equal(f.posts.length, 1)
+  assert.deepEqual(f.runtime.snapshot().recent, [])
+  assert.equal((await f.handlers["opencode-reviewer"].history({ sessionID: "ses_root" }, f.call)).total, 0)
 })
 
 for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibling", "unknown sibling"]) {

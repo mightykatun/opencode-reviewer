@@ -51,6 +51,7 @@ export type HistoryOutcome = "auto" | "manual" | "approved" | "rejected" | "canc
 const retrievalCallTools = ["read", "list", "glob", "grep", "ask_context"] as const
 export type RetrievalCallTool = typeof retrievalCallTools[number]
 export type HistoryEvent = (
+  | { type: "yoloConfirmed"; context: HistoryScope & { permission: string }; at: number }
   | { type: "attemptDispatched"; context: HistoryReview; at: number; attempt: string; retry: "initial" | "transport" | "format" }
   | { type: "attemptFinalized"; context: HistoryReview; at: number; attempt: string; usage?: Usage; reportedModel?: string }
   | { type: "toolDispatched"; context: HistoryReview; at: number; call: string; tool?: RetrievalCallTool }
@@ -130,7 +131,7 @@ export function validatePayload(v: HistoryPayload): HistoryPayload {
 /** Fixed shallow shapes bound decoding work and reject accidental evidence/credential fields. */
 function validateEvent(e: HistoryEvent): HistoryEvent {
   const extra: Record<HistoryEvent["type"], string[]> = {
-    attemptDispatched: ["attempt", "retry"], attemptFinalized: ["attempt", "usage", "reportedModel"],
+    yoloConfirmed: [], attemptDispatched: ["attempt", "retry"], attemptFinalized: ["attempt", "usage", "reportedModel"],
     toolDispatched: ["call", "tool"],
     reviewAccepted: ["accepted"], approvalDispatched: ["approval", "automatic"], rejectionConfirmed: ["approval", "steering"],
     approvalSettled: ["approval", "result"], approvalConfirmed: ["approval", "automatic"],
@@ -143,6 +144,12 @@ function validateEvent(e: HistoryEvent): HistoryEvent {
     object(e.versions, ["reviewer", "opencode"])
     text(e.versions.reviewer, HISTORY_VERSION_BYTES)
     if (e.versions.opencode !== null) text(e.versions.opencode, HISTORY_VERSION_BYTES)
+  }
+  if (e.type === "yoloConfirmed") {
+    object(e.context, ["root", "session", "permission"])
+    validateScope(e.context)
+    text(e.context.permission)
+    return e
   }
   validateReview(e.context)
   switch (e.type) {

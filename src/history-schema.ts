@@ -32,7 +32,7 @@ export interface HistoryResolution { outcome?: HistoryOutcome; uncertain: boolea
 export type HistoryResult = HistorySelection | HistoryTotals | HistoryConversationTotals | HistoryResolution
 
 /** Ledger key of the lifetime automatic-rejection count. Conversation keys are 64-hex root IDs. */
-const AUTO_REJECTION_LIFETIME = "lifetime"
+const LIFETIME = "lifetime"
 
 type ReviewKeys = { root: string; session: string; review: string; entry: string }
 type Resolution = HistoryOutcome | "conflict"
@@ -109,6 +109,7 @@ export class HistorySQL {
       const meta = db.prepare(`SELECT revision,CASE WHEN length(CAST(totals AS BLOB))<=${bytes.totals} THEN totals END AS totals FROM meta WHERE id=1`).get()
       if (!count(meta.revision)) throw new HistoryInvalid("Invalid aggregate revision")
       this.parseTotals(meta.totals)
+      db.exec("CREATE TABLE IF NOT EXISTS yolo_approval_totals (id TEXT PRIMARY KEY, count INTEGER NOT NULL)")
     })
   }
   private statement(sql: string) {
@@ -132,12 +133,12 @@ export class HistorySQL {
       FROM auto_rejections WHERE entry=? AND review=?`, entry, review)?.steering)
     return { ...(reason ? { reason } : {}), ...(steering ? { steering } : {}) }
   }
-  /** Automatic rejections come from their own ledger, outside the shared totals JSON.
-   * A missing ledger row is zero and leaves the totals shape unchanged. */
-  private withAutoRejected(totals: LifetimeTotals, id: string): LifetimeTotals {
-    const count = this.get("SELECT count FROM auto_rejection_totals WHERE id=?", id)?.count ?? 0
-    if (!Number.isSafeInteger(count) || count < 0) throw new HistoryInvalid("Invalid automatic rejection totals")
-    return count ? { ...totals, activity: { ...totals.activity, autoRejected: count } } : totals
+  /** Optional counters stay outside the shared totals JSON. */
+  private withDecisionCounts(totals: LifetimeTotals, id: string): LifetimeTotals {
+    const autoRejected = this.get("SELECT count FROM auto_rejection_totals WHERE id=?", id)?.count ?? 0
+    const yoloApproved = this.get("SELECT count FROM yolo_approval_totals WHERE id=?", id)?.count ?? 0
+    if (!count(autoRejected) || !count(yoloApproved)) throw new HistoryInvalid("Invalid decision totals")
+    return { ...totals, activity: { ...totals.activity, ...(autoRejected && { autoRejected }), ...(yoloApproved && { yoloApproved }) } }
   }
   private parseTotals(text: string): LifetimeTotals {
     if (typeof text !== "string" || Buffer.byteLength(text) > bytes.totals) throw new HistoryInvalid("Invalid history totals")
@@ -192,6 +193,16 @@ export class HistorySQL {
       entry, root, next, at)
   }
   private event(e: Exclude<HistoryEvent, { type: "sessionDeleted" }>) {
+    if (e.type === "yoloConfirmed") {
+      const key = opaque(e.type, opaque(e.context.permission))
+      if (this.get("SELECT id FROM contributions WHERE id=?", key)) return
+      this.run("INSERT INTO contributions VALUES (?)", key)
+      for (const id of [LIFETIME, opaque(e.context.root)]) {
+        this.run("INSERT INTO yolo_approval_totals VALUES (?,1) ON CONFLICT(id) DO UPDATE SET count=count+1", id)
+      }
+      this.run("UPDATE meta SET revision=revision+1 WHERE id=1")
+      return
+    }
     const context = e.context
     const keys = { root: rootID(context), session: sessionID(context), review: reviewID(context), entry: entryID(context) }
     const { root, session, review, entry } = keys
@@ -241,7 +252,7 @@ export class HistorySQL {
     const key = opaque(e.type, entry)
     if (this.get("SELECT id FROM contributions WHERE id=?", key)) return
     this.run("INSERT INTO contributions VALUES (?)", key)
-    for (const id of [AUTO_REJECTION_LIFETIME, root])
+    for (const id of [LIFETIME, root])
       this.run("INSERT INTO auto_rejection_totals VALUES (?,1) ON CONFLICT(id) DO UPDATE SET count=count+1", id)
     this.run("UPDATE meta SET revision=revision+1 WHERE id=1")
   }
@@ -306,14 +317,14 @@ export class HistorySQL {
         const row = this.get(`SELECT revision,CASE WHEN length(CAST(totals AS BLOB))<=${bytes.totals} THEN totals END AS totals FROM meta WHERE id=1`)!
         if (!count(row.revision)) throw new HistoryInvalid("Invalid aggregate revision")
         const conversation = q.conversation && this.conversation(rootID(q.conversation))
-        return { revision: row.revision, totals: this.withAutoRejected(this.parseTotals(row.totals), AUTO_REJECTION_LIFETIME),
-          ...(conversation ? { conversation: { ...conversation, totals: this.withAutoRejected(conversation.totals, rootID(q.conversation!)) } } : {}) }
+        return { revision: row.revision, totals: this.withDecisionCounts(this.parseTotals(row.totals), LIFETIME),
+          ...(conversation ? { conversation: { ...conversation, totals: this.withDecisionCounts(conversation.totals, rootID(q.conversation!)) } } : {}) }
       }
       if (q.type === "conversationTotals") {
         const revision = this.get("SELECT revision FROM meta WHERE id=1")!.revision
         if (!count(revision)) throw new HistoryInvalid("Invalid aggregate revision")
         const conversation = this.conversation(rootID(q))
-        return { revision, ...conversation, totals: this.withAutoRejected(conversation.totals, rootID(q)) }
+        return { revision, ...conversation, totals: this.withDecisionCounts(conversation.totals, rootID(q)) }
       }
       return q.type === "resolution" ? this.readResolution(q) : this.browse(q)
     }, false)
