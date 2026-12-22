@@ -1,4 +1,4 @@
-// Inventory owner: advisory/once/steering/unconfigured scenarios, no flags; linux/git/tmux/npm-pack/tar/bundle.
+// Inventory owner: advisory/once/steering/unconfigured/yolo scenarios, no flags. linux/git/tmux/npm-pack/tar/bundle.
 // Headless server review: one managed OpenCode service with the installed package listed only in the
 // project's opencode.json, a server-user reviewer policy file, a synthetic session model and a loopback
 // reviewer. No terminal is ever attached. Proves the server engine's scoped model request and outcome.
@@ -8,6 +8,7 @@ import { runtimeArguments } from "./runtime-inventory.mjs"
 import { headlessFixture, reviewerModel } from "./smoke-v2-headless-support.mjs"
 
 const { scenario } = runtimeArguments("smoke-v2-headless.mjs")
+const yolo = scenario === "yolo"
 const automatic = scenario === "once", steering = scenario === "steering", configured = scenario !== "unconfigured"
 const marker = "HEADLESS_MARKER"
 const prompt = "Run the headless marker command."
@@ -37,6 +38,11 @@ try {
   // Boot the location: the server plugin registers its RPC during activation.
   const session = await client.session.create({ title: "Headless review fixture", location })
   await fixture.verified(configured ? { enabled: true } : { enabled: false, reason: "no-policy" })
+  if (yolo) {
+    await rpc().mode({ sessionID: session.id, set: false }, { location })
+    assert.deepEqual(await rpc().yolo({ sessionID: session.id, set: true }, { location }), { root: session.id, yolo: true })
+    assert.equal((await rpc().mode({ sessionID: session.id }, { location })).yolo, true)
+  }
   await client.session.prompt({ sessionID: session.id, text: prompt })
   const asked = await until("native permission", () => fixture.asked(session.id)[0])
   assert.equal(asked.data.action, "shell")
@@ -46,7 +52,7 @@ try {
     assert.equal(result.reviewPOSTs.length, 0, "An unconfigured server never calls a reviewer model")
     assert.equal(replied(asked.data.id).length, 0, "An unconfigured server never replies")
     assert.deepEqual((await client.permission.list({ sessionID: session.id })).map(item => item.id), [asked.data.id])
-  } else {
+  } else if (!yolo) {
     await until("reviewer POST", () => result.reviewPOSTs.length === 1)
     const reviewed = await until("completed server review", async () => {
       const value = await snapshot()
@@ -64,7 +70,7 @@ try {
       assert.deepEqual((await client.permission.list({ sessionID: session.id })).map(item => item.id), [asked.data.id])
     }
   }
-  if (automatic || steering) {
+  if (automatic || steering || yolo) {
     await until("automatic native reply", () => replied(asked.data.id).length === 1, 30000)
     assert.equal(replied(asked.data.id)[0].data.reply, steering ? "reject" : "once")
   } else {
@@ -79,14 +85,25 @@ try {
     assert.match(output.content, /Rejected by opencode-reviewer: Marker command not needed\. Skip the marker command\./)
   } else assert.match(output.content, new RegExp(marker))
   assert.equal(replied(asked.data.id).length, 1, "Exactly one native resolution")
-  assert.equal(result.reviewPOSTs.length, configured ? 1 : 0, "Exactly one reviewer POST per reviewed permission")
+  const reviews = configured && !yolo ? 1 : 0
+  assert.equal(result.reviewPOSTs.length, reviews, "Exactly one reviewer POST per reviewed permission")
   // The server records the review and its outcome once in the shared v2 store.
   const statistics = await until("recorded statistics", async () => {
     const value = await rpc().statistics({ sessionID: session.id }, { location })
-    return value.conversation?.totals.requests === (configured ? 1 : 0) && value.totals.requests === (configured ? 1 : 0) ? value : false
+    if (yolo && value.conversation?.totals.activity.yoloApproved !== 1) return false
+    return value.conversation?.totals.requests === reviews && value.totals.requests === reviews ? value : false
   })
   result.statistics = statistics
-  if (configured) {
+  if (yolo) {
+    assert.equal(statistics.totals.activity.yoloApproved, 1)
+    assert.equal(statistics.totals.activity.autoApproved, 0)
+    assert.equal(statistics.totals.activity.reviews, 0)
+    assert.equal((await rpc().history({ sessionID: session.id }, { location })).total, 0)
+    await until("idle expiration restores disabled preference", async () => {
+      const mode = await rpc().mode({ sessionID: session.id }, { location })
+      return !mode.enabled && !mode.yolo
+    })
+  } else if (configured) {
     assert.equal(statistics.conversation.totals.safe + statistics.conversation.totals.unsafe, 1)
     const history = await rpc().history({ sessionID: session.id }, { location })
     result.history = history

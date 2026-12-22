@@ -97,7 +97,7 @@ test("session instructions selects one installed production host with the existi
 
 test("V2 acceptance includes each production review case exactly once and retains explicit synthetic classifications", () => {
   const cases = profilePlan("v2-acceptance")
-  assert.equal(cases.length, 79)
+  assert.equal(cases.length, 81)
   assert.equal(cases.length, new Set(cases.map(value => value.id)).size)
   assert.deepEqual(cases.filter(value => value.entrypoint === "scripts/smoke-v2-lifecycle.mjs").map(value => value.scenario),
     ["cold-startup", "viewer-attach-detach", "viewer-settings-sounds"])
@@ -112,7 +112,7 @@ test("V2 acceptance includes each production review case exactly once and retain
   assert.deepEqual(steering.map(value => value.scenario).sort(), ["fast-steering", "normal-steering", "normal-steering-cancel-verification", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap"])
   assert.ok(steering.every(value => value.classification === "production-host" && value.hosts === 1 && value.timeoutMs === 240000))
   const headless = cases.filter(value => value.entrypoint === "scripts/smoke-v2-headless.mjs")
-  assert.deepEqual(headless.map(value => value.scenario).sort(), ["advisory", "once", "steering", "unconfigured"])
+  assert.deepEqual(headless.map(value => value.scenario).sort(), ["advisory", "once", "steering", "unconfigured", "yolo"])
   assert.ok(headless.every(value => value.classification === "production-host" && value.hosts === 1))
   for (const scenario of ["managed-required", "overlapping-edit", "policy-directory-replaced"]) {
     const selected = cases.find(value => value.id === `smoke-v2-headless-lifecycle/${scenario}`)
@@ -141,7 +141,7 @@ test("V2 acceptance includes each production review case exactly once and retain
   assert.deepEqual(keyboardMouseOff.args, ["normal-history-keyboard-mouse-off"])
   assert.ok(keyboardMouseOff.requires.includes("bundle"), "Exercises real production history and approvals from the parent's fresh build")
   const notifications = cases.filter(value => value.entrypoint === "scripts/smoke-v2-notifications.mjs")
-  assert.deepEqual(notifications.map(value => value.scenario).sort(), ["execution", "forms", "manual-handoff", "unavailable-review"])
+  assert.deepEqual(notifications.map(value => value.scenario).sort(), ["execution", "forms", "manual-handoff", "unavailable-review", "yolo"])
   assert.ok(notifications.every(value => value.classification === "production-host" && value.requires.includes("bundle")))
 })
 

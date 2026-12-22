@@ -29,6 +29,7 @@ export const reviewerRpc = Rpc.define({ id: "opencode-reviewer", methods: {
   history: { input: { type: "object" }, output: { type: "object" } },
   statistics: { input: { type: "object" }, output: { type: "object" } },
   mode: { input: { type: "object" }, output: { type: "object" } },
+  yolo: { input: { type: "object" }, output: { type: "object" } },
   instructions: { input: { type: "object" }, output: { type: "object" } },
   control: { input: { type: "object" }, output: { type: "object" } },
 }, events: {} })

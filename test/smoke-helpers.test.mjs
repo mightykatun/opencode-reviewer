@@ -243,6 +243,8 @@ test("palette readiness rejects input echoes and unselected results, accepts the
   assert.equal(selectedPaletteResult(palette("Previous command", false), title), false)
   assert.equal(selectedPaletteResult(palette(title), title), true)
   assert.equal(selectedPaletteResult(palette(title + " extra"), title), false)
+  assert.equal(selectedPaletteResult(palette(title), title, "Reviewer:"), true)
+  assert.equal(selectedPaletteResult(palette("Reviewer: Other"), title, "Reviewer:"), false)
   assert.equal(selectedPaletteResult(palette(title).replace("Commands\n", ""), title), true, "current palette has no persistent title")
 })
 

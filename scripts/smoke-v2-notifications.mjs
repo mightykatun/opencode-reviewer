@@ -15,6 +15,7 @@ import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { readObservation } from "./smoke-observations.mjs"
 import { installedDriver } from "./smoke-driver.mjs"
+import { activatePalette } from "./smoke-ui.mjs"
 import { monitorSource } from "./smoke-monitor.mjs"
 import { nativeSnapshot, notificationSource } from "./smoke-notifications.mjs"
 
@@ -152,6 +153,11 @@ const observation = async () => {
     assert.ok(record.manual.length <= allowedManual, "Only explicit admitted user controls")
     for (const event of replied) {
       assert.equal(event.data.reply, "once")
+      if (scenario === "yolo") {
+        assert.equal(event.data.sessionID, sessionID)
+        assert.equal(record.manual.length, 0)
+        continue
+      }
       assert.ok(record.manual.some(manual => manual.type === "once" && manual.sessionID === event.data.sessionID
         && manual.requestID === event.data.requestID), "Every reply is attributable to an explicit fixture manual action")
     }
@@ -357,7 +363,8 @@ try {
     timeoutMs: 120000, ...(phase === "invalid" ? { fileIO: {} } : {}) }
   const tui = { notify: true, notifySound: false, staleReminderSeconds: reminderMs / 1000,
     notifications: Object.fromEntries(["attention", "unsafe", "question", "approved", "ended", "error"].map(kind => [kind,
-       { banner: kind === "attention" || kind === "question" || scenario === "execution" && ["ended", "error"].includes(kind), sound: false }])) }
+        { banner: kind === "attention" || kind === "question" || scenario === "execution" && ["ended", "error"].includes(kind)
+          || scenario === "yolo" && kind === "approved", sound: false }])) }
   cli = { $schema: "https://opencode.ai/v2/cli.json", animations: false, attention: { notifications: false, sound: false },
     session: { permissions: "prompt" }, plugins: [reviewer, monitor] }
   await publish(policyFile, phase === "invalid" ? { server: serverPolicy } : { server: serverPolicy, tui })
@@ -410,7 +417,37 @@ try {
   assert.equal(productionReady.state.runtime, true)
   await verifiedSnapshot(service, project, phase === "invalid" ? { enabled: false, reason: "invalid-policy" } : { enabled: true })
 
-  if (scenario === "manual-handoff") {
+  if (scenario === "yolo") {
+    await start("handoff")
+    const status = mode => `◈ Reviewer ${mode}`
+    await until("root prompt footer", () => capture().includes(status("on")))
+    await saveCapture("reviewer-on")
+    const palette = (action, mode) => activatePalette({
+      query: `Reviewer: ${action} YOLO`,
+      send: (...keys) => runtime.tmux("send-keys", "-t", "v2-notifications", ...keys),
+      capture: () => runtime.tmux("capture-pane", "-p", "-e", "-t", "v2-notifications"),
+    }, `Reviewer: ${action} YOLO for conversation`, screen => screen.includes(status(mode)))
+    await palette("Enable", "YOLO")
+    await saveCapture("reviewer-yolo")
+    assert.match(capture(), /interrupt +◈ Reviewer YOLO +shift\+tab/)
+    await palette("Disable", "on")
+    await command({ type: "mode-command", id: "reviewer.disable" })
+    await until("saved disable", () => capture().includes(status("off")))
+    await saveCapture("reviewer-off")
+    await palette("Enable", "YOLO")
+    expectedReplies = 2
+    releaseTools("handoff", [shell("first"), shell("second")])
+    await until("two YOLO decisions and successful root", record => recordReplies(record).length === 2
+      && events(record, "session.execution.succeeded").length === 1)
+    await until("restored footer", () => capture().includes(status("off")))
+    await quiet("YOLO never delivers approval banners or reminders", 0, 1500, async record => {
+      const asked = events(record, "permission.asked").map(event => event.data.id)
+      assert.equal(asked.length, 2)
+      assert.deepEqual(recordReplies(record).map(event => event.data.requestID).sort(), asked.sort())
+      assert.deepEqual((await execution()).trim().split("\n").sort(), ["first", "second"])
+      assert.doesNotMatch(capture(), /Permission analysis|Allowed in/)
+    })
+  } else if (scenario === "manual-handoff") {
     await start("handoff")
     releaseTools("handoff", [shell("first"), shell("second")])
     const requests = await until("two actual native shell permissions", record => {
@@ -626,9 +663,9 @@ try {
   }
 
   const final = await observation(), finalAttention = await attention()
-  const expectedShows = scenario === "manual-handoff" ? 3 : 2
+  const expectedShows = scenario === "yolo" ? 0 : scenario === "manual-handoff" ? 3 : 2
   assert.equal(shows(finalAttention).length, expectedShows)
-  assert.equal(recordReplies(final).length, scenario === "manual-handoff" ? 2 : 0)
+  assert.equal(recordReplies(final).length, scenario === "manual-handoff" || scenario === "yolo" ? 2 : 0)
   assert.equal(reviewCalls().length, expectedReviews)
   assert.equal(calls.filter(call => call.url === "/v1/chat/completions").length,
     scenario === "execution" ? 5 : scenario === "unavailable-review" ? 3 : 2)

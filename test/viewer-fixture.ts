@@ -47,6 +47,7 @@ export function viewerFixture(dependencies: PluginDependencies = {}) {
   const native = new Map<string, HostRequest[]>()
   const layers: KeymapLayer[] = []
   const slots = new Set<{ prepend?: string
+    after?: string
     append?: string
     render(): unknown }>()
   const dispatched: string[] = []

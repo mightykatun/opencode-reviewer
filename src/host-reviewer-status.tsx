@@ -12,7 +12,8 @@ export function reviewerStatus(root: string, result: unknown): Status {
 }
 
 export function setupReviewerStatus(ctx: Plugin.Context, home: ViewerLocation, root: () => string | undefined) {
-  return ctx.ui.slot({ prepend: "prompt.footer.status", render: input => {
+  // The native status fills the left side. Its next sibling starts the right group.
+  return ctx.ui.slot({ after: "prompt.footer.status", render: input => {
     const session = createMemo(() => input.sessionID && input.sessionID === root() ? input.sessionID : undefined)
     const revision = createMemo(() => {
       const snapshot = home.snapshot()
@@ -51,6 +52,6 @@ export function setupReviewerStatus(ctx: Plugin.Context, home: ViewerLocation, r
         default: return text.muted
       }
     }
-    return <Show when={session()}><text fg={color()}>{uiText.sessionMode.status[status()]}</text></Show>
+    return <Show when={session()}><text fg={color()} wrapMode="none" truncate>{uiText.sessionMode.status[status()]}</text></Show>
   } })
 }

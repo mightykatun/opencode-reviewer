@@ -49,6 +49,7 @@ Focused checks are `smoke-v2-review.mjs` scenarios unless another file is named:
 | Server decision lifecycle (reply arbitration, managed permissions, same-step steering, session heads, policy edits, restart, 2.8 state) | `smoke-v2-headless-lifecycle.mjs` `human-reply-race`, `managed-required`, `same-step-steering`, `root-blocker-child-progress`, `policy-edit-pending`, `overlapping-edit`, `policy-directory-replaced`, `restart-shared-stats`, `server-state-upgrade` |
 | Viewer reconnect and stalls | `viewer-reconnect-idle`, `viewer-reconnect-countdown`, `viewer-stalled-stream` |
 | Review modes | `advisory`, `normal`, `fast` |
+| YOLO expiration, footer, silent replies and totals | `smoke-v2-headless.mjs` `yolo` and `smoke-v2-notifications.mjs` `yolo` |
 | Steering rejection and steered notifications | `smoke-v2-steering.mjs` `normal-steering`, `fast-steering`, `normal-steering-cap` |
 | Steering follow-up context and native stream gaps | `smoke-v2-steering.mjs` `normal-steering-follow-up`, `normal-steering-stream-gap` |
 | Steering Cancel during verification | `smoke-v2-steering.mjs` `normal-steering-cancel-verification` |
@@ -120,6 +121,9 @@ UI, history and notifications:
 - Types: `host-types.ts`, `types.ts` and `embedding-types.ts`. Embedding types are observation and backend seams, never approval overrides or options.
 
 ## Approval
+
+- `session-yolo.ts` owns a temporary root override shared across service locations. The `yolo` RPC switches it. Ordinary mode changes affect the saved preference only while YOLO is active. Valid policy edits preserve the grant. Clear on service trust loss, invalid server policy, root failure, interruption, deletion or full family completion. Share background checks with notifications and keep expiration independent of viewer delivery.
+- YOLO is the explicit exception to ordinary mode, category and verdict requirements. It answers eligible pending and new permissions with native `once` without reviewer work. Preserve exact invocation binding, project and root attribution, required decisions, manual tombstones, queue order, live events and ledger checks. Recheck the same grant immediately before reservation. Drop superseded unsaved reports and keep already dispatched transactions. Only a confirmed YOLO reply contributes to `yolo_approval_totals`. Never send approval notices or add a history entry for one.
 
 - Read `metadata.required` from the original request and again at dispatch. Only absence or boolean false permits automation. Leave required requests in native order and review them for manual attention. Native Reject can settle still-pending siblings of the same session and assistant message. Defer steering if the batch is uncertain or includes a required sibling.
 - Only `commitInventory` publishes a location-wide inventory. Use the session list for read-only verification of the exact native head. Preserve identity-only blockers. Before reservation, check the durable root mode proof and the native event revision. Subscribed runtimes in the same managed service revoke mode proofs together.
@@ -195,6 +199,8 @@ Only the agentic retrieval loop chooses files. Never parse commands to pick file
 - Snapshots carry only identity, status, reports, automation flags, nonsecret `tui` settings with a sound generation and recent confirmed decisions. Policy errors use fixed copy. Only allowlisted review errors and safe HTTP statuses reach the panel. Evidence, prompts, credentials and paths never cross the RPC.
 
 ## UI
+
+- Place a single mode label after the flexible `prompt.footer.status` on the main conversation only, first in the right group. `host-reviewer-status.tsx` reads the effective setting independently of pending views. A missing or invalid status is unavailable. The terminal never owns the YOLO grant.
 
 - Never change the UI unless asked to. That covers layout, copy, colors and footer contents.
 - Observe `sidebar.content` and render through `app`. Keep one stable slot root with live and history siblings. Key the live panel by request ID. Changing fragment or view keys remounts Markdown and resets scrolling.

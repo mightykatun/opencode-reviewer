@@ -10,12 +10,12 @@ export const runtimeInventory = {
   "smoke-v2-lifecycle.mjs": host(["cold-startup", "viewer-attach-detach", "viewer-settings-sounds"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
   "smoke-v2-review.mjs": host(["advisory", "advisory-evidence-timeout", "advisory-history-once", "advisory-history-always", "advisory-history-reject", "normal", "normal-retrieval", "normal-retrieval-model", "fast", "normal-mouse-off", "normal-cancel", "normal-native-enter", "normal-native-enter-click", "normal-native-pin", "normal-ledger-schema", "child-route-progress", "fast-descendant", "normal-history", "normal-history-default-home", "normal-history-cover", "normal-history-keyboard-mouse-off", "fast-history-cover", "fast-notifications",
       "normal-hide", "normal-dialog", "normal-resize", "fast-dialog", "normal-hidden-complete", "normal-home-route", "normal-location-tab", "normal-highlighted-choice", "fast-highlighted-choice", "normal-edit", "normal-directory-edit", "normal-skill", "fast-skill", "normal-tool", "fast-tool", "normal-code-mode-tool", "fast-code-mode-tool", "normal-project-transition", "normal-long-session", "normal-large-source", "viewer-reconnect-idle", "viewer-reconnect-countdown", "viewer-stalled-stream", "normal-instructions"], [], { scenarioHosts: { "viewer-reconnect-idle": 2, "viewer-reconnect-countdown": 2, "viewer-stalled-stream": 2 }, requires: ["linux", "git", "python3", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"] }),
-  "smoke-v2-notifications.mjs": host(["manual-handoff", "forms", "execution", "unavailable-review"], [], {
+  "smoke-v2-notifications.mjs": host(["manual-handoff", "forms", "execution", "unavailable-review", "yolo"], [], {
     requires: ["linux", "git", "python3", "tmux", "npm-pack", "tar", "bundle"], timeoutMs: 360000 }),
   "smoke-v2-steering.mjs": host(["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification"], [], {
     requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-worktree.mjs": host(["normal-worktree-descendant", "normal-removed-worktree", "disable-during-verification"], [], { requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
-  "smoke-v2-headless.mjs": host(["advisory", "once", "steering", "unconfigured"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
+  "smoke-v2-headless.mjs": host(["advisory", "once", "steering", "unconfigured", "yolo"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
   "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "overlapping-edit", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"], [],
     { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"], timeoutMs: 480000 }),
   "smoke-notification-desktop.ts": { classification: "interactive", scenarios: ["default"], default: "default", flags: ["all", "sounds", "click", "critical"],
@@ -84,12 +84,12 @@ export const runtimeProfiles = {
     ...["normal-skill", "fast-skill", "normal-tool", "fast-tool", "normal-code-mode-tool", "fast-code-mode-tool", "normal-mouse-off", "normal-cancel", "normal-native-enter", "normal-native-enter-click", "normal-native-pin", "normal-ledger-schema", "fast-descendant", "normal-history", "normal-history-default-home", "normal-history-cover", "normal-history-keyboard-mouse-off",
       "fast-history-cover", "fast-notifications", "normal-hide", "normal-dialog", "normal-resize", "fast-dialog",
       "normal-hidden-complete", "normal-home-route", "normal-location-tab", "normal-highlighted-choice", "fast-highlighted-choice", "normal-edit", "normal-directory-edit"].map(scenario => ["smoke-v2-review.mjs", scenario]),
-    ...["manual-handoff", "forms", "execution", "unavailable-review"].map(scenario => ["smoke-v2-notifications.mjs", scenario]),
+    ...["manual-handoff", "forms", "execution", "unavailable-review", "yolo"].map(scenario => ["smoke-v2-notifications.mjs", scenario]),
     ...["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification"].map(scenario => ["smoke-v2-steering.mjs", scenario]),
     ["smoke-v2-worktree.mjs", "normal-worktree-descendant"],
     ["smoke-v2-worktree.mjs", "normal-removed-worktree"],
     ["smoke-v2-worktree.mjs", "disable-during-verification"],
-    ...["advisory", "once", "steering", "unconfigured"].map(scenario => ["smoke-v2-headless.mjs", scenario]),
+    ...["advisory", "once", "steering", "unconfigured", "yolo"].map(scenario => ["smoke-v2-headless.mjs", scenario]),
     ...["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "overlapping-edit", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"].map(scenario => ["smoke-v2-headless-lifecycle.mjs", scenario]),
   ],
   "v2-permissions": [

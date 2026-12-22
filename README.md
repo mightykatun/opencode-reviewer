@@ -480,8 +480,10 @@ it normally appears red, but text matching native denial phrases such as
 
 | Command | Palette entry | Effect |
 | --- | --- | --- |
-| `/reviewer-disable` | Reviewer: Disable for conversation | Turns review off for the main conversation and all its subagents. Stops unapproved reviews and countdowns. |
+| `/reviewer-disable` | Reviewer: Disable for conversation | Turns ordinary review off for the main conversation and all its subagents. Stops unapproved reviews and countdowns. |
 | `/reviewer-enable` | Reviewer: Enable for conversation | Turns review back on. |
+| `/reviewer-yolo` | Reviewer: Enable YOLO for conversation | Allows eligible pending and new permissions once without review until the conversation finishes. |
+| `/reviewer-yoloff` | Reviewer: Disable YOLO for conversation | Ends YOLO immediately and restores the saved reviewer setting. |
 | `/reviewer-history` or Alt+H | Reviewer: Report history | Opens saved reports. |
 | `/reviewer-stats` | Reviewer: Statistics | Opens usage totals. |
 | `/reviewer-instructions` or Alt+I | Reviewer: Session instructions | Edits review rules for the conversation. |
@@ -490,6 +492,41 @@ The enable and disable setting is saved and survives resume. Other terminals of
 this user pick up a change within a few seconds. Both commands work from a
 subagent and apply to the whole conversation. They also work when the
 review configuration is invalid.
+
+The main conversation's prompt footer shows **◈ Reviewer on** in green,
+**◈ Reviewer off** in orange, **◈ Reviewer YOLO** in red or **◈ Reviewer unavailable**
+in muted text. Colors follow your OpenCode theme. On includes advisory review.
+
+### YOLO mode
+
+**YOLO can immediately approve destructive operations.** Run `/reviewer-yolo`
+from the main conversation or a subagent to let the server answer **Allow once**
+for the whole conversation, including subagents in other worktrees. This takes
+over pending requests, even ones with an Unsafe report or a running countdown.
+It skips the reviewer, retrieval, session instructions, steering and countdowns.
+It works with `autoApprove` off, disabled review categories and a disabled
+conversation. A valid server policy and a working decision ledger are required.
+
+OpenCode's required decisions, canceled requests and permissions the server
+cannot verify stay manual. They still block later requests in the same session.
+Questions and forms still need your input. YOLO never changes permission rules.
+
+If you enable YOLO while idle, it applies to the next run. It stays active across
+terminal disconnects and overlapping work until the main agent succeeds and
+all subagents, permissions, forms and background processes finish. This is the
+Session ended condition even with notifications muted. A main agent failure or
+interruption also turns it off. YOLO clears on service restart, plugin reload,
+invalid server policy or loss of the server's event stream, hosting verification
+or decision ledger.
+
+Use `/reviewer-yoloff` to stop YOLO. Unsent requests return to ordinary handling.
+Replies already sent cannot be undone. `/reviewer-enable` and `/reviewer-disable`
+change the preference that resumes afterward. Both leave YOLO running.
+
+YOLO approvals produce no approval notifications or Alt+H entries. Taking over
+a pending permission discards its unsaved report. Prior model usage and completed
+review counts remain. Manual attention, questions, errors and Session ended
+notifications still follow your settings.
 
 ### Connection
 
@@ -584,6 +621,8 @@ directory.
 Both views show reviews, retries, tokens, tool calls, cost and the Safe and Unsafe
 shares. They also show auto-approvals, manual approvals, automatic steering
 rejections, manual rejections, and the average time to rating and to full report.
+**YOLO-approved** counts each confirmed YOLO permission once in its own row.
+It contributes to neither ratings nor ordinary auto-approvals.
 
 - **Reviews** count each validated review once. A new review after re-enabling
   counts again. Percentages use Safe plus Unsafe as the base.
