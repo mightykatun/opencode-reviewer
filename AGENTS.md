@@ -273,6 +273,8 @@ Observer, accounting and persistence failures never change review or approval. D
 
 ## Releases
 
+- For a release request, increment only the patch number by one (`X.Y.Z` to `X.Y.(Z+1)`) unless the user explicitly specifies another version. Confirm the current version against Git and npm first. Keep the chosen version fixed for the entire request. If it is already taken or the sources disagree, stop and report the conflict. Never skip to another number.
+- If release CI fails, inspect the failed job and retry the workflow for the same tag and commit after addressing the cause. Keep the original version even if a retry fails. Never move a published tag, bypass checks or blindly repeat an upload. If publication might have succeeded, verify the existing archive first. Report any remaining blocker to the user.
 - Bump with `npm version X.Y.Z --no-git-tag-version`, which updates `package.json` and `package-lock.json`. Commit, tag `vX.Y.Z` on that commit with a lightweight tag (`git tag vX.Y.Z`, never `-a`, because the push identity check compares the pushed ref with the validated commit) and push the tag. Tag, commit and manifests must match. Build metadata is rejected.
 - `release.yml` runs on `v*` tag pushes, or on manual dispatch from the default branch with an existing tag. Creating a GitHub release doesn't trigger it. Concurrency uses `queue: max` with cancellation disabled.
 - The read-only validation job type-checks and tests the tag. It runs `check:package`. It then runs workflow lint, helper tests and the release smoke tests from a complete policy checkout at `github.workflow_sha`.
