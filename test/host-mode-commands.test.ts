@@ -1,6 +1,23 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { viewerFixture } from "./viewer-fixture.js"
+import { reviewerStatus } from "../src/host-reviewer-status.js"
+import { uiText } from "../src/ui-text.js"
+
+test("root footer prepends one status, rejects foreign modes and displays YOLO above saved disable", async t => {
+  const f = viewerFixture()
+  t.after(() => f.life.stop())
+  assert.equal([...f.slots].filter(s => s.prepend === "prompt.footer.status").length, 1)
+  const label = (result: unknown) => uiText.sessionMode.status[reviewerStatus("root", result)]
+  assert.equal(label({ root: "root", enabled: true }), "◈ Reviewer on")
+  assert.equal(label({ root: "root", enabled: false }), "◈ Reviewer off")
+  assert.equal(label({ root: "root", enabled: false, yolo: true }), "◈ Reviewer YOLO")
+  assert.equal(label({ root: "other", enabled: true, yolo: true }), "◈ Reviewer unavailable")
+  assert.equal(label({ root: "root", enabled: true, yolo: 1 }), "◈ Reviewer unavailable")
+  assert.equal(f.runtime.rootRoute(), "root")
+  f.route({ type: "session", sessionID: "child" })
+  assert.equal(f.runtime.rootRoute(), undefined)
+})
 
 test("YOLO palette and slash controls share the captured conversation and report errors", async t => {
   const f = viewerFixture()

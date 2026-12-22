@@ -1,0 +1,56 @@
+import type { Plugin } from "@opencode/plugin/tui"
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
+import type { ViewerLocation } from "./host-runtime.js"
+import { uiText } from "./ui-text.js"
+
+type Status = keyof typeof uiText.sessionMode.status
+export function reviewerStatus(root: string, result: unknown): Status {
+  const value = result as { root?: unknown; enabled?: unknown; yolo?: unknown } | null
+  if (value?.root !== root || typeof value.enabled !== "boolean"
+    || (value.yolo !== undefined && typeof value.yolo !== "boolean")) return "unavailable"
+  return value.yolo ? "yolo" : value.enabled ? "on" : "off"
+}
+
+export function setupReviewerStatus(ctx: Plugin.Context, home: ViewerLocation, root: () => string | undefined) {
+  return ctx.ui.slot({ prepend: "prompt.footer.status", render: input => {
+    const session = createMemo(() => input.sessionID && input.sessionID === root() ? input.sessionID : undefined)
+    const revision = createMemo(() => {
+      const snapshot = home.snapshot()
+      return snapshot?.review.enabled ? snapshot.modeRevision ?? 0 : undefined
+    })
+    const [status, setStatus] = createSignal<Status>("unavailable")
+    let displayed: string | undefined
+    createEffect(() => {
+      const sessionID = session(), version = revision()
+      if (sessionID !== displayed) { displayed = sessionID; setStatus("unavailable") }
+      if (!sessionID || version === undefined) { setStatus("unavailable"); return }
+      const abort = new AbortController()
+      const signal = AbortSignal.any([home.feed.signal, abort.signal])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      // Idle conversations have no controller consumer refreshing the saved mode.
+      const refresh = async () => {
+        let next: Status = "unavailable"
+        try {
+          const result = await home.feed.rpc.mode({ sessionID }, { location: home.feed.location,
+            signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
+          next = reviewerStatus(sessionID, result)
+        } catch {}
+        if (signal.aborted || sessionID !== session() || revision() !== version) return
+        setStatus(next)
+        timer = setTimeout(refresh, 2000)
+      }
+      void refresh()
+      onCleanup(() => { abort.abort(); clearTimeout(timer) })
+    })
+    const color = () => {
+      const text = ctx.theme.text
+      switch (status()) {
+        case "on": return text.feedback.success.base
+        case "off": return text.feedback.warning.base
+        case "yolo": return text.feedback.error.base
+        default: return text.muted
+      }
+    }
+    return <Show when={session()}><text fg={color()}>{uiText.sessionMode.status[status()]}</text></Show>
+  } })
+}
