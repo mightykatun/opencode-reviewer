@@ -838,6 +838,77 @@ function captureShell(f: ReturnType<typeof fakeHost>, request: ReturnType<typeof
   f.hooks.get("execute.before")!({ sessionID: request.sessionID, messageID, id, tool: "shell", input })
 }
 
+async function yoloFixture(t: Parameters<typeof runtimeFixture>[0], options = {}, history = false) {
+  const posts: string[] = []
+  const baseURL = await safeJudge(t, posts)
+  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+  const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, history: history ? {} : undefined,
+    policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoApprove: false, ...options } } })
+  await f.runtime.engine()!.refresh.refresh()
+  const ask = (id: string, required = false) => {
+    const request = { ...shellRequest(id), metadata: { required } }
+    captureShell(f, request)
+    f.pending.push(request)
+    f.push({ type: "permission.asked", location, data: request })
+  }
+  const set = (on: boolean) => f.runtime.setYolo("ses_root", on, f.life.signal)
+  return { ...f, posts, ask, set, ledger }
+}
+
+test("YOLO takes over a countdown and ignores disabled categories and saved disable", async t => {
+  const f = await yoloFixture(t, { autoApprove: true, autoApproveDelaySeconds: 60 })
+  f.ask("first")
+  await until("countdown", () => f.runtime.snapshot().views[0]?.view.autoApproval?.status === "countdown")
+  await f.set(true)
+  await until("takeover", () => f.replies.length === 1)
+  await f.runtime.modes.set("ses_root", false)
+  const engine = f.runtime.engine()
+  await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, autoApprove: false, reviewBash: false, reviewTools: false } }))
+  await until("valid policy replacement", () => !!f.runtime.engine() && f.runtime.engine() !== engine)
+  f.ask("second")
+  await until("disabled override", () => f.replies.length === 2)
+  await f.set(false)
+  f.ask("third")
+  await until("normal policy", () => f.runtime.snapshot().views.some(row => row.view.request.id === "third" && row.view.status === "unrelated"))
+  await f.runtime.modes.load("ses_root", f.life.signal)
+  assert.equal(f.runtime.modes.status("ses_root"), "disabled")
+  assert.deepEqual(f.replies.map(item => [item.requestID, item.decision]), [["first", "once"], ["second", "once"]])
+  assert.equal(f.posts.length, 1)
+  assert.deepEqual(f.runtime.snapshot().recent, [])
+})
+
+test("YOLO preserves required queue heads, suppresses all model calls and exits on root interruption", async t => {
+  const f = await yoloFixture(t)
+  await f.set(true)
+  f.ask("required", true)
+  f.ask("next")
+  await until("verified follower", () => !!f.ledger.read(key("next"))?.fingerprint)
+  assert.deepEqual(f.replies, [])
+  f.pending.shift()
+  f.push(answer("required"))
+  await until("next permission", () => f.replies.length === 1)
+  assert.deepEqual(f.posts, [])
+  f.push({ type: "session.execution.interrupted", location, durable: { aggregateID: "ses_root", seq: 7 }, data: { sessionID: "ses_root" } })
+  f.ask("normal")
+  await until("restored reviewer", () => f.runtime.snapshot().views.some(row => row.view.status === "complete"))
+  assert.equal(f.posts.length, 1)
+  assert.equal(f.replies.length, 1)
+})
+
+test("YOLO off during verification revokes the write and restores advisory review", async t => {
+  const f = await yoloFixture(t)
+  await f.set(true)
+  const held = holdVerification(f)
+  f.ask("race")
+  await held.started
+  await f.set(false)
+  held.release()
+  await until("fresh advisory review", () => f.runtime.snapshot().views[0]?.view.status === "complete")
+  assert.deepEqual(f.replies, [])
+  assert.equal(f.posts.length, 1)
+  assert.equal(f.ledger.read(key("race"))?.state, "observed")
+})
+
 for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibling", "unknown sibling"]) {
   test(`managed decisions stay manual: ${mode}`, async t => {
     const steering = mode === "steering" || mode.includes("sibling")

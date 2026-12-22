@@ -44,6 +44,8 @@ export type Evaluate<R extends RequestIdentity = HostRequest> = (request: R, sig
   execution?: { review: string; root?: string }) => ReviewEvaluation<ReviewResult | null>
 interface Entry<R extends RequestIdentity = HostRequest> {
   view: View<R>; abort: AbortController; root?: string; gateRevision: number
+  yolo?: object
+  bypassReady?: boolean
   /** Holds the same pending request's cache during a fresh ancestry check. */
   previousModeRoot?: string
   suspension?: "mode" | "unavailable"
@@ -90,6 +92,7 @@ export interface NativeApproval<R extends RequestIdentity = HostRequest> extends
 export interface NativePermissionReply { sessionID: string; requestID: string; decision: string }
 
 export type ApprovalFact<R extends RequestIdentity = HostRequest> = { type: "dispatched" | "confirmed" | "settled"; request: R; automatic: boolean;
+  yoloRoot?: string
   approval?: string; review?: string; result?: "not-sent" | "uncertain"
   /** Present only for steering rejections. Absent means a native once approval. */
   decision?: "reject"; steering?: string
@@ -97,6 +100,7 @@ export type ApprovalFact<R extends RequestIdentity = HostRequest> = { type: "dis
   message?: string }
 export type ApprovalObserver<R extends RequestIdentity = HostRequest> = (fact: ApprovalFact<R>) => unknown
 export type ReviewLifecycleFact<R extends RequestIdentity = HostRequest> =
+  | { type: "superseded"; request: R }
   | { type: "accepted"; request: R; result: ReviewResult; timing: ReviewTiming; root?: string; review: string; completedAt: number }
   | { type: "cancelled"; request: R; reason: "explicit" | "mode" }
   | { type: "removed"; request: R; reason: "resolved" | "reconciled" | "deleted" | "disposed" }
@@ -118,6 +122,11 @@ export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
   nativeApproval?: NativeApproval<R>
   clock?: ApprovalClock
   modes?: SessionModeGate
+  yolo?: {
+    active(): boolean
+    token(root: string): object | undefined
+    prepare(request: R, root: string, token: object, signal: AbortSignal): ReviewEvaluation<boolean>
+  }
   /** Classification is host-owned. Missing predicates admit no review work. */
   candidate?: (request: R, options: ReviewOptions) => boolean
   /** Current server automation policy. False is a
@@ -160,6 +169,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private nativeApproval?: NativeApproval<R>
   private time: ApprovalClock
   private modes?: SessionModeGate
+  private yolo?: ControllerOptions<R>["yolo"]
   private candidate: NonNullable<ControllerOptions<R>["candidate"]>
   private approvalReady?: ControllerOptions<R>["approvalReady"]
   private manualOnly?: ControllerOptions<R>["manualOnly"]
@@ -173,7 +183,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   constructor(private evaluate: Evaluate<R>, private changed: ((views: View<R>[]) => void) | { invalidate(): void },
     { reviewOptions = { reviewBash: true, reviewEdits: true }, nativeApproval, clock: time = clock, modes,
       onApproval, onLifecycle, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
-      sessionHead, reserve, cancelled, manualOnly }: ControllerOptions<R> = {}) {
+      sessionHead, reserve, cancelled, manualOnly, yolo }: ControllerOptions<R> = {}) {
+    this.yolo = yolo
     this.manualOnly = manualOnly
     this.unavailable = unavailable
     this.category = steeringCategory
@@ -248,8 +259,27 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   /** Local state is already switched; invalidate snapshots before any publication. */
   modeChanged(root: string, reason: "mode" | "unavailable" = "mode") {
     if (this.stopped) return
+    if (reason === "mode" && this.yolo?.token(root)) return
     this.modeChanges.set(root, ++this.version)
     for (const entry of this.entries.values()) if (entry.root === root) this.suspend(entry, reason)
+    this.publish()
+  }
+
+  /** Replace only unsent work. A mode switch is not a durable Cancel. The
+   * next accepted inventory supplies fresh request identities and attempts. */
+  yoloChanged(root: string) {
+    if (this.stopped) return
+    this.version++
+    for (const [id, entry] of this.entries) {
+      if (entry.approvalDispatched || (entry.root !== root && (entry.root || entry.view.status !== "unrelated"))) continue
+      entry.cancelTimer?.()
+      this.clearProgress(entry)
+      entry.approvalAbort?.abort()
+      entry.abort.abort()
+      this.entries.delete(id)
+      this.lifecycleFact({ type: "superseded", request: entry.view.request })
+    }
+    this.releaseMode(root)
     this.publish()
   }
 
@@ -312,7 +342,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     entry.decision = this.automatic(entry)
     entry.steering = entry.decision === "reject" ? this.steeringText(entry) : undefined
     entry.view = { ...entry.view, autoDecision: entry.decision, steering: entry.steering?.steering }
-    if (this.options.fastMode) {
+    if (entry.yolo || this.options.fastMode) {
       entry.view = { ...entry.view, autoApproval: { status: "checking" } }
       this.publish()
       void this.approveNow(entry.view.request.id, true)
@@ -462,6 +492,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
 
   /** The automatic reply this entry qualifies for now, before native gates. */
   private automatic(entry: Entry<R>): NativeDecision | undefined {
+    if (entry.yolo) return entry.bypassReady ? "once" : undefined
     if (this.options.autoApprove === true && this.safe(entry)) return "once"
     if (this.options.autoRejectSteering === true && this.nativeApproval?.reject && this.steeringText(entry)
       && (this.steered.get(entry.view.request.sessionID) ?? 0) < (this.options.maxSteeringRejections ?? 1)) return "reject"
@@ -480,8 +511,9 @@ export class Controller<R extends RequestIdentity = HostRequest> {
 
   private approvalState(entry: Entry<R>): "pending" | "ready" {
     if (!this.nativeApproval || !this.sessionHead || !this.approvalReady || !this.active(entry) || entry.view.resolved || this.managed(entry)
-      || entry.fastApproval || (this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
-      || (this.modes && (entry.root === undefined || !this.modes.enabled(entry.root)))) return "pending"
+      || entry.fastApproval || (!entry.yolo && this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
+      || (this.modes && (!entry.root || this.yolo?.token(entry.root) !== entry.yolo
+        || (entry.yolo ? this.modes.status?.(entry.root) === "unavailable" : !this.modes.enabled(entry.root))))) return "pending"
     try {
       // Mode-less controllers have no ancestry provider and treat sessions independently.
       const root = this.modes ? entry.root : entry.view.request.sessionID
@@ -623,7 +655,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
             && other.view.request.sessionID === sessionID && !other.decision && this.automatic(other) !== "reject")
             other.view = { ...other.view, steerable: undefined }
         }
-        if (this.options.fastMode && automatic) {
+        if (!entry.yolo && this.options.fastMode && automatic) {
           entry.fastApproval = "pending"
           entry.view = { ...entry.view, retained: true }
         }
@@ -656,7 +688,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }
     this.manual.set(id, "failed")
     entry.view = { ...entry.view, autoApproval: { status: "failed" } }
-    if (entry.root !== undefined && this.modes && !this.modes.enabled(entry.root)) this.suspend(entry)
+    if (entry.yolo) entry.view = { ...entry.view, status: "unrelated" }
+    else if (entry.root !== undefined && this.modes && !this.modes.enabled(entry.root)) this.suspend(entry)
     this.publish()
     // An uncertain outcome can trigger a read, never another write.
     if (!this.approvalRead) await this.nativeApproval?.recover?.().catch(() => {})
@@ -665,7 +698,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   async approveNow(id: string, automatic = false) {
     const entry = this.entries.get(id)
     if (!entry || !this.nativeApproval || entry.approvalRefresh || !(entry.view.autoApproval?.status === "countdown"
-      || (this.options.fastMode && automatic && entry.view.autoApproval?.status === "checking" && !entry.approvalAbort))) return
+      || ((entry.yolo || this.options.fastMode) && automatic && entry.view.autoApproval?.status === "checking" && !entry.approvalAbort))) return
     if (!this.approvalEligible(entry)) return
     entry.cancelTimer?.()
     entry.cancelTimer = undefined
@@ -676,7 +709,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     const decision = entry.decision ?? "once", steering = entry.steering
     if (decision === "reject" && !steering) return
     const transaction = new ApprovalTransaction(entry.view.request, entry.root, entry.review, automatic, permissionResolved,
-      fact => this.approvalFact(fact), decision,
+      fact => this.approvalFact(entry.yolo ? { ...fact, yoloRoot: entry.root } : fact), decision,
       steering && { message: steeringMessage(steering.reason, steering.steering, this.steeringCategory(entry.view.request)), text: steering.steering })
     this.approvalTransactions.add(transaction)
     try {
@@ -745,7 +778,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         if (entry.approvalPaused) await this.afterApprovalRead(entry, abort, () => {
           entry.approvalAbort = undefined
           entry.approvalPaused = false
-          if (this.options.fastMode && !entry.approvalRefresh) this.startApproval(entry)
+          if ((entry.yolo || this.options.fastMode) && !entry.approvalRefresh) this.startApproval(entry)
         })
         else if (!entry.approvalRefresh && entry.approvalAbort === abort) entry.approvalAbort = undefined
         // Exhausted churn has already settled its reads, but still needs a poll.
@@ -756,12 +789,12 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         if (entry.eligibilityPending && !entry.approvalAbort && !entry.approvalRefresh && this.active(entry)
           && !this.manual.has(id) && this.automatic(entry)) {
           entry.eligibilityPending = false
-          entry.view = { ...entry.view, autoApproval: this.options.fastMode ? undefined : { status: "countdown",
+          entry.view = { ...entry.view, autoApproval: entry.yolo || this.options.fastMode ? undefined : { status: "countdown",
             seconds: this.countdownSeconds(entry) } }
           this.publish()
           // Only a fresh synchronous proof can resume. Preserve the original end.
           if (this.eligible(entry)) {
-            if (this.options.fastMode) this.startApproval(entry)
+            if (entry.yolo || this.options.fastMode) this.startApproval(entry)
             else this.schedule(entry)
           }
         }
@@ -789,7 +822,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       view: {
         request,
         review,
-        status: enabled ? "identifying" : "unrelated",
+        status: enabled || this.yolo?.active() ? "identifying" : "unrelated",
         ...(manual === "cancelled" || manual === "failed" ? { autoApproval: { status: manual } } : {}),
       },
     }
@@ -808,6 +841,19 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           if (previousModeRoot !== root) this.releaseMode(previousModeRoot)
           await this.modes.load(root, entry.abort.signal)
           if (!active()) return null
+          const token = this.yolo?.token(root)
+          if (token && this.yolo) {
+            entry.yolo = token
+            if (error || this.manual.has(request.id) || this.manualOnly?.(request, "once")) return null
+            const prepare = this.yolo.prepare
+            const ready = await this.admission.run(root, entry.abort.signal, () => prepare(request, root, token, entry.abort.signal))
+            if (active() && ready && token === this.yolo.token(root)) {
+              entry.bypassReady = true
+              this.startApproval(entry)
+            }
+            return null
+          }
+          if (!enabled) return null
           if (!this.modes.enabled(root) || (this.modeChanges.get(root) ?? 0) > entry.gateRevision) {
             this.suspend(entry); this.publish(); return null
           }
@@ -837,6 +883,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }).then((assessment) => {
       this.clearProgress(entry)
       if (active()) {
+        if (entry.bypassReady) return
         entry.view = assessment ? { ...entry.view, status: "complete", assessment, progress: undefined }
           : { ...entry.view, status: "unrelated", progress: undefined }
         if (!assessment) this.releaseMode(entry.root)
@@ -859,7 +906,8 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }, (error: unknown) => {
       this.clearProgress(entry)
       if (active()) {
-        entry.view = { ...entry.view, status: entry.view.status === "identifying" ? "unidentified" : "unavailable", progress: undefined, error: reviewFailureText(error) }
+        entry.view = entry.yolo ? { request, review, status: "unrelated" }
+          : { ...entry.view, status: entry.view.status === "identifying" ? "unidentified" : "unavailable", progress: undefined, error: reviewFailureText(error) }
         this.pauseRating(entry)
         this.publish()
         this.finishFast(entry)
@@ -952,12 +1000,12 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       for (const [id, entry] of this.entries) if (!ids.has(id) && !entry.view.resolved) this.replied(id, true, "reconciled")
       for (const request of requests) {
         let entry = this.entries.get(request.id)
-        if (entry && (this.options.autoApprove || this.options.autoRejectSteering) && !entry.approvalDispatched && !this.manual.has(request.id)
+        if (entry && (entry.yolo || this.options.autoApprove || this.options.autoRejectSteering) && !entry.approvalDispatched && !this.manual.has(request.id)
           && !isDeepStrictEqual(request, entry.view.request)) {
           this.manual.set(request.id, "failed")
           entry.cancelTimer?.()
           entry.approvalAbort?.abort(requestChanged)
-          entry.view = { ...entry.view, autoApproval: { status: "failed" } }
+          entry.view = { ...entry.view, ...(entry.yolo && { status: "unrelated" }), autoApproval: { status: "failed" } }
           this.publish()
         }
         if (entry && !entry.fastApproval && this.unavailable?.(entry.view.request) !== this.unavailable?.(request)) {

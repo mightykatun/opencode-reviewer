@@ -170,10 +170,11 @@ export class SessionModes implements SessionModeGate {
   }
   /** Re-read after any earlier poll. A move, failure or switch retires the
    * cached object permanently, including a disable followed by an enable. */
-  async prepare(root: string, parent: AbortSignal): Promise<(() => boolean) | undefined> {
+  async prepare(root: string, parent: AbortSignal, override?: () => boolean): Promise<(() => boolean) | undefined> {
     const before = this.values.get(root)
-    if (!before || !this.enabled(root)) return
-    const current = () => !parent.aborted && this.values.get(root) === before && this.enabled(root)
+    const authorized = () => override ? this.status(root) !== "unavailable" && override() : this.enabled(root)
+    if (!before || !authorized()) return
+    const current = () => !parent.aborted && this.values.get(root) === before && authorized()
     try {
       return await withDeadline(parent, MODE_READ_MS, async signal => {
         const pending = this.pending(root)

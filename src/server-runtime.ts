@@ -13,6 +13,9 @@ import { sameRequest } from "./host-request.js"
 import { SteeringFollowUps, followUpCategory } from "./steering-follow-up.js"
 import { PendingRefresh } from "./pending-refresh.js"
 import { SessionModes, SessionModeStore } from "./session-mode.js"
+import { SessionYolo } from "./session-yolo.js"
+import { ownedReview } from "./review-admission.js"
+import { registeredInvocationProject } from "./host-project.js"
 import { SessionInstructionsStore } from "./session-instructions.js"
 import { SessionAncestry } from "./session-ancestry.js"
 import { TransportOwnership } from "./transport-ownership.js"
@@ -73,6 +76,7 @@ export interface ServerRuntime {
   readonly snapshot: () => ReviewerSnapshot
   readonly engine: () => ServerEngine | undefined
   readonly modes: SessionModes
+  setYolo(sessionID: string, enabled: boolean, signal: AbortSignal): Promise<string>
   readonly instructions: SessionInstructionsStore
   readonly stateRoot: string
 }
@@ -281,6 +285,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let soundGeneration = 0, soundDirectory: string | undefined
   const watcher = new PolicyWatcher(dependencies.policyFile ?? policyFile(), change => {
     if (change.changed.server) serverGeneration++
+    if (!watcher.current?.server) yolo.invalidate()
     const directory = watcher.current?.tui?.notificationSoundDirectory
     if (directory !== soundDirectory) { soundDirectory = directory; soundGeneration++ }
     changed()
@@ -300,6 +305,27 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
    * writes are fenced until a fresh subscription and an accepted inventory. */
   let eventsHealthy = false
   const client = (): OpenCodeClient | undefined => { const state = hostingBinder.current; return state.status === "verified" ? state.client : undefined }
+  const yolo = new SessionYolo(stateRoot, location, client, root => {
+    engine?.controller.yoloChanged(root)
+    changed()
+    void engine?.refresh.refresh()
+  })
+  const yoloToken = (root: string) => yolo.token(root, ancestry.location(root))
+  lifecycle.addCleanup(() => yolo.dispose())
+  const setYolo = async (sessionID: string, enabled: boolean, signal: AbortSignal) => {
+    const root = await historyRoot(sessionID, signal)
+    if (!sameLocation(ancestry.location(root))) throw Error("YOLO root unavailable")
+    if (enabled) {
+      const generation = serverGeneration
+      await modes.load(root, signal)
+      signal.throwIfAborted()
+      if (!engine || generation !== serverGeneration || engine.generation !== generation || engine.client !== client()
+        || !watcher.current?.server || !ledgerHealthy || !eventsHealthy || lifecycle.signal.aborted
+        || modes.status(root) === "unavailable" || !sameLocation(ancestry.location(root))) throw Error("YOLO unavailable")
+    }
+    yolo.set(root, enabled)
+    return root
+  }
 
   /** Explicit controls, native resolutions and steering caps carried across engine generations. */
   let continuity: ControllerCheckpoint | undefined
@@ -307,6 +333,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const setLedgerHealthy = (healthy: boolean) => {
     if (healthy === ledgerHealthy) return
     ledgerHealthy = healthy
+    if (!healthy) yolo.invalidate()
     const config = watcher.current?.server?.config
     if (config?.autoApprove || config?.autoRejectSteering) {
       serverGeneration++
@@ -412,7 +439,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const identity = (request: HostPendingRequest) => ledgerKey(request.sessionID, request.id)
     // Fingerprints of the exact request and its bound running invocation, recorded when
     // the review validated its evidence. A request without one never dispatches.
-    const fingerprints = new Map<string, ReviewedAttribution & { value: string; candidates?: string[] }>()
+    const fingerprints = new Map<string, ReviewedAttribution & { value: string; candidates?: string[]; token?: object }>()
     const fingerprintOf = (snapshot: HostRequestSnapshot, invocation: HostInvocation, candidates?: string[]) => decisionFingerprint({
       location, request: snapshot.request,
       invocation,
@@ -434,6 +461,28 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (fingerprints.size > MAX_TRACKED_IDS) for (const id of fingerprints.keys()) { if (snapshots.has(id)) continue; fingerprints.delete(id); if (fingerprints.size <= MAX_TRACKED_IDS) break }
       return withLedger(store => store.fingerprint(identity(request), nonce, value))
     }
+    const prepareYolo = (request: HostPendingRequest, root: string, token: object, parent: AbortSignal) =>
+      ownedReview(parent, 5000, async signal => {
+        const snapshot = snapshots.get(request.id)
+        if (!snapshot || !snapshot.request.source || !current() || token !== yoloToken(root)) return false
+        const read = await bindPendingInvocation(evaluationClient, snapshot, signal, access)
+        if (!read) return false
+        const { invocation } = read
+        const home = await owned(verified.session.get({ sessionID: root }, { signal }))
+        const session = root === request.sessionID ? home : await owned(verified.session.get({ sessionID: request.sessionID }, { signal }))
+        const project = session.projectID === invocation.project.id ? invocation.project
+          : await registeredInvocationProject(evaluationClient, invocation, session.projectID, signal)
+        signal.throwIfAborted()
+        if (!project || home.id !== root || home.parentID || session.id !== request.sessionID || !current()
+          || yolo.token(root, home.location) !== token || yoloToken(root) !== token) return false
+        // A takeover must reproduce the existing fingerprint, including any
+        // Code Mode observations already bound by the ordinary review.
+        const candidates = fingerprints.get(request.id)?.candidates
+        const value = fingerprintOf(snapshot, invocation, candidates)
+        if (!withLedger(store => store.fingerprint(identity(request), nonce, value))) return false
+        fingerprints.set(request.id, { value, root: home, project, candidates, token })
+        return true
+      })
     /** Immediately before admission: rebind the running invocation and compare its fingerprint
      * with the one the validated evidence recorded. Any difference keeps the request manual. */
     const verify = async (snapshot: HostRequestSnapshot, signal: AbortSignal) => {
@@ -443,7 +492,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       signal.throwIfAborted()
       if (!read || fingerprintOf(read.snapshot, read.invocation, recorded.candidates) !== recorded.value
         || !await verifyInvocationAttribution(evaluationClient, read.invocation, recorded, signal)) return false
-      return await modes.prepare(recorded.root.id, signal) ?? false
+      const root = recorded.root.id
+      if (recorded.token !== yoloToken(root)) return false
+      return await modes.prepare(root, signal, recorded.token ? () => recorded.token === yoloToken(root) : undefined) ?? false
     }
     const transport = hostPermissionTransport(permissions, scope, access, { verify })
     /** One consistent publication of a pending inventory: snapshots, event ownership,
@@ -506,13 +557,15 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       })
     }, { invalidate: changed }, {
       reviewOptions: config, modes, checkpoint: continuity,
+      yolo: { active: () => yolo.any, token: yoloToken, prepare: prepareYolo },
       unavailable: request => "unavailable" in request ? uiText.review.evidenceUnavailable : undefined,
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.
       // The ledger needs this owner's observed birth and the recorded fingerprint.
       approvalReady: (request, root) => {
         if (!root || !current() || !eventsHealthy || acceptedEvents !== events || !ledgerHealthy) return false
         const recorded = fingerprints.get(request.id), key = identity(request)
-        return recorded?.root.id === root && !pendingResolutions.has(key) && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
+        return recorded?.root.id === root && recorded.token === yoloToken(root) && !pendingResolutions.has(key)
+          && withLedger(store => store.dispatchable(key, nonce, recorded.value)) === true
       },
       sessionHead: sessionID => heads.get(sessionID),
       manualOnly: (request, decision) => manualOnly(request) || (decision === "reject" && steeringBlocked(request)),
@@ -537,7 +590,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         if (fact.type === "dispatched") withLedger(store => store.sent(identity(fact.request)))
         // Only the engine's own automatic decisions are recent automatic confirmations. An
         // expedited dispatch is a manual decision in accounting and stays out.
-        if (fact.type === "confirmed" && fact.review && fact.automatic) {
+        if (fact.type === "confirmed" && fact.review && fact.automatic && !fact.yoloRoot) {
           recent.push({ sessionID: fact.request.sessionID, permissionID: fact.request.id, attempt: fact.review, decision: fact.decision === "reject" ? "reject" : "once", revision: revision + 1 })
           if (recent.length > MAX_RECENT_DECISIONS) recent.splice(0, recent.length - MAX_RECENT_DECISIONS)
           changed()
@@ -586,7 +639,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       modes.refresh(lifecycle.signal, controller.modeRoots())
       controller.refreshApprovalEligibility()
     }, 2000)
-    const eligibility = (config.autoApprove || config.autoRejectSteering) ? setInterval(() => controller.refreshApprovalEligibility(), 250) : undefined
+    const eligibility = setInterval(() => {
+      if (config.autoApprove || config.autoRejectSteering || yolo.any) controller.refreshApprovalEligibility()
+    }, 250)
     const engineInstance: ServerEngine = {
       generation: generationID, client: verified, controller, refresh, heads, snapshots,
       event(event) {
@@ -672,7 +727,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     })
     return engineWork
   }
-  hostingBinder.onChange(() => { changed(); void reconsider() })
+  hostingBinder.onChange(() => { if (!client()) yolo.invalidate(); changed(); void reconsider() })
   lifecycle.addCleanup(async () => {
     clearTimeout(startRetry)
     await engineWork
@@ -692,6 +747,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       const started = performance.now()
       try {
         const stream = ctx.event.subscribe({ types: ["permission.asked", "permission.replied", "session.deleted", "session.moved", "session.step.failed",
+          "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted",
+          "form.created", "form.cancelled", "form.replied", "session.created", "experimental.job.updated", "shell.created",
+          "persistent-pty.added", "persistent-pty.updated", "persistent-pty.removed", "session.shell.started", "session.shell.ended",
           "session.tool.failed", "session.tool.success", "model.updated", "provider.updated"], signal: subscriptions.signal })
         // Start consuming the live subscription before reading either catalog.
         queueMicrotask(refreshPricing)
@@ -699,6 +757,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         engine?.event({ type: "stream.resumed" })
         for await (const event of stream) {
           if (lifecycle.signal.aborted) return
+          if (yolo.any) yolo.event(event)
+          if (event.type.startsWith("session.execution.") || event.type.startsWith("form.") || event.type.startsWith("session.shell.")
+            || event.type.startsWith("persistent-pty.") || event.type === "session.created" || event.type === "experimental.job.updated"
+            || event.type === "shell.created") continue
           if (event.type === "session.moved" || event.type === "session.deleted") {
             modes.deleted(event.data.sessionID)
             if (event.type === "session.moved") {
@@ -741,6 +803,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               // A partial replay cannot establish ordering or confirmation.
               buffered.length = 0
               eventsHealthy = false
+              yolo.invalidate()
               eventsPendingReconcile = true
             }
             buffered.push(fact)
@@ -753,6 +816,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (eventsHealthy && performance.now() - started >= 5000) attempt = 0
       // The stream ended without the plugin ending. Fence writes and resubscribe.
       eventsHealthy = false
+      yolo.invalidate()
       eventsPendingReconcile = false
       buffered.length = 0
       // Invalidate pre-gap inventories and optional pairing state synchronously.
@@ -888,5 +952,5 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   await watcher.start()
   await engineWork
   return { companion, nonce, policy: () => watcher.current, hosting: () => hostingBinder.current, snapshot, engine: () => engine,
-    modes, instructions, stateRoot }
+    modes, setYolo, instructions, stateRoot }
 }

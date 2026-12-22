@@ -76,6 +76,11 @@ export class HistoryCoordinator<R extends RequestIdentity = HostRequest> {
   lifecycle = (fact: ReviewLifecycleFact<R>) => {
     if (this.stopped) return
     const id = fact.request.id
+    if (fact.type === "superseded") {
+      this.early.delete(id)
+      this.candidates.delete(id)
+      return
+    }
     if (fact.type === "accepted") {
       const m = fact.result.metadata
       if (!m || !fact.root || m.review !== fact.review) return
