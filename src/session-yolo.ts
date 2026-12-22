@@ -75,7 +75,19 @@ export class SessionYolo {
       return grant
     }
   }
-  set(root: string, enabled: boolean) {
+  /** The command can arrive after root success while a child still needs a
+   * decision. An already quiet conversation must instead arm for the next run. */
+  async finishing(root: string, parent: AbortSignal) {
+    const client = this.client()
+    if (!client) throw Error("YOLO unavailable")
+    return withDeadline(parent, 5000, signal => this.reads.track((async () => {
+      const session = await client.session.get({ sessionID: root }, { signal })
+      signal.throwIfAborted()
+      if (session.id !== root || session.parentID || key(session.location) !== key(this.home)) throw Error("YOLO root changed")
+      return session.outcome === "succeeded" && !await conversationIdle(client, root, this.home, signal, new Set())
+    })()), "Conversation activity")
+  }
+  set(root: string, enabled: boolean, finishing = false) {
     const grant = this.service.grants.get(root)
     if (!!grant === enabled) return
     if (grant) {
@@ -84,8 +96,10 @@ export class SessionYolo {
       grant.abort.abort()
     } else {
       if (this.service.grants.size >= 256 || !this.service.peers.has(this)) throw Error("YOLO unavailable")
-      this.service.grants.set(root, { owner: this, home: key(this.home), abort: new AbortController(),
-        members: new Set([root]), locations: new Set([this]), seq: -1, revision: 0, completed: false })
+      const next: Grant = { owner: this, home: key(this.home), abort: new AbortController(),
+        members: new Set([root]), locations: new Set([this]), seq: -1, revision: 0, completed: finishing }
+      this.service.grants.set(root, next)
+      if (finishing) this.check(root, next)
     }
     for (const peer of this.service.peers) peer.changed(root)
   }

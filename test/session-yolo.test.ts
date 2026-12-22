@@ -36,6 +36,23 @@ test("all family blockers delay completion, including worktree processes", async
   assert.equal(await idle(), true)
 })
 
+test("activation after root success distinguishes a finishing child from an idle conversation", async t => {
+  const { busy, client } = fixture()
+  Object.assign(client.session, { get: async () => ({ id: "root", location: home, outcome: "succeeded" }) })
+  const state = new SessionYolo("finishing", home, () => client, () => {})
+  t.after(() => state.dispose())
+  const signal = new AbortController().signal
+  assert.equal(await state.finishing("root", signal), false)
+  busy.add("child")
+  assert.equal(await state.finishing("root", signal), true)
+  state.set("root", true, true)
+  await tick()
+  assert.equal(state.any, true)
+  busy.clear()
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal(state.any, false)
+})
+
 test("YOLO arms when idle, spans worktrees and ignores stale completions", async t => {
   const { client } = fixture()
   const changes: string[] = []

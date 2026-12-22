@@ -259,7 +259,10 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   /** Local state is already switched; invalidate snapshots before any publication. */
   modeChanged(root: string, reason: "mode" | "unavailable" = "mode") {
     if (this.stopped) return
-    if (reason === "mode" && this.yolo?.token(root)) return
+    if (reason === "mode" && this.yolo?.token(root)) {
+      this.invalidateVerification()
+      return
+    }
     this.modeChanges.set(root, ++this.version)
     for (const entry of this.entries.values()) if (entry.root === root) this.suspend(entry, reason)
     this.publish()
@@ -271,7 +274,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     if (this.stopped) return
     this.version++
     for (const [id, entry] of this.entries) {
-      if (entry.approvalDispatched || (entry.root !== root && (entry.root || entry.view.status !== "unrelated"))) continue
+      if (entry.approvalDispatched) continue
+      // Categories excluded before ancestry resolution must get another
+      // chance to resolve their root when a grant becomes available.
+      if (entry.root !== root && (entry.root !== undefined || entry.view.status !== "unrelated")) continue
+      if (entry.root === root && this.manualOnly?.(entry.view.request, "once") && !this.manual.has(id)) this.manual.set(id, "failed")
       entry.cancelTimer?.()
       this.clearProgress(entry)
       entry.approvalAbort?.abort()
@@ -741,6 +748,12 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           signal.throwIfAborted()
           if (transaction.dispatched) return
           if (transaction.state === "not-sent" && this.active(entry) && !this.manual.has(id)) {
+            if (entry.yolo && revision === this.version && this.eligible(entry)) {
+              // The head was stable but final invocation verification failed.
+              // Return it to native attention instead of silently checking forever.
+              await this.settleManual(entry)
+              return
+            }
             entry.approvalRefresh = true
             entry.view = { ...entry.view, autoApproval: { status: "checking" } }
             this.publish()
@@ -847,6 +860,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
             if (error || this.manual.has(request.id) || this.manualOnly?.(request, "once")) return null
             const prepare = this.yolo.prepare
             const ready = await this.admission.run(root, entry.abort.signal, () => prepare(request, root, token, entry.abort.signal))
+              .catch(() => false)
             if (active() && ready && token === this.yolo.token(root)) {
               entry.bypassReady = true
               this.startApproval(entry)
@@ -906,8 +920,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }, (error: unknown) => {
       this.clearProgress(entry)
       if (active()) {
-        entry.view = entry.yolo ? { request, review, status: "unrelated" }
-          : { ...entry.view, status: entry.view.status === "identifying" ? "unidentified" : "unavailable", progress: undefined, error: reviewFailureText(error) }
+        entry.view = { ...entry.view, status: entry.view.status === "identifying" ? "unidentified" : "unavailable", progress: undefined, error: reviewFailureText(error) }
         this.pauseRating(entry)
         this.publish()
         this.finishFast(entry)

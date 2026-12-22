@@ -320,11 +320,14 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const root = await historyRoot(sessionID, signal)
     if (!sameLocation(ancestry.location(root))) throw Error("YOLO root unavailable")
     switching.delete(root)
+    let finishing = false
     if (enabled) {
+      if (yoloToken(root)) return root
       const generation = serverGeneration
       const ticket = {}
       switching.set(root, ticket)
       try {
+        finishing = await yolo.finishing(root, signal)
         await modes.load(root, signal)
         if (switching.get(root) !== ticket) throw Error("YOLO superseded")
       } finally { if (switching.get(root) === ticket) switching.delete(root) }
@@ -333,7 +336,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         || !watcher.current?.server || !ledgerHealthy || !eventsHealthy || lifecycle.signal.aborted
         || modes.status(root) === "unavailable" || !sameLocation(ancestry.location(root))) throw Error("YOLO unavailable")
     }
-    yolo.set(root, enabled)
+    yolo.set(root, enabled, finishing)
     return root
   }
 
@@ -737,7 +740,14 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     })
     return engineWork
   }
-  hostingBinder.onChange(() => { if (!client()) yolo.invalidate(); changed(); void reconsider() })
+  hostingBinder.onChange(() => {
+    if (!client() || (engine && engine.client !== client())) {
+      switching.clear()
+      yolo.invalidate()
+    }
+    changed()
+    void reconsider()
+  })
   lifecycle.addCleanup(async () => {
     clearTimeout(startRetry)
     await engineWork
@@ -767,6 +777,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         engine?.event({ type: "stream.resumed" })
         for await (const event of stream) {
           if (lifecycle.signal.aborted) return
+          if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed"
+            || event.type === "session.execution.succeeded" || event.type === "session.moved" || event.type === "session.deleted")
+            switching.delete(event.data.sessionID)
           if (yolo.any) yolo.event(event)
           if (event.type.startsWith("session.execution.") || event.type.startsWith("form.") || event.type.startsWith("session.shell.")
             || event.type.startsWith("persistent-pty.") || event.type === "session.created" || event.type === "experimental.job.updated"
@@ -826,6 +839,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (eventsHealthy && performance.now() - started >= 5000) attempt = 0
       // The stream ended without the plugin ending. Fence writes and resubscribe.
       eventsHealthy = false
+      switching.clear()
       yolo.invalidate()
       eventsPendingReconcile = false
       buffered.length = 0

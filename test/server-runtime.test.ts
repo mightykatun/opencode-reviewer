@@ -909,6 +909,20 @@ test("YOLO off during verification revokes the write and restores advisory revie
   assert.equal(f.ledger.read(key("race"))?.state, "observed")
 })
 
+test("YOLO returns a changed invocation to manual attention without a second dispatch", async t => {
+  const f = await yoloFixture(t)
+  await f.set(true)
+  const hold = holdVerification(f)
+  f.ask("changed")
+  await hold.started
+  f.messages.get("msg_changed").content[0].state.input.command = "different"
+  hold.release()
+  await until("manual attention", () => f.runtime.snapshot().views[0]?.view.approvalPendingConfirmed === true)
+  assert.equal(f.runtime.snapshot().views[0]?.view.status, "unrelated")
+  assert.deepEqual(f.replies, [])
+  assert.deepEqual(f.posts, [])
+})
+
 test("a subagent control shares YOLO across locations, with no effect on unrelated roots", async t => {
   const parent = await yoloFixture(t)
   const other = { directory: "/server/project/child" }, sessionID = "ses_child"
