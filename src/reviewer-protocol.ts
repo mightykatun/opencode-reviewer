@@ -54,7 +54,7 @@ const snapshot = object({
   review: either(object({ enabled: { const: true } }), object({ enabled: { const: false }, reason: choices("no-policy", "invalid-policy", "hosting", "engine") })),
   views: { type: "array", items: object({ attempt: string, head: flag, view }, { root: nonempty }) },
   recent: { type: "array", maxItems: 64, items: object({ sessionID: nonempty, permissionID: nonempty, attempt: nonempty, decision, revision: count }) },
-}, { reviewError: string, tuiError: string, tui,
+}, { reviewError: string, tuiError: string, tui, modeRevision: count,
   automation: object({ autoApprove: flag, autoRejectSteering: flag, fastMode: flag }, { unavailable: choices("ledger") }) })
 
 const order = object({ completed: count, tie: text, id: text })
@@ -107,7 +107,11 @@ export const reviewerRpc = Rpc.define({
     /** Read or set the review mode of the named session's root conversation. */
     mode: {
       input: { type: "object", properties: { sessionID: text, set: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
-      output: { type: "object", properties: { root: text, enabled: { type: "boolean" } }, required: ["root", "enabled"], additionalProperties: false }, errors,
+      output: object({ root: text, enabled: flag }, { yolo: flag }), errors,
+    },
+    yolo: {
+      input: object({ sessionID: text, set: flag }),
+      output: object({ root: text, yolo: flag }), errors,
     },
     /** Read or replace the reviewer instructions of the named session's root conversation.
      * `limit` is the effective byte limit. A larger `set` is rejected with `invalid` before any write. */
@@ -164,6 +168,7 @@ export interface ReviewerSnapshot {
   nonce: string
   revision: number
   historyRevision: number
+  modeRevision?: number
   location: { directory: string; workspaceID?: string }
   hosting: HostingProjection
   review: ReviewProjection

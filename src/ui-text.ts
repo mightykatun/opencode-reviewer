@@ -155,10 +155,15 @@ export const uiText = {
     category: "Reviewer",
     enable: "Reviewer: Enable for conversation",
     disable: "Reviewer: Disable for conversation",
+    yolo: "Reviewer: Enable YOLO for conversation",
+    yoloff: "Reviewer: Disable YOLO for conversation",
     lifetime: "Reviewer: Statistics",
     instructions: "Reviewer: Session instructions",
   },
   sessionMode: {
+    yolo: (enabled: boolean) => enabled ? "YOLO enabled for this conversation." : "YOLO disabled for this conversation.",
+    yoloFailed: "YOLO mode could not be changed.",
+    override: " YOLO remains active.",
     saved: (enabled: boolean) => enabled
       ? "Reviewer enabled for this conversation."
       : "Reviewer disabled for this conversation.",

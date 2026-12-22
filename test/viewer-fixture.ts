@@ -31,6 +31,7 @@ export function viewerFixture(dependencies: PluginDependencies = {}) {
     history: async (_input: unknown): Promise<HistorySelection | null> => sample,
     statistics: async () => ({ revision: 1, totals: empty() }),
     mode: async () => ({}),
+    yolo: async (input: unknown) => ({ root: "root", yolo: (input as { set: boolean }).set }),
     instructions: async () => ({ root: "root", text: "" }),
     control: async () => ({ result: "accepted" }),
   }

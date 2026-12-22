@@ -271,7 +271,7 @@ test("tab churn and reconnect dispose each location's commands and leave one own
     selected = f.ctx.location
     assert.equal(layers.size, count * 5)
     assert.deepEqual(active().flatMap(layer => layer.commands?.map(c => c.id)).sort(),
-      ["reviewer.disable", "reviewer.enable", "reviewer.history", "reviewer.history.toggle", "reviewer.instructions", "reviewer.lifetime"])
+      ["reviewer.disable", "reviewer.enable", "reviewer.history", "reviewer.history.toggle", "reviewer.instructions", "reviewer.lifetime", "reviewer.yolo", "reviewer.yoloff"])
   }
   await tick()
   assertOwners(1)

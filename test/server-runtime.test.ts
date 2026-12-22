@@ -851,7 +851,7 @@ async function yoloFixture(t: Parameters<typeof runtimeFixture>[0], options = {}
     f.pending.push(request)
     f.push({ type: "permission.asked", location, data: request })
   }
-  const set = (on: boolean) => f.runtime.setYolo("ses_root", on, f.life.signal)
+  const set = (on: boolean) => f.handlers["opencode-reviewer"].yolo({ sessionID: "ses_root", set: on }, f.call)
   return { ...f, posts, ask, set, ledger }
 }
 

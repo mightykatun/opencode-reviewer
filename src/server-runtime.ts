@@ -76,7 +76,6 @@ export interface ServerRuntime {
   readonly snapshot: () => ReviewerSnapshot
   readonly engine: () => ServerEngine | undefined
   readonly modes: SessionModes
-  setYolo(sessionID: string, enabled: boolean, signal: AbortSignal): Promise<string>
   readonly instructions: SessionInstructionsStore
   readonly stateRoot: string
 }
@@ -226,6 +225,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   // Revision and change publication for viewers. Small invalidations only.
   let revision = 0
   let historyRevision = 0
+  let modeRevision = 0
   let publishTimer: ReturnType<typeof setTimeout> | undefined
   let emit: ((revision: number) => void) | undefined
   const changed = () => {
@@ -295,6 +295,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   let engine: ServerEngine | undefined
   lifecycle.addCleanup(modes.subscribe((root, reason) => {
+    modeRevision++
+    changed()
     engine?.controller.modeChanged(root, reason)
     void engine?.refresh.refresh()
   }))
@@ -307,17 +309,25 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const client = (): OpenCodeClient | undefined => { const state = hostingBinder.current; return state.status === "verified" ? state.client : undefined }
   const yolo = new SessionYolo(stateRoot, location, client, root => {
     engine?.controller.yoloChanged(root)
+    modeRevision++
     changed()
     void engine?.refresh.refresh()
   })
   const yoloToken = (root: string) => yolo.token(root, ancestry.location(root))
   lifecycle.addCleanup(() => yolo.dispose())
+  const switching = new Map<string, object>()
   const setYolo = async (sessionID: string, enabled: boolean, signal: AbortSignal) => {
     const root = await historyRoot(sessionID, signal)
     if (!sameLocation(ancestry.location(root))) throw Error("YOLO root unavailable")
+    switching.delete(root)
     if (enabled) {
       const generation = serverGeneration
-      await modes.load(root, signal)
+      const ticket = {}
+      switching.set(root, ticket)
+      try {
+        await modes.load(root, signal)
+        if (switching.get(root) !== ticket) throw Error("YOLO superseded")
+      } finally { if (switching.get(root) === ticket) switching.delete(root) }
       signal.throwIfAborted()
       if (!engine || generation !== serverGeneration || engine.generation !== generation || engine.client !== client()
         || !watcher.current?.server || !ledgerHealthy || !eventsHealthy || lifecycle.signal.aborted
@@ -853,7 +863,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     }) : []
     const reviewError = publicError(generation?.serverError), tuiError = publicError(generation?.tuiError)
     return { nonce, revision, historyRevision, location, hosting: hostingProjection(), review: reviewProjection(),
-      ...(reviewError ? { reviewError } : {}), ...(automation ? { automation } : {}), ...(tui && { tui }), ...(tuiError ? { tuiError } : {}), views, recent: [...recent] }
+      ...(reviewError ? { reviewError } : {}), ...(automation ? { automation } : {}), ...(tui && { tui }), ...(tuiError ? { tuiError } : {}), modeRevision, views, recent: [...recent] }
   }
   const rootOf = (sessionID: string, signal: AbortSignal): Promise<string> => historyRoot(sessionID, signal)
   const registration = await ctx.rpc.register(reviewerRpc, {
@@ -882,12 +892,24 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       const { sessionID, set } = input as { sessionID: string; set?: boolean }
       try {
         const root = await rootOf(sessionID, call.signal)
-        if (set === undefined) { await modes.load(root, call.signal); return { root, enabled: modes.enabled(root) } }
+        if (set === undefined) {
+          await modes.load(root, call.signal)
+          if (modes.status(root) === "unavailable") throw Error("Conversation mode unavailable")
+          return { root, enabled: modes.enabled(root), ...(yoloToken(root) && { yolo: true }) }
+        }
         await modes.load(root, call.signal).catch(() => {})
         await modes.set(root, set)
+        modeRevision++
         changed()
-        return { root, enabled: set }
+        return { root, enabled: set, ...(yoloToken(root) && { yolo: true }) }
       } catch { return call.error("unavailable", "Conversation mode unavailable", {}) }
+    },
+    yolo: async (input, call) => {
+      const { sessionID, set } = input as { sessionID: string; set: boolean }
+      try {
+        const root = await setYolo(sessionID, set, call.signal)
+        return { root, yolo: !!yoloToken(root) }
+      } catch { return call.error("unavailable", "YOLO unavailable", {}) }
     },
     instructions: async (input, call) => {
       const { sessionID, set } = input as { sessionID: string; set?: string }
@@ -952,5 +974,5 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   await watcher.start()
   await engineWork
   return { companion, nonce, policy: () => watcher.current, hosting: () => hostingBinder.current, snapshot, engine: () => engine,
-    modes, setYolo, instructions, stateRoot }
+    modes, instructions, stateRoot }
 }
