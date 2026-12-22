@@ -496,6 +496,7 @@ review configuration is invalid.
 The main conversation's prompt footer shows **◈ Reviewer on** in green,
 **◈ Reviewer off** in orange, **◈ Reviewer YOLO** in red or **◈ Reviewer unavailable**
 in muted text. Colors follow your OpenCode theme. On includes advisory review.
+The label stays hidden on Home, in empty sessions and on subagent routes.
 
 ### YOLO mode
 

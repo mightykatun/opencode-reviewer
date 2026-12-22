@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createRoot, createSignal, untrack } from "solid-js"
 import { setupHostRuntime, type ViewerLocation } from "./host-runtime.js"
+import { setupReviewerStatus } from "./host-reviewer-status.js"
 import { hostLocation, locationKey, MAX_REVIEW_LOCATIONS, reviewHomes, reviewLocation, type ReviewLocation } from "./host-locations.js"
 import type { HostNotificationCheckpoint } from "./host-notifications.js"
 import { PluginLifecycle } from "./plugin-lifecycle.js"
@@ -32,7 +33,8 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
     for (const entry of data.recent) add(conversationRoot(entry.sessionID, session))
     return result
   }
-  const prompt = setupViewerPrompt(ctx, life)
+  let cache = viewerCache(ctx)
+  const prompt = setupViewerPrompt(ctx, life, () => cache)
   const notifications = new Map<string, HostNotificationCheckpoint>()
   const retiring = new Set<Promise<void>>()
   const [membership, setMembership] = createSignal(0)
@@ -40,7 +42,7 @@ export function setupCli(ctx: Plugin.Context, life: PluginLifecycle, dependencie
     membership()
     return scopes.get(locationKey(location))
   }
-  let cache = viewerCache(ctx)
+  life.addCleanup(setupReviewerStatus(ctx, lookup))
   const retire = (key: string, scope: Scope) => {
     scopes.delete(key)
     for (const other of scopes.values()) other.targets.delete(key)

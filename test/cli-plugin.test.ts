@@ -248,8 +248,8 @@ test("tab churn and reconnect dispose each location's commands and leave one own
       onCleanup(() => layers.delete(layer))
     } },
     ui: { ...f.ctx.ui, tabs: { enabled: () => true, list: () => tab ? [{ sessionID: "other" }] : [] },
-      slot(value: { prepend?: string; append?: string }) {
-        const id = `${value.append ?? value.prepend}:${slots.size}`
+      slot(value: { prepend?: string; append?: string; after?: string }) {
+        const id = `${value.append ?? value.prepend ?? value.after}:${slots.size}`
         slots.add(id)
         if (value.append === "app") mounts.set(id, getOwner()!)
         return () => { slots.delete(id); mounts.delete(id) }
@@ -259,7 +259,8 @@ test("tab churn and reconnect dispose each location's commands and leave one own
   const mounted = new WeakSet<object>()
   const active = () => [...layers].filter(layer => typeof layer.enabled === "function" && layer.enabled())
   const assertOwners = (count: number) => {
-    assert.equal(slots.size, count * 3, "one app, sidebar and prompt status slot per location")
+    assert.equal(slots.size, count * 2 + 1, "one app and sidebar per location, one shared footer")
+    assert.equal([...slots].filter(id => id.startsWith("prompt.footer.status:")).length, 1)
     assert.equal(mounts.size, count)
     // Mount the command portion of each app slot under its actual location owner.
     for (const [index, owner] of [...mounts.values()].entries()) {

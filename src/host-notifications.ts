@@ -43,6 +43,7 @@ export interface HostNotificationOptions {
   resolveRoot: AncestryReader
   /** The mounted root's pinned prompt, or the first request on opening another root. */
   nativeQueue(root: string): HostQueueSnapshot
+  formsEmpty?(sessionID: string): boolean
   signal: AbortSignal
   openHistory?(sessionID: string, target: HistoryTarget, lease: NotificationClickLease): void | Promise<void>
   clock?: NotificationClock
@@ -246,7 +247,7 @@ export class HostNotifications {
     // Global forms block delivery but have no proven conversation notification target.
     for (const sessionID of [...family, "global"]) {
       const forms = this.context.data.session.form.list(sessionID, sessionID === "global" ? this.location : undefined)
-      const values = hostPermissionIdentities(sessionID, forms)
+      const values = hostPermissionIdentities(sessionID, forms === undefined && this.options.formsEmpty?.(sessionID) ? [] : forms)
       if (!values) throw Error("Native forms unavailable")
       if (values.length) return { kind: "question", id: values[0]!.id }
     }
@@ -429,7 +430,8 @@ export class HostNotifications {
         for (const [id, birth] of this.forms) {
           const root = birth.target?.root ?? birth.root ?? this.rootOf(birth.sessionID)
           if (!root || !this.isHealthy(root) || !this.formsHealthy(root)) continue
-          const forms = hostPermissionIdentities(birth.sessionID, this.context.data.session.form.list(birth.sessionID))
+          const list = this.context.data.session.form.list(birth.sessionID)
+          const forms = hostPermissionIdentities(birth.sessionID, list === undefined && this.options.formsEmpty?.(birth.sessionID) ? [] : list)
           if (forms && !forms.some(form => form.id === id)) this.resolve("question", id, birth.sessionID)
         }
       }

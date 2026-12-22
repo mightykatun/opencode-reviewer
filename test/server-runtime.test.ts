@@ -909,6 +909,66 @@ test("YOLO off during verification revokes the write and restores advisory revie
   assert.equal(f.ledger.read(key("race"))?.state, "observed")
 })
 
+test("a subagent control shares YOLO across locations, with no effect on unrelated roots", async t => {
+  const parent = await yoloFixture(t)
+  const other = { directory: "/server/project/child" }, sessionID = "ses_child"
+  const host = fakeHost(true, other)
+  host.sessions.get("ses_root").location = location
+  const child = { id: sessionID, parentID: "ses_root", projectID: project.id, location: other }
+  for (const f of [parent, host]) f.sessions.set(sessionID, child)
+  const posts: string[] = []
+  const f = await runtimeFixture(t, { stateRoot: parent.dir, ledger: () => new DecisionLedger(new DatabaseSync(":memory:")),
+    policy: { server: { ...serverPolicy, baseURL: await safeJudge(t, posts), retrieval: false, autoApprove: false } } }, host)
+  const rpc = parent.handlers["opencode-reviewer"]
+  await rpc.mode({ sessionID, set: false }, parent.call)
+  assert.deepEqual(await rpc.yolo({ sessionID, set: true }, parent.call), { root: "ses_root", yolo: true })
+  await rpc.mode({ sessionID, set: true }, parent.call)
+  assert.deepEqual(await rpc.mode({ sessionID }, parent.call), { root: "ses_root", enabled: true, yolo: true })
+  host.sessions.set("independent", { id: "independent", projectID: project.id, location: other })
+  for (const id of [sessionID, "independent"]) {
+    const request = { ...shellRequest(`remote-${id}`), sessionID: id }
+    captureShell(f, request)
+    f.pending.push(request)
+    f.push({ type: "permission.asked", location: other, data: request })
+  }
+  await until("independent advisory report and child reply", () => f.replies.length === 1
+    && f.runtime.snapshot().views.some(row => row.root === "independent" && row.view.status === "complete"))
+  assert.equal(posts.length, 1)
+  assert.equal(f.replies[0].sessionID, sessionID)
+  await parent.set(false)
+  assert.deepEqual(await rpc.mode({ sessionID }, parent.call), { root: "ses_root", enabled: true })
+})
+
+test("a native subscription gap clears YOLO and cannot release a stale verified write", async t => {
+  const f = await yoloFixture(t)
+  await f.set(true)
+  const hold = holdVerification(f)
+  f.ask("held")
+  await hold.started
+  f.push(null)
+  await nextTurn()
+  hold.release()
+  const rpc = f.handlers["opencode-reviewer"]
+  assert.deepEqual(await rpc.mode({ sessionID: "ses_root" }, f.call), { root: "ses_root", enabled: true })
+  await until("normal review after gap", () => f.runtime.snapshot().views[0]?.view.status === "complete")
+  assert.equal(f.posts.length, 1)
+  assert.deepEqual(f.replies, [])
+})
+
+test("an explicit cancellation remains manual across YOLO takeover", async t => {
+  const f = await yoloFixture(t, { autoApprove: true, autoApproveDelaySeconds: 60 })
+  f.ask("cancel")
+  await until("countdown", () => f.runtime.snapshot().views[0]?.view.autoApproval?.status === "countdown")
+  const row = f.runtime.snapshot().views[0]!
+  assert.deepEqual(await f.handlers["opencode-reviewer"].control({ sessionID: "ses_root", permissionID: "cancel",
+    attempt: row.attempt, action: "cancel" }), { result: "accepted" })
+  await f.set(true)
+  await until("manual exception", () => f.runtime.snapshot().views[0]?.view.status === "unrelated")
+  assert.equal(f.ledger.read(key("cancel"))?.state, "cancelled")
+  assert.deepEqual(f.replies, [])
+  assert.equal(f.posts.length, 1)
+})
+
 test("YOLO discards pending history and counts only confirmed replies including a takeover", async t => {
   const sql = new HistorySQL(new DatabaseSync(":memory:"))
   const f = await yoloFixture(t, {}, { transport: () => ({

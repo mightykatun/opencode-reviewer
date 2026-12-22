@@ -200,6 +200,39 @@ test("a missed form settlement stops reminders and unblocks an observed executio
   assert.deepEqual(f.banners.map(m => m.title), ["Agent has a question", "Session ended"])
 })
 
+test("an omitted empty permission cache needs direct confirmation and loses it on an event", async t => {
+  const f = contextFixture()
+  t.after(() => f.life.stop())
+  f.permissions.set("root", undefined)
+  let fresh: PermissionRequest[] = []
+  Object.defineProperty(f.ctx.client, "permission", { value: { list: async () => fresh } })
+  assert.deepEqual(await f.cache.permissions("root"), [])
+  assert.deepEqual(f.cache.permissionList("root"), [])
+  const request = permission("pending")
+  f.cache.invalidate({ type: "permission.asked", data: request, id: "asked", created: 1, location })
+  assert.equal(f.cache.permissionList("root"), undefined)
+  fresh = [request]
+  await assert.rejects(f.cache.permissions("root"), /Native queues unavailable/)
+  assert.equal(f.cache.permissionList("root"), undefined)
+})
+
+test("omitted session form caches require a fresh empty server response for completion", async t => {
+  const f = contextFixture()
+  t.after(() => f.life.stop())
+  f.forms.set("root", undefined)
+  let fresh = [form("unobserved", "root")]
+  Object.defineProperty(f.ctx.client.session, "form", { value: { list: async () => fresh } })
+  f.compose(f.state)
+  await f.flush()
+  f.emit("session.execution.started", { sessionID: "root" })
+  f.emit("session.execution.succeeded", { sessionID: "root" })
+  await f.flush()
+  assert.equal(f.banners.length, 0)
+  fresh = []
+  await f.flush()
+  assert.deepEqual(f.banners.map(m => m.title), ["Session ended"])
+})
+
 test("matching permission observers share one load and native changes fence its result", async t => {
   const f = contextFixture(), held = deferred<void>()
   t.after(async () => { held.resolve(); await f.life.stop() })

@@ -8,10 +8,10 @@ import { TransportOwnership } from "./transport-ownership.js"
 import { conversationRoot } from "./route-approval.js"
 import type { ViewerCache } from "./viewer-cache.js"
 
-export function setupViewerPrompt(ctx: Plugin.Context, life: PluginLifecycle) {
+export function setupViewerPrompt(ctx: Plugin.Context, life: PluginLifecycle, cache?: () => ViewerCache) {
   const prompt = new NativePrompt({
     session: id => ctx.data.session.get(id), family: id => ctx.data.session.family(id),
-    permissions: id => ctx.data.session.permission.list(id),
+    permissions: id => cache ? cache().permissionList(id) : ctx.data.session.permission.list(id),
   }, () => {
     const route = ctx.ui.router.current()
     return route.type === "session" ? route.sessionID : undefined
@@ -38,7 +38,7 @@ export function viewerFront(ctx: Plugin.Context, rootRoute: () => string | undef
     if (!pending) throw Error("Native permissions unavailable")
     const ids = new Set(pending.map(value => value.id))
     const agrees = () => {
-      const native = hostPermissionIdentities(id, session.permission.list(id))
+      const native = hostPermissionIdentities(id, cache.permissionList(id))
       return native?.length === ids.size && native.every(value => ids.has(value.id))
     }
     if (!agrees()) {

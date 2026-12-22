@@ -69,8 +69,10 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
   }
   const ancestry = new SessionAncestry((id, signal) => owned(cache.client.session.get({ sessionID: id }, { signal })))
   const resolveRoot: AncestryReader = records.root ?? ((id, parent) => ancestry.root(id, parent))
+  const emptyForms = new Map<string, number>()
   const notifications = setupHostNotifications(ctx, state, {
     location, client: cache.client, signal, nativeQueue: records.nativeQueue, resolveRoot, openHistory: records.openHistory, checkpoint: records.checkpoint,
+    formsEmpty: id => cache.current() && performance.now() < (emptyForms.get(id) ?? 0),
   })
   // Failed/disabled desktop setup is isolated from the read-only history owner.
   if (!notifications) return
@@ -116,7 +118,18 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     ctx.data.session.form.invalidate(id, scope)
     await owned(ctx.data.session.form.sync(id, scope))
     parent.throwIfAborted()
-    if (!hostPermissionIdentities(id, ctx.data.session.form.list(id, scope))) throw Error("Native forms unavailable")
+    const forms = ctx.data.session.form.list(id, scope)
+    if (forms === undefined && id !== "global") {
+      // As for permissions, an unpopulated native cache needs independent proof.
+      const fresh = await owned(cache.client.session.form.list({ sessionID: id }, { signal: parent }))
+      parent.throwIfAborted()
+      if (!Array.isArray(fresh) || fresh.length || !cache.current()) throw Error("Native forms unavailable")
+      if (emptyForms.size >= nativeObservationLimit) emptyForms.clear()
+      emptyForms.set(id, performance.now() + 5000)
+    } else {
+      emptyForms.delete(id)
+      if (!hostPermissionIdentities(id, forms)) throw Error("Native forms unavailable")
+    }
   }
   const setFormHealth = (id: string, healthy: boolean) => {
     const until = healthy ? performance.now() + 5000 : 0
@@ -333,6 +346,7 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     if (!notificationEvent(event)) return
     try {
       const id = notificationSession(event)
+      if (id && (event.type.startsWith("form.") || event.type === "session.deleted" || event.type === "session.moved")) emptyForms.delete(id)
       if (!id && (!notificationWorkEvent(event) || !event.location)) return
       if (id && id !== "global") {
         if (deleted.has(id)) return

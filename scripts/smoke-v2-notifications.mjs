@@ -12,6 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
+import { reviewerRpc } from "./smoke-v2-headless-support.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { readObservation } from "./smoke-observations.mjs"
 import { installedDriver } from "./smoke-driver.mjs"
@@ -42,12 +43,12 @@ function notificationMonitor(ctx, { record, location, options }) {
     sample, event,
     async run(command) {
         let value
-        if (command.type === "start") {
+        if (command.type === "start" || command.type === "empty") {
           value = await ctx.client.session.create({ title: "V2 notification fixture", location,
             model: { providerID: "fixture", id: "fixture" } }, options())
           await ctx.data.session.sync(value.id)
           ctx.ui.router.navigate({ type: "session", sessionID: value.id })
-          await ctx.client.session.prompt({ sessionID: value.id, text: command.text }, options())
+          if (command.type === "start") await ctx.client.session.prompt({ sessionID: value.id, text: command.text }, options())
         } else if (command.type === "prompt") {
           value = await ctx.client.session.prompt({ sessionID: command.sessionID, text: command.text }, options())
         } else if (command.type === "background-work") {
@@ -418,7 +419,13 @@ try {
   await verifiedSnapshot(service, project, phase === "invalid" ? { enabled: false, reason: "invalid-policy" } : { enabled: true })
 
   if (scenario === "yolo") {
-    await start("handoff")
+    assert.doesNotMatch(capture(), /◈ Reviewer/)
+    sessionID = (await command({ type: "empty" })).id
+    await until("new empty session", record => record.route?.sessionID === sessionID && capture().includes("V2 notification fixture"))
+    await quiet("no reviewer label before first message", 0, 1500, () => assert.doesNotMatch(capture(), /◈ Reviewer/))
+    await saveCapture("empty-session")
+    await command({ type: "prompt", sessionID, text: prompt("handoff") })
+    await until("primary request", () => mainRequests.get("handoff")?.[0])
     const status = mode => `◈ Reviewer ${mode}`
     await until("root prompt footer", () => capture().includes(status("on")))
     await saveCapture("reviewer-on")
@@ -547,6 +554,11 @@ try {
   } else if (scenario === "execution") {
     await start("ended")
     await until("actual first active execution", record => events(record, "session.execution.started").length === 1)
+    const rpc = service.client.rpc(reviewerRpc)
+    const options = () => ({ location: { directory: project }, signal: AbortSignal.timeout(5000) })
+    const enable = async () => assert.equal((await rpc.yolo({ sessionID, set: true }, options())).yolo, true)
+    const active = async () => !!(await rpc.mode({ sessionID }, options())).yolo
+    await enable()
     await quiet("active execution is not an ended notification", 0)
     const background = await command({ type: "background-work", sessionID })
     backgroundChildID = background.child.id
@@ -559,6 +571,7 @@ try {
     send(mainRequests.get("ended")[0], { role: "assistant", content: "Native ended fixture." })
     await until("actual successful terminal execution", record => events(record, "session.execution.succeeded").length === 1)
     await quiet("root stopped while its child, shell and terminal are still running", 0, 2500)
+    assert.equal(await active(), true)
     send(mainRequests.get("background-child")[0], { role: "assistant", content: "Background child finished." })
     await until("actual child completion", record => events(record, "session.execution.succeeded", background.child.id).length === 1)
     const followUp = await until("native child report wakes the parent", record => mainRequests.get("child-report")?.[0]
@@ -572,24 +585,30 @@ try {
     assert.ok(!running.shells.some(value => value.id === background.shell.id && value.status === "running"))
     assert.ok(running.terminals.some(value => value.id === background.terminal.id && value.status === "running"))
     await quiet("terminal alone still suppresses session finished", 0, 2500)
+    assert.equal(await active(), true)
     await command({ type: "stop-background-terminal", terminalID: background.terminal.id })
     assert.equal(shows(await awaitShows(1))[0].message.kind, "ended")
     await quiet("all background work settled produces exactly one finished notification", 1)
+    await until("YOLO expires with the family", async () => !await active())
     evidence.push({ background, settled: await backgroundState(), scope: "Public child execution and native session-owned shell/terminal processes; no fabricated activity." })
     await command({ type: "prompt", sessionID, text: prompt("error") })
     const failure = await until("real error primary transaction and active execution", record => mainRequests.get("error")?.[0]
       && events(record, "session.execution.started").length === 3
       && mainRequests.get("error")[0])
     await quiet("active error-target step does not prematurely notify", 1)
+    await enable()
     failure.res.writeHead(400, { "Content-Type": "application/json" })
     failure.res.end(JSON.stringify({ error: { message: "Owned fixture terminal provider failure", type: "invalid_request_error" } }))
     const terminal = await until("actual non-aborted failed execution", record => events(record, "session.execution.failed").find(event => event.data.error.type !== "aborted"))
     assert.equal(shows(await awaitShows(2))[1].message.kind, "error")
+    await until("YOLO clears after root error", async () => !await active())
     await command({ type: "prompt", sessionID, text: prompt("aborted") })
     await until("held native execution is actually active", record => mainRequests.get("aborted")?.[0]
       && events(record, "session.execution.started").length === 4)
     await quiet("held third execution is silent until terminal fact", 2)
+    await enable()
     await interrupt()
+    await until("YOLO clears after interruption", async () => !await active())
     await until("aborted native HTTP transaction physically closes", () => mainRequests.get("aborted")[0].res.destroyed)
     await quiet("actual aborted execution suppresses both ended and error notices", 2, reminderMs + 1500, async record => {
       assert.equal(events(record, "session.execution.succeeded").length, 2)
@@ -598,9 +617,9 @@ try {
       assert.deepEqual((await snapshot()).pending, []); assert.equal(await execution(), null)
     })
     const record = await observation()
-    const active = events(record, "session.execution.started"), steps = events(record, "session.step.started")
-    assert.equal(active.length, 4)
-    assert.equal(new Set(active.map(event => event.id)).size, 4, "Four distinct genuine execution births, including the child report")
+    const starts = events(record, "session.execution.started"), steps = events(record, "session.step.started")
+    assert.equal(starts.length, 4)
+    assert.equal(new Set(starts.map(event => event.id)).size, 4, "Four distinct genuine execution births, including the child report")
     const executionEvents = record.events.filter(event => event.type.startsWith("session.execution.") && event.data.sessionID === sessionID)
     for (const event of executionEvents) assert.equal(event.durable.aggregateID, sessionID, "Terminal facts belong to the actual native root aggregate")
     assert.equal(executionEvents.length, 8, "Four execution births and four native terminal facts, not inferred model outcomes")
@@ -613,7 +632,7 @@ try {
     // Native execution births and terminals, not invented step events, own these
     // acceptance assertions. Retain any observed step facts as fixture data.
     for (const shown of shows(await attention())) assert.equal(shown.message.sessionID, sessionID)
-    evidence.push({ terminal, active, steps, nativeEvents: record.events, notifications: shows(await attention()) })
+    evidence.push({ terminal, active: starts, steps, nativeEvents: record.events, notifications: shows(await attention()) })
   } else {
     for (const targetPhase of ["invalid", "no-policy"]) {
       if (targetPhase === "no-policy") {

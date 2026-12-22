@@ -7,7 +7,6 @@ import { uiText } from "../src/ui-text.js"
 test("root footer follows the flexible status area, rejects foreign modes and displays YOLO above saved disable", async t => {
   const f = viewerFixture()
   t.after(() => f.life.stop())
-  assert.equal([...f.slots].filter(s => s.after === "prompt.footer.status").length, 1)
   const label = (result: unknown) => uiText.sessionMode.status[reviewerStatus("root", result)]
   assert.equal(label({ root: "root", enabled: true }), "◈ Reviewer on")
   assert.equal(label({ root: "root", enabled: false }), "◈ Reviewer off")

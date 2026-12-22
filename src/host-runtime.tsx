@@ -9,7 +9,6 @@ import type { RequestIdentity, View } from "./controller.js"
 import { HostReviewPanel } from "./host-review-panel.js"
 import { setupHostSessionInstructions } from "./host-session-instructions.js"
 import { setupHostModeCommands } from "./host-mode-commands.js"
-import { setupReviewerStatus } from "./host-reviewer-status.js"
 import { setupHostHistory } from "./host-history-runtime.js"
 import { setupHostSidebar } from "./host-sidebar.js"
 import { setupHostNotificationOnly } from "./host-notification-runtime.js"
@@ -39,7 +38,6 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
       && conversationRoot(route.sessionID, session) === route.sessionID) return route.sessionID
   }
   const available = () => !life.signal.aborted && !!home.snapshot()
-  life.addCleanup(setupReviewerStatus(ctx, home, rootRoute))
   const { sidebar, geometry } = setupHostSidebar(ctx, life, rootRoute, id => sessionAtLocation(ctx, id, location))
   const history = viewerHistory(home.feed, available)
   const records = setupHostHistory(ctx, life, { layer, rootRoute, available, reader: history.reader, historyProbe: dependencies.historyProbe,
