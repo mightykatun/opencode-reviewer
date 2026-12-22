@@ -25,7 +25,7 @@ export function notificationSession(event: OpenCodeEvent): string | undefined {
   if ("sessionID" in event.data && typeof event.data.sessionID === "string") return event.data.sessionID
 }
 
-/** Notification-only reads. Tool completion is not process completion after V2
+/** Shared completion reads. Tool completion is not process completion after V2
  * backgrounds a blocking tool. Shell ownership is native metadata.sessionID;
  * persistent terminals have an explicit sessionID. Never use cwd or titles.
  * Shells are listed per location, so every location the family lives in is read. */
