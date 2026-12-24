@@ -7,8 +7,6 @@ Reviews native shell commands, file edits, skill loading, external-directory acc
 Includes streaming explanations, reading relevant files/scripts, report history and statistics,
 permission auto-approval, auto model steering, and Linux desktop status notifications (Gnome) with distinct sounds.
 
-### Commands:
-
 <table>
   <tr>
     <td>Toggle Reviewer for the conversation: <strong>Alt+R</strong></td>
