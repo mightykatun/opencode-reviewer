@@ -15,11 +15,11 @@ permission auto-approval, auto model steering, and Linux desktop status notifica
 
 This plugin is meant to enable you to run sessions with less frequent input in a safer way. Also giving the reviewer context of specific files the agent might want to run/see/... The review prompts are freely configurable, so you can determine the reviewers behavior very accurately.
 
+![](./assets/recording.gif)
+
 > ⚠️ **Disclaimer**
 >
 > This does not make running agents foolproof and safe! An actor able to run any/intrusive commands on your machine can always exploit an attack surface or create damage! It's meant to reduce risks, and enables you to get more insight into what your agent is doing.
-
-![](./assets/recording.gif)
 
 For OpenCode V2 on Linux.
 
