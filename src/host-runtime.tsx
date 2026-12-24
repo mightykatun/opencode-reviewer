@@ -241,8 +241,8 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
   // owner removes the commands on unmount, including during a reconnect.
   const registerCommands = () => {
     records.register()
-    setupHostModeCommands(ctx, layer, available, (sessionID, set, yolo) =>
-      yolo ? rpc.yolo({ sessionID, set }, options) : rpc.mode({ sessionID, set }, options))
+    setupHostModeCommands(ctx, layer, available, (sessionID, yolo) =>
+      rpc[yolo ? "yolo" : "mode"]({ sessionID, set: "toggle" }, options))
     instructions.register()
   }
   life.addCleanup(ctx.ui.slot({ append: "app", render: () => {

@@ -9,7 +9,7 @@ type Status = keyof typeof uiText.sessionMode.status
 export function reviewerStatus(root: string, result: unknown): Status {
   const value = result as { root?: unknown; enabled?: unknown; yolo?: unknown } | null
   if (value?.root !== root || typeof value.enabled !== "boolean"
-    || (value.yolo !== undefined && typeof value.yolo !== "boolean")) return "unavailable"
+    || (value.yolo !== undefined && typeof value.yolo !== "boolean") || (value.yolo && !value.enabled)) return "unavailable"
   return value.yolo ? "yolo" : value.enabled ? "on" : "off"
 }
 
