@@ -1,5 +1,7 @@
 # OpenCode Reviewer
 
+[Install](#install) | [Configuration](#configuration) | [Options reference](#options-reference) | [Commands](#commands-and-shortcuts) | [Additional details](#additional-details) | [Development](#development)
+
 Reviews pending permissions in the [OpenCode](https://github.com/anomalyco/opencode) sidebar using a separate LLM and context retrieval agent.
 Reviews native shell commands, file edits, skill loading, external-directory access and tools/MCPs.
 Includes streaming explanations, reading relevant files/scripts, report history and statistics,
@@ -21,19 +23,12 @@ This plugin is meant to enable you to run sessions with less frequent input in a
 
 For OpenCode V2 on Linux.
 
-## Install and config
+## Install
 
-[Commands](#commands-and-shortcuts) | [Automatic replies](#automatic-replies) | [YOLO](#yolo-mode) | [Privacy](#privacy) | [History](#report-history) | [Notifications](#desktop-notifications) | [Settings](#options-reference) | [Troubleshooting](#troubleshooting) | [Development](#development)
-
-### 1. Add the plugin to OpenCode
-
-Review runs on OpenCode V2's managed background service. Standalone servers and a
-foreground `opencode serve` leave permissions for you to answer.
-
-Add [opencode-reviewer](https://www.npmjs.com/package/opencode-reviewer) to the
-`plugins` array in the global `opencode.json` on the server. Look in
-`~/.config/opencode/` or, if set, `$XDG_CONFIG_HOME/opencode/`. OpenCode loads the
-terminal viewer automatically, so you don't need a plugin entry in `cli.json`.
+Add [opencode-reviewer](https://www.npmjs.com/package/opencode-reviewer) to `plugins` in
+the server's global `opencode.json` (`~/.config/opencode/` or
+`$XDG_CONFIG_HOME/opencode/`). Review requires OpenCode V2's managed background service.
+The terminal loads the viewer automatically without a `cli.json` entry.
 
 ```json
 {
@@ -42,39 +37,17 @@ terminal viewer automatically, so you don't need a plugin entry in `cli.json`.
 }
 ```
 
-### 2. Choose a reviewer model
+## Configuration
 
-Create `opencode-reviewer.json` next to `opencode.json`. Only `baseURL` and `model`
-under `server` are required. Use an OpenAI-compatible API base URL without the
-`/chat/completions` suffix. Reviewer adds it for you.
+Put `opencode-reviewer.json` next to `opencode.json`. Only `server.baseURL` and
+`server.model` are required. For the OpenRouter example below, replace `your-model` and
+set `OPENCODE_REVIEWER_API_KEY` in the server's environment before launch. Automatic
+replies are off by default.
 
-Replace `your-model` with a model your provider offers. Set `OPENCODE_REVIEWER_API_KEY`
-in the server's environment before launch, or omit `apiKeyEnv` if the endpoint needs no
-authentication. This example turns off file retrieval and leaves out desktop
-notifications.
-
-```json
-{
-  "server": {
-    "baseURL": "https://openrouter.ai/api/v1",
-    "model": "your-model",
-    "apiKeyEnv": "OPENCODE_REVIEWER_API_KEY",
-    "retrieval": false
-  }
-}
-```
-
-> **Privacy:** Retrieval is on by default. Before you answer a permission, even
-> with automatic approval off, the retrieval model can read files accessible to
-> the server, including secrets outside the project. Untrusted text in commands
-> or files can influence what it reads. Inspection results go to the retrieval
-> provider. Selected results and direct file attachments go to the verdict
-> provider, which may be different. Set `"retrieval": false` under `server` to
-> skip these reads and retrieval requests. The verdict provider still receives
-> the pending operation and conversation evidence.
-
-<details>
-<summary>Full opencode-reviewer.json example with retrieval and desktop notifications</summary>
+**File access:** Retrieval is on by default. Before you approve anything, the model can
+read files outside the project, including secrets. Set `"retrieval": false` under
+`server` to skip these reads. The verdict model still receives the operation and
+conversation context.
 
 ```json
 {
@@ -128,18 +101,106 @@ notifications.
 }
 ```
 
-</details>
+## Options reference
 
-### 3. Check your first review
+Omit an option to use its default. Unknown keys and `null` are invalid. Use JSON
+booleans and integers without quotes. Ranges are inclusive. The maximum safe integer is
+9,007,199,254,740,991.
+
+### Model and prompts (`server`)
+
+| Option | Type | Default | Accepted values and behavior |
+| --- | --- | --- | --- |
+| `baseURL` | string | Required | HTTP(S) API base URL. `/chat/completions` is appended after removing trailing slashes. Embedded credentials, query strings and fragments are rejected. |
+| `model` | string | Required | Nonempty model identifier for the verdict and, by default, retrieval. |
+| `apiKey` | string | Unset | Nonempty Bearer token. Takes precedence over `apiKeyEnv`. |
+| `apiKeyEnv` | string | Unset | Environment-variable name matching `[A-Za-z_][A-Za-z_0-9]*`. Without an inline key, its value must be set and nonblank when a review runs. Omit both key options for no Authorization header. |
+| `instructions` | string | Unset (built-ins) | Absolute, NUL-free directory path containing category, extra-careful, retrieval (`RETRIEVAL-PROMPT.md`) and clarification (`CLARIFICATION-PROMPT.md`) [prompt template](https://github.com/mightykatun/opencode-reviewer/tree/main/prompts) overrides, not inline instructions. Missing named files use built-ins. Supplied files must be readable, regular, non-symlink, nonempty UTF-8 text up to 64 KiB. Fixed contracts and the session-instructions precedence wrapper cannot be overridden. |
+| `stream` | boolean | `false` | Request SSE for the verdict and show provisional rating/text updates. Retrieval is always non-streaming. Normal automatic approval waits for a completed, validated report. Fast mode can approve on an early Safe rating. Approval rules are described below. |
+| `formatRetries` | integer | `1` | `0`–`100` additional verdict-format correction attempts. Does not control retrieval turns. `0` disables format corrections, not independent transport recovery. |
+| `maxOutputTokens` | integer | `4096` | `1` through the maximum safe integer. Sent as `max_tokens` on every retrieval and verdict POST, including retries/corrections. Your provider/model enforces its supported output limit. |
+| `reasoningEffort` | string | Unset | One of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Sent with every verdict POST, and with every retrieval POST when retrieval uses the same model at the same endpoint. OpenRouter receives it as `reasoning.effort`, other endpoints as `reasoning_effort`. The provider decides which levels a model supports. An unsupported level fails the review with the provider's error. Unset sends nothing. |
+| `timeoutMs` | integer | `120000` | `1`–`3600000` milliseconds shared across context, evidence collection, retrieval, verdict HTTP requests, retries and corrections. This is not a fresh budget per stage or POST. Expiry ends the review. |
+
+### Review categories (`server`)
+
+| Option | Type | Default | Accepted values and behavior |
+| --- | --- | --- | --- |
+| `reviewBash` | boolean | `true` | Review native `shell` permissions. |
+| `reviewEdits` | boolean | `true` | Review native `edit`, `write` and `patch` tools, which use the `edit` permission action. |
+| `reviewSkills` | boolean | `true` | Review native skill loading using the exact requested ID and full currently registered main instructions. Assumes the selected definition stays unchanged while permission is pending. Missing or ambiguous instructions remain manual. |
+| `reviewTools` | boolean | `true` | Review other tools, including MCP and custom tools, using `TOOL-REVIEW-PROMPT.md`. Requires the exact direct call or outer Code Mode invocation and pending permission scope. For Code Mode, the judge receives captured candidate calls and any uncertainty about which inner call owns the permission. Descriptions and JSON Schemas are optional. Missing evidence is explained to the LLM, which decides Safe/Unsafe. Safe reviews can use normal or fast automatic approval. |
+| `reviewExternalDirectories` | boolean | `true` | Review directory access independently of operation-review switches. Directory approval can resume the operation without another prompt. |
+
+### Retrieval and evidence limits (`server`)
+
+The retrieval model must support non-streaming tool calls. A different endpoint never
+inherits the verdict provider's credentials.
+
+| Option | Type | Default | Accepted values and behavior |
+| --- | --- | --- | --- |
+| `retrieval` | boolean | `true` | Master switch for the retrieval stage before enabled reviews. `false` skips retrieval-model requests and file operations, while the verdict still runs. |
+| `retrievalBaseURL` | string | `baseURL` | Optional retrieval endpoint, with the same validation and `/chat/completions` suffix as `baseURL`. |
+| `retrievalModel` | string | `model` | Optional nonempty retrieval model identifier. |
+| `retrievalApiKey` | string | Inherited at the same endpoint | Optional retrieval Bearer token. Takes precedence over `retrievalApiKeyEnv`. |
+| `retrievalApiKeyEnv` | string | Inherited at the same endpoint | Optional environment-variable name for the retrieval key. Setting either retrieval key option replaces the inherited credentials. An unset or blank variable skips retrieval with a factual limitation, then the verdict runs. |
+| `retrievalReasoningEffort` | string | `reasoningEffort` for the same model at the same endpoint, otherwise unset | Same values as `reasoningEffort`, for retrieval POSTs only. |
+| `retrievalKinds` | object | `bash: true`, `edit: false`, `skill: true`, `tool: true`, `external_directory: true` | Optional boolean fields with exactly these names. Omitted fields retain their defaults. Unknown fields and non-booleans are invalid. `bash` selects native shell reviews. `retrieval: false` overrides all categories. These switches control retrieval, not whether the permission is reviewed. |
+| `retrievalClarification` | boolean | `true` | Lets retrieval ask the main conversation's own model once per review (`ask_context`), in the background through OpenCode's `/btw` mechanism. Applies only where retrieval is on, and never to subagent reviews. `false` removes the tool. |
+| `maxRetrievalRounds` | integer | `3` | `1`–`50` retrieval-model rounds, each allowing up to ten sequential tool calls. The model may finish early. After the last round, or an early response without tool calls, one additional forced `finish` turn selects results if needed. Transport retries do not consume rounds. |
+| `retrievalTimeoutMs` | integer | `60000` | `1`–`3600000` milliseconds for the retrieval stage, including model requests, tool operations, retries, the forced `finish` turn and direct attachment reads. Also bounded by the remaining `timeoutMs`. On expiry, the verdict uses completed selected results, or successful results in call order if there was no valid finish, if the review budget remains. Reserves no time for the verdict. |
+| `maxFiles` | integer | `6` | `1`–`1000` retrieval `read` results forwarded to the verdict, shared by selected inspections and direct attachments. Separate pages or repeated reads count separately, listings and searches do not. Does not cap how many files retrieval may inspect. Independently limits distinct declared edit targets eligible for diff inclusion. |
+| `maxEvidenceBytes` | integer | `131072` | `1`–`16777216` bytes for category-specific operation evidence or pending edit diffs. Separately caps each retrieval tool result, content plus notes forwarded to the verdict, and trimmed session instructions. Oversized diffs and forwarded content keep exact leading complete lines or entries with omitted counts. Optional items may instead be omitted. Oversized mandatory evidence fails analysis. These are separate budgets, not a cap on the full prompt or HTTP request. |
+
+### Automatic replies (`server`)
+
+| Option | Type | Default | Accepted values and behavior |
+| --- | --- | --- | --- |
+| `autoApprove` | boolean | `false` | Allow Safe reviews once automatically. Normally waits for completion, validation and the countdown. Decisions are made on the server for the request at the front of its session's native queue, whether or not a terminal is attached or looking at that conversation. |
+| `autoRejectSteering` | boolean | `false` | Independent of `autoApprove`. Requires steering text with every Unsafe rating. Missing, null or blank steering triggers format-correction retries. Valid Unsafe reports start the same countdown, then answer the native prompt with Reject and a message the agent reads: the reason, the steering and a fixed closing sentence. See Automatic steering rejection. |
+| `maxSteeringRejections` | integer | `1` | `1`–`100`. Consecutive automatic rejections per session. After that, Unsafe requests in that session wait for you until any permission in it is approved. |
+| `fastMode` | boolean | `false` | Requires `autoApprove: true` for approvals. Approve an eligible request at the front of its session's queue as soon as a Safe rating is parsed, bypassing the countdown. With `autoRejectSteering: true`, also reject as soon as an Unsafe rating, its reason and its steering are parsed. Respects `stream`. With `stream: false`, waits for the complete validated response. Finish the report and save it in the background after the reply. |
+| `extraCareful` | boolean | `true` | Include extra-careful guidance when `autoApprove` is enabled. Setting `false` omits that guidance without disabling automatic approval. |
+| `autoApproveDelaySeconds` | integer | `15` | `0`–`3600` seconds. Positive values include an extra 200 ms initial grace. `0` skips the wait but keeps the other approval checks. Ignored in fast mode. |
+
+### Desktop notifications (`tui`)
+
+Omit `tui` from `opencode-reviewer.json` to turn off desktop notifications. Use
+`"tui": {}` to enable the defaults.
+
+| Option | Type | Default | Accepted values and behavior |
+| --- | --- | --- | --- |
+| `notify` | boolean | `true` | Master switch for desktop banners, sounds and reminders. `false` overrides all per-type controls. |
+| `notifySound` | boolean | `true` | Master switch for notification audio. `false` silences every type and reminder without disabling enabled banners. |
+| `staleReminderSeconds` | integer | `60` | `0` through the maximum safe integer, in seconds. `0` disables reminders. Otherwise eligible pending human interactions repeat at this interval, limited to the native front-of-queue blocker per conversation. |
+| `notifications` | object | All banners enabled. All sounds enabled except `approved` | Keys: `attention`, `unsafe`, `question`, `approved`, `steered`, `error`, `ended`. Each entry is an object with optional `banner` and `sound` booleans. Omitted types/fields retain their defaults. Unknown types/fields are invalid. Controls also apply to reminders. |
+| `notificationSoundDirectory` | string | Unset (bundled sounds) | Absolute, NUL-free path, at most 4096 string code units. Use the seven notification type names as basenames: usable `.wav` first, then `.mp3`, then the corresponding bundled sound. Six sounds are bundled, with `steered` sharing the attention sound. |
+
+## Commands and shortcuts
+
+Ctrl+P opens the command palette. Alt+R and Alt+Y affect the whole conversation, even
+from a subagent or during a permission prompt.
+**Alt+Y can approve pending destructive actions without confirmation**, including
+requests rated Unsafe.
+
+| Command | Palette entry | Effect |
+| --- | --- | --- |
+| `/reviewer` or Alt+R | Reviewer: Toggle for conversation | Turns review on or off for the main conversation and all its subagents. Turning it off also ends YOLO and stops pending reviews and countdowns. |
+| `/reviewer-yolo` or Alt+Y | Reviewer: Toggle YOLO mode | Switches between ordinary review and temporary YOLO. Has no effect while Reviewer is off. |
+| `/reviewer-history` or Alt+H | Reviewer: Report history | Opens saved reports. |
+| `/reviewer-stats` | Reviewer: Statistics | Opens usage totals. |
+| `/reviewer-instructions` or Alt+I | Reviewer: Session instructions | Edits review rules for the conversation. |
+
+## Additional details
+
+<details>
+<summary>Review panel and keyboard shortcuts</summary>
 
 When OpenCode asks for permission, look for **Permission analysis** in the main
 conversation's sidebar. The panel shows `✓ Safe` or `✗ Unsafe`. If Reviewer can't read
 required evidence or finish the review, you'll see `! Analysis unavailable`. By default
 you decide. Enter, the arrow keys and Escape still control OpenCode's prompt even after
 you click the panel.
-
-<details>
-<summary>Reading the live report</summary>
 
 The panel shows `Retrieving` while the model looks for context, `Asking` if it consults
 the conversation model and `Evaluating` while it assesses the request. `Thinking`
@@ -151,33 +212,10 @@ Scroll through the Markdown report to read the explanation. A short reason appea
 lack this line. Below the report you'll find its token count and cost, plus lifetime
 cost and Safe and Unsafe counts.
 
-</details>
-
-## Commands and shortcuts
-
-Press Ctrl+P to open the command palette. Alt+R and Alt+Y take effect immediately across
-the conversation, even during a permission prompt or from a subagent. Neither asks for
-confirmation.
-
-| Command | Palette entry | Effect |
-| --- | --- | --- |
-| `/reviewer` or Alt+R | Reviewer: Toggle for conversation | Turns review on or off for the main conversation and all its subagents. Turning it off also ends YOLO and stops pending reviews and countdowns. |
-| `/reviewer-yolo` or Alt+Y | Reviewer: Toggle YOLO mode | Switches between ordinary review and temporary YOLO. Has no effect while Reviewer is off. |
-| `/reviewer-history` or Alt+H | Reviewer: Report history | Opens saved reports. |
-| `/reviewer-stats` | Reviewer: Statistics | Opens usage totals. |
-| `/reviewer-instructions` or Alt+I | Reviewer: Session instructions | Edits review rules for the conversation. |
-
-Turning Reviewer back on always starts ordinary review. Reviewer remembers the setting
-when you resume, and other terminals pick it up within a few seconds. You can change it
-even if the review configuration is invalid.
-
 The main conversation's footer shows `■ reviewer on` in green (including advisory
 review), `■ reviewer off` in orange, `■ reviewer yolo` in red or
 `■ reviewer unavailable` in muted text. Colors follow your theme. The label appears
 before the first message and stays hidden on Home and subagent screens.
-
-<details>
-<summary>Remap shortcuts in <code>cli.json</code></summary>
 
 | Default | Setting |
 | --- | --- |
@@ -188,7 +226,8 @@ before the first message and stays hidden on Home and subagent screens.
 
 </details>
 
-### Session instructions
+<details>
+<summary>Session instructions</summary>
 
 Use Alt+I or `/reviewer-instructions` in the main conversation to set rules for it and
 its subagents. Only the model that rates the request (the verdict model) receives them.
@@ -200,9 +239,6 @@ If either your prompts or your session instructions forbid an action, the restri
 stands even if the other allows it. The rules can't override evidence checks, approval
 safeguards or the response format.
 
-<details>
-<summary>Save, clear or discard instructions</summary>
-
 Enter inserts a newline and Tab inserts a tab. Apply or Ctrl+S saves and closes the
 editor. To remove saved instructions, click Clear and then Apply. Close or Escape
 discards edits. The editor trims surrounding whitespace and rejects text over
@@ -211,7 +247,8 @@ Reviews then use ordinary guidance.
 
 </details>
 
-## Automatic replies
+<details>
+<summary>Countdowns and manual decisions</summary>
 
 **Closing the terminal doesn't stop automatic replies.** The server keeps reviewing
 requests even if you hide the sidebar, change tabs or disconnect. When you reconnect,
@@ -222,41 +259,13 @@ Only the first pending permission in each session can receive an automatic reply
 needs your decision, later requests in that session wait. A subagent can still proceed
 in its own session, even in another worktree.
 
-Even in YOLO, you decide if you canceled automation, the server can't verify the request
-or OpenCode requires your decision. An invalid `required` flag also keeps a request
-manual. Questions and forms still need your input. Reviewer never sends Allow always or
-changes permission rules.
+Requests you canceled or the server can't verify stay manual, even in YOLO. The same
+applies if OpenCode requires your decision or the `required` flag is invalid. Reviewer
+never changes permission rules or sends Allow always.
 
-### Automatic approval
-
-With `autoApprove: true`, a validated Safe report starts a countdown once the request is
-eligible. After `autoApproveDelaySeconds` (15 seconds by default), Reviewer sends Allow
-once. Click the countdown to approve immediately or click Cancel to keep that request
-manual, even if you later turn Reviewer off and on.
-
-You can still click Cancel while the `Checking…` button is disabled. Highlighting a
-choice in OpenCode's prompt doesn't pause the countdown. To stop it, cancel, answer the
-prompt yourself or turn Reviewer off with Alt+R. If a check delays the reply past the
-deadline, Reviewer can act as soon as the request becomes eligible again.
-
-### Automatic steering rejection
-
-Set `autoRejectSteering: true` to let Reviewer reject Unsafe requests even when
-`autoApprove` is off. After the same checks and countdown as an approval, Reviewer sends
-Reject with a reason and a suggested correction of up to two sentences. The agent sees a
-tool error and can try again. Customize the guidance in `STEERING-PROMPT.md`.
-
-OpenCode may also reject other pending requests from the same session and assistant
-message. Reviewer waits if it can't verify the group or if another request in it
-requires your decision. A new request can still arrive between the check and the reply.
-Only the targeted permission counts as an automatic rejection.
-
-<details>
-<summary>Rejection limits, countdown messages and what the agent receives</summary>
-
-After `maxSteeringRejections` consecutive automatic rejections in a session (one by
-default), you decide subsequent Unsafe requests until a permission in that session is
-approved. The server keeps the count in memory across policy edits.
+Click the countdown to send the reply immediately. Cancel keeps the request manual even
+after you re-enable Reviewer. You can still cancel while `Checking…` is disabled.
+Highlighting a choice in the native prompt doesn't pause the countdown.
 
 | Stage | Approval | Steering rejection |
 | --- | --- | --- |
@@ -266,8 +275,25 @@ approved. The server keeps the count in memory across policy edits.
 | After Cancel | Auto-approval canceled | Auto-rejection canceled |
 | Failed | ! Auto-approval unavailable. Use native controls. | ! Auto-rejection unavailable. Use native controls. |
 
-When an automatic rejection is armed or sent, the panel shows `Steering:` and the
-suggestion in red italics. For example:
+With `fastMode: true` and `stream: true`, Reviewer can reply before the report finishes.
+A later failure can't undo that reply.
+
+</details>
+
+<details>
+<summary>Automatic steering rejection</summary>
+
+After `maxSteeringRejections` consecutive automatic rejections in a session (one by
+default), you decide subsequent Unsafe requests until a permission in that session is
+approved. The server keeps the count in memory across policy edits.
+
+OpenCode may also reject other pending requests from the same session and assistant
+message. Reviewer waits if it can't verify the group or if another request in it
+requires your decision. A new request can still arrive between the check and the reply.
+Only the targeted permission counts as an automatic rejection.
+
+Customize the suggestion in `STEERING-PROMPT.md`. The panel shows `Steering:` and the
+suggestion in red italics while a rejection is armed or after it's sent. For example:
 
 > "Please don't delete the whole build directory. Please remove only build/cache instead."
 
@@ -279,26 +305,13 @@ call of the same type. OpenCode usually displays the error in red, but phrases l
 
 </details>
 
-### Fast mode
+<details>
+<summary>YOLO mode</summary>
 
-`fastMode: true` skips the countdown for automatic replies you've enabled. With
-`stream: true`, Reviewer can approve on a provisional Safe rating or reject as soon as
-it has an Unsafe rating, reason and steering. Without streaming, it waits for the full
-validated response.
-
-Once OpenCode confirms the reply, the report continues even if you hide the panel,
-change conversations or turn Reviewer off. Only a validated report goes into history. A
-later failure can't undo the reply.
-
-### YOLO mode
-
-**Alt+Y can immediately approve destructive operations.** With Reviewer on,
-`/reviewer-yolo` or Alt+Y sends Allow once for eligible pending and new requests across
-the conversation, including subagents in other worktrees. Even requests already rated
-Unsafe or counting down can go through. YOLO skips review, retrieval, session
-instructions, steering and countdowns. It works with `autoApprove` off or review
-categories disabled, but needs valid server settings and a working
-[decision ledger](#safe-requests-still-need-approval).
+YOLO sends Allow once for eligible pending and new permissions, including subagent
+requests in other worktrees. It skips review and the countdown. It works with
+`autoApprove` off or review categories disabled, but requires valid server settings and
+a working decision ledger.
 
 Press Alt+Y again to return pending requests to ordinary review, or Alt+R to turn both
 off. You can't undo replies already sent. While Reviewer is off, Alt+Y has no effect and
@@ -309,30 +322,32 @@ disconnects, overlapping work and valid policy edits until the main agent succee
 all subagents, permissions, forms and background work finish. Muting notifications
 doesn't affect expiration.
 
-YOLO discards unsaved reports for requests it takes over. Earlier usage and completed
-reviews still count. YOLO approvals have a separate count in [statistics](#statistics)
-and produce no history entries or approval notifications. Other alerts follow your
-settings.
-
-<details>
-<summary>What else ends YOLO?</summary>
-
 YOLO also ends if the main conversation fails, is interrupted or is deleted. A service
 restart, plugin reload, invalid server policy or loss of the event stream, hosting
 verification or decision ledger clears it too.
 
+YOLO discards unsaved reports for requests it takes over. Previous usage still counts.
+YOLO approvals have their own statistics row and never generate an approval notification
+or history entry.
+
 </details>
 
-## Privacy
+<details>
+<summary>Privacy and conversation context</summary>
 
-The verdict provider and, when retrieval runs, the retrieval provider can receive the
-permission, its scope, operation details and your main conversation prompts and answers
-**before you decide**, even if you later reject the request. Only the verdict model gets
-session instructions and steering follow-up context. The terminal viewer receives
-reports, ratings and statistics. Reviewer doesn't send it raw evidence, provider
-credentials or model prompts. Reports can contain private text.
+> **Privacy:** Retrieval is on by default. Before you answer a permission, even
+> with automatic approval off, the retrieval model can read files accessible to
+> the server, including secrets outside the project. Untrusted text in commands
+> or files can influence what it reads. Inspection results go to the retrieval
+> provider. Selected results and direct file attachments go to the verdict
+> provider, which may be different. Set `"retrieval": false` under `server` to
+> skip these reads and retrieval requests. The verdict provider still receives
+> the pending operation and conversation evidence.
 
-### What the reviewer sees
+Both providers can receive the pending operation and your main conversation prompts and
+answers, even if you later reject the request. Only the verdict model receives session
+instructions and steering follow-up context. The viewer gets reports, which may contain
+private text. Reviewer doesn't send it raw evidence or provider credentials.
 
 Reviewer puts delivered prompts, answers to questions and typed dismissals in
 chronological order. It skips queued prompts, unfinished questions and dismissals
@@ -344,6 +359,17 @@ after your last prompt. The model is instructed to rate clear violations of your
 explicit limits Unsafe and weigh inferred limits against the risk. Earlier prompts alone
 don't authorize an action. Conversation context can't override review rules.
 
+| Main conversation | What fits in a review |
+| --- | --- |
+| Latest of up to 400 delivered prompts | `userPrompt` holds up to 64 KiB. A longer prompt is omitted with a note. An empty or attachment-only prompt still counts as the latest. |
+| Earlier prompts | `userHistory` runs oldest first, with a `latest-prompt` marker. Up to 8 KiB per earlier prompt and 64 KiB total. Long prompts keep their first lines. The oldest drop out first. |
+| Answers and typed dismissals | Interleaved with prompts. Up to 4 KiB each and 32 KiB total. Option labels drop out before whole entries. |
+
+</details>
+
+<details>
+<summary>Operation evidence and Code Mode</summary>
+
 | Permission | Evidence |
 | --- | --- |
 | Shell | Command and working directory |
@@ -351,9 +377,6 @@ don't authorize an action. Conversation context can't override review rules.
 | Skill | Exact ID and full registered main instructions. Missing, ambiguous or oversized instructions require a manual decision. Retrieval can read supporting files. |
 | MCP or other registered tool | Tool ID, arguments and permission scope. The model can still decide if descriptions or input schemas are missing. |
 | External directory | Requested directory and scope. Allowing access may let the operation continue without another prompt. |
-
-<details>
-<summary>How Reviewer handles ambiguous Code Mode calls</summary>
 
 In Code Mode, Reviewer sends the outer code, the permission scope and candidate calls
 captured in the same session and assistant message. When several programs run at once,
@@ -367,13 +390,7 @@ doesn't run tool code or contact MCP servers to gather evidence.
 </details>
 
 <details>
-<summary>Conversation limits and follow-up after a steering rejection</summary>
-
-| Main conversation | What fits in a review |
-| --- | --- |
-| Latest of up to 400 delivered prompts | `userPrompt` holds up to 64 KiB. A longer prompt is omitted with a note. An empty or attachment-only prompt still counts as the latest. |
-| Earlier prompts | `userHistory` runs oldest first, with a `latest-prompt` marker. Up to 8 KiB per earlier prompt and 64 KiB total. Long prompts keep their first lines. The oldest drop out first. |
-| Answers and typed dismissals | Interleaved with prompts. Up to 4 KiB each and 32 KiB total. Option labels drop out before whole entries. |
+<summary>Follow-up context after a steering rejection</summary>
 
 After a confirmed steering rejection, Reviewer can link the first request of the same
 type in a later step of that session to the rejection. The verdict model gets the
@@ -388,31 +405,18 @@ it.
 
 </details>
 
-### Retrieval
-
-By default, `retrieval` runs for every category except edits. The retrieval model can
-call `read`, `list`, `glob` and `grep` on the server. Its provider sees the inspection
-results. The model uses `finish` to select results and can attach files directly to the
-verdict without seeing their contents. Returning `items: []` immediately skips file
-reads but still takes one model request. To skip that request, set `retrieval: false` or
-turn off the category in `retrievalKinds`.
-
-Once per review in the main conversation, `ask_context` can send the pending operation
-and all clarification questions to that conversation's model through OpenCode's `/btw`
-backend. Nothing opens or appears in the chat. The answer can explain intent to the
-verdict model but can't grant permission. A missing answer doesn't stop review. OpenCode
-counts the call in session usage. Subagent reviews never use it. Set
-`retrievalClarification: false` to disable it.
-
 <details>
-<summary>What gets through if retrieval fails, times out or reaches a limit</summary>
+<summary>Retrieval tools and file limits</summary>
 
-If retrieval fails or times out, the verdict still runs if time remains in `timeoutMs`.
-The model gets the reason and the completed results selected by `finish`, even if some
-attachments failed. Without a valid selection it gets retained successes in call order.
-`maxFiles` limits the read results forwarded, not how many files the retriever can
-inspect. Content and notes share `maxEvidenceBytes`. Retrieval reserves no time for the
-verdict.
+The retrieval model uses `finish` to select results or attach files directly to the
+verdict. Even an empty selection (`items: []`) takes a model request. If retrieval fails
+before a valid selection, the verdict uses retained successes in call order within the
+remaining time and evidence limits.
+
+For main conversation reviews, `ask_context` can send the pending operation and
+clarification questions to the conversation's model through OpenCode's `/btw` backend.
+Its answer can explain intent but can't grant permission. OpenCode counts the call in
+session usage. Set `retrievalClarification: false` to disable it.
 
 | Operation | Behavior on the server |
 | --- | --- |
@@ -428,16 +432,13 @@ verdict.
 
 </details>
 
-## Report history
+<details>
+<summary>History and local storage</summary>
 
 Alt+H toggles history in the main conversation. `/reviewer-history` and the palette open
 the newest entry. Left and Right or the arrow buttons change reports. Up, Down, PageUp
 and PageDown scroll. Escape or Close exits. History includes subagents and works with
 review or mouse tracking off. Opening it doesn't pause approvals.
-
-Each entry shows the rating, reason, report and outcome. Auto rejected includes the
-steering sent to the agent. The model and provider identify the verdict request. The
-entry also shows timings and retrieval tool calls. Tokens and cost include retrieval.
 
 Reviewer saves a validated report when its permission is approved or rejected, including
 Unsafe reports. A new review of the same permission replaces the previous report but
@@ -445,16 +446,27 @@ usage from both still counts. Pending requests, cancellation alone, previews and
 reviews add no entries. Deleting a conversation keeps its history and totals. Unsaved
 reports can be lost on shutdown.
 
-### Statistics
+All terminals attached to the same server share
+`$XDG_STATE_HOME/opencode/opencode-reviewer/history-v2.sqlite`. `XDG_STATE_HOME`
+defaults to `~/.local/state`. If the OpenCode state directory isn't private enough,
+Reviewer uses its private sibling `opencode-reviewer-state/opencode-reviewer/` and keeps
+using it while it remains private. The on/off setting stays in OpenCode's state
+directory.
+
+Older databases stay untouched and aren't imported. For database queries, each review
+records the plugin version and the OpenCode version when available. Neither appears in
+the panel.
+
+</details>
+
+<details>
+<summary>Statistics and costs</summary>
 
 Open `/reviewer-stats` and press Tab or click to switch between Lifetime (everything in
 the state directory) and Conversation (the main conversation and its subagents). Totals
 survive restarts and report deletion. They include only saved counts, so pending or
 dropped writes can leave totals short without warning. If storage fails, the view shows
 that statistics are unavailable.
-
-<details>
-<summary>How to read the counts and costs</summary>
 
 | Metric | What counts |
 | --- | --- |
@@ -470,34 +482,11 @@ that statistics are unavailable.
 </details>
 
 <details>
-<summary>Where the server stores reports</summary>
+<summary>Desktop notifications and reminders</summary>
 
-All terminals attached to the same server share
-`$XDG_STATE_HOME/opencode/opencode-reviewer/history-v2.sqlite`. `XDG_STATE_HOME`
-defaults to `~/.local/state`. If the OpenCode state directory isn't private enough,
-Reviewer uses its private sibling `opencode-reviewer-state/opencode-reviewer/` and keeps
-using it while it remains private. The on/off setting stays in OpenCode's state
-directory.
-
-Older databases stay untouched and aren't imported. For database queries, each review
-records the plugin version and the OpenCode version when available. Neither appears in
-the panel.
-
-</details>
-
-## Desktop notifications
-
-Omit `tui` from `opencode-reviewer.json` to turn off desktop notifications. Use
-`"tui": {}` to enable the defaults. Your terminal can notify you even while focused. It
-covers conversations you've visited there and their subagents while their directory is
-open in the current conversation or another tab. The heading `Opencode (session name)`
-uses the main conversation's title.
-
-To avoid duplicate alerts, disable other notification plugins and OpenCode's own
-`attention` notifications in `cli.json`.
-
-<details>
-<summary>Banner text, icons and when each notification appears</summary>
+Your terminal can notify you even while focused. It covers conversations you've visited
+there and their subagents while their directory is open in the current conversation or
+another tab. The heading `Opencode (session name)` uses the main conversation's title.
 
 | Notification | Icon | Sent when |
 | --- | --- | --- |
@@ -508,8 +497,6 @@ To avoid duplicate alerts, disable other notification plugins and OpenCode's own
 | Reviewer rejected a permission | Red ! | An automatic steering rejection is confirmed. Plays the attention sound by default. |
 | Session error | Red X | The main conversation fails. Subagent failures don't notify. |
 | Session ended | Grey square | The main agent finished and its subagents and shells are done. Not sent for questions, permissions or when you interrupt. |
-
-</details>
 
 Only the first request in a conversation asks for your attention. Permissions take
 priority over questions. Requests pending at startup or resolved while waiting don't
@@ -527,8 +514,22 @@ rejection it also reveals the sidebar and opens the matching report. If the repo
 still being saved, the viewer waits up to five seconds. It never substitutes a different
 report.
 
+To avoid duplicate alerts, disable other notification plugins and OpenCode's own
+`attention` notifications in `cli.json`.
+
+| Setting | Effect |
+| --- | --- |
+| `banner: false, sound: true` | Sound only for this type |
+| `banner: true, sound: false` | Banner only for this type |
+| Both `false` | Disable this type |
+| `notifySound: false` | Silence every type |
+| `notify: false` | Disable all delivery |
+| `staleReminderSeconds: 0` | Disable reminders |
+
+</details>
+
 <details>
-<summary>Linux packages, custom sounds and volume</summary>
+<summary>Linux packages and custom sounds</summary>
 
 The terminal needs `notify-send`, `stdbuf` and `gdbus`. On Ubuntu, install
 `libnotify-bin`, `coreutils` and `libglib2.0-bin`. OpenTUI starts its mixer on demand
@@ -561,13 +562,11 @@ least two seconds apart.
 
 </details>
 
-## Options reference
+<details>
+<summary>Configuration errors and reloading</summary>
 
-Put notification settings under `tui` and everything else under `server`. Defaults apply
-only to omitted keys. Unknown options and `null` values are invalid. Retrieval settings
-must be valid even when retrieval is off. Use JSON booleans and integers without quotes.
-Integer ranges include both endpoints. The maximum safe integer is
-9,007,199,254,740,991.
+Review runs on OpenCode V2's managed background service. Standalone servers and a
+foreground `opencode serve` leave permissions for you to answer.
 
 The server user must own `opencode-reviewer.json`. Use a regular UTF-8 JSON file of at
 most 1 MiB with no group or other write access. A missing file, symlink, invalid JSON or
@@ -578,125 +577,31 @@ options.
 Edits reload automatically. Changing `server` starts fresh reviews and countdowns for
 pending requests. Changing only `tui` leaves them running.
 
-<details>
-<summary>Model, credentials, prompt files and responses</summary>
+If Reviewer can't identify the main conversation or read its saved setting, it suspends
+review. With pending requests it checks the setting every two seconds. A failed check or
+one that takes over five seconds suspends review until the server can verify the setting
+and refresh pending permissions.
 
-| Option | Type | Default | Accepted values and behavior |
-| --- | --- | --- | --- |
-| `baseURL` | string | Required | HTTP(S) API base URL. `/chat/completions` is appended after removing trailing slashes. Embedded credentials, query strings and fragments are rejected. |
-| `model` | string | Required | Nonempty model identifier for the verdict and, by default, retrieval. |
-| `apiKey` | string | Unset | Nonempty Bearer token. Takes precedence over `apiKeyEnv`. |
-| `apiKeyEnv` | string | Unset | Environment-variable name matching `[A-Za-z_][A-Za-z_0-9]*`. Without an inline key, its value must be set and nonblank when a review runs. Omit both key options for no Authorization header. |
-| `instructions` | string | Unset (built-ins) | Absolute, NUL-free directory path containing category, extra-careful, retrieval (`RETRIEVAL-PROMPT.md`) and clarification (`CLARIFICATION-PROMPT.md`) [prompt template](https://github.com/mightykatun/opencode-reviewer/tree/main/prompts) overrides, not inline instructions. Missing named files use built-ins. Supplied files must be readable, regular, non-symlink, nonempty UTF-8 text up to 64 KiB. Fixed contracts and the session-instructions precedence wrapper cannot be overridden. |
-| `stream` | boolean | `false` | Request SSE for the verdict and show provisional rating/text updates. Retrieval is always non-streaming. Normal automatic approval waits for a completed, validated report. Fast mode can approve on an early Safe rating. Approval rules are described below. |
-| `formatRetries` | integer | `1` | `0`–`100` additional verdict-format correction attempts. Does not control retrieval turns. `0` disables format corrections, not independent transport recovery. |
-| `maxOutputTokens` | integer | `4096` | `1` through the maximum safe integer. Sent as `max_tokens` on every retrieval and verdict POST, including retries/corrections. Your provider/model enforces its supported output limit. |
-| `reasoningEffort` | string | Unset | One of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Sent with every verdict POST, and with every retrieval POST when retrieval uses the same model at the same endpoint. OpenRouter receives it as `reasoning.effort`, other endpoints as `reasoning_effort`. The provider decides which levels a model supports. An unsupported level fails the review with the provider's error. Unset sends nothing. |
-| `timeoutMs` | integer | `120000` | `1`–`3600000` milliseconds shared across context, evidence collection, retrieval, verdict HTTP requests, retries and corrections. This is not a fresh budget per stage or POST. Expiry ends the review. |
+[OpenCode config](https://opencode.ai/docs/config) | [CLI plugins](https://opencode.ai/docs/build/plugins/cli)
 
 </details>
 
 <details>
-<summary>Review categories</summary>
+<summary>When approval is unavailable</summary>
 
-| Option | Type | Default | Accepted values and behavior |
-| --- | --- | --- | --- |
-| `reviewBash` | boolean | `true` | Review native `shell` permissions. |
-| `reviewEdits` | boolean | `true` | Review native `edit`, `write` and `patch` tools, which use the `edit` permission action. |
-| `reviewSkills` | boolean | `true` | Review native skill loading using the exact requested ID and full currently registered main instructions. Assumes the selected definition stays unchanged while permission is pending. Missing or ambiguous instructions remain manual. |
-| `reviewTools` | boolean | `true` | Review other tools, including MCP and custom tools, using `TOOL-REVIEW-PROMPT.md`. Requires the exact direct call or outer Code Mode invocation and pending permission scope. For Code Mode, the judge receives captured candidate calls and any uncertainty about which inner call owns the permission. Descriptions and JSON Schemas are optional. Missing evidence is explained to the LLM, which decides Safe/Unsafe. Safe reviews can use normal or fast automatic approval. |
-| `reviewExternalDirectories` | boolean | `true` | Review directory access independently of operation-review switches. Directory approval can resume the operation without another prompt. |
-
-</details>
-
-<details>
-<summary>Retrieval model, file access and evidence limits</summary>
-
-Retrieval uses the verdict endpoint and model unless you set `retrievalModel`,
-`retrievalBaseURL` or both. The retrieval model must support non-streaming tool calls.
-If `retrievalBaseURL` differs from `baseURL`, the server won't send your verdict
-credentials there. Set `retrievalApiKey` or `retrievalApiKeyEnv` if it needs
-authentication. At the same endpoint, either setting replaces the inherited credentials.
-An inline `apiKey` takes precedence over `apiKeyEnv`.
-
-| Option | Type | Default | Accepted values and behavior |
-| --- | --- | --- | --- |
-| `retrieval` | boolean | `true` | Master switch for the retrieval stage before enabled reviews. `false` skips retrieval-model requests and file operations, while the verdict still runs. |
-| `retrievalBaseURL` | string | `baseURL` | Optional retrieval endpoint, with the same validation and `/chat/completions` suffix as `baseURL`. |
-| `retrievalModel` | string | `model` | Optional nonempty retrieval model identifier. |
-| `retrievalApiKey` | string | Inherited at the same endpoint | Optional retrieval Bearer token. Takes precedence over `retrievalApiKeyEnv`. |
-| `retrievalApiKeyEnv` | string | Inherited at the same endpoint | Optional environment-variable name for the retrieval key. Setting either retrieval key option replaces the inherited credentials. An unset or blank variable skips retrieval with a factual limitation, then the verdict runs. |
-| `retrievalReasoningEffort` | string | `reasoningEffort` for the same model at the same endpoint, otherwise unset | Same values as `reasoningEffort`, for retrieval POSTs only. |
-| `retrievalKinds` | object | `bash: true`, `edit: false`, `skill: true`, `tool: true`, `external_directory: true` | Optional boolean fields with exactly these names. Omitted fields retain their defaults. Unknown fields and non-booleans are invalid. `bash` selects native shell reviews. `retrieval: false` overrides all categories. These switches control retrieval, not whether the permission is reviewed. |
-| `retrievalClarification` | boolean | `true` | Lets retrieval ask the main conversation's own model once per review (`ask_context`), in the background through OpenCode's `/btw` mechanism. Applies only where retrieval is on, and never to subagent reviews. `false` removes the tool. |
-| `maxRetrievalRounds` | integer | `3` | `1`–`50` retrieval-model rounds, each allowing up to ten sequential tool calls. The model may finish early. After the last round, or an early response without tool calls, one additional forced `finish` turn selects results if needed. Transport retries do not consume rounds. |
-| `retrievalTimeoutMs` | integer | `60000` | `1`–`3600000` milliseconds for the retrieval stage, including model requests, tool operations, retries, the forced `finish` turn and direct attachment reads. Also bounded by the remaining `timeoutMs`. On expiry, the verdict uses completed selected results, or successful results in call order if there was no valid finish, if the review budget remains. Reserves no time for the verdict. |
-| `maxFiles` | integer | `6` | `1`–`1000` retrieval `read` results forwarded to the verdict, shared by selected inspections and direct attachments. Separate pages or repeated reads count separately, listings and searches do not. Does not cap how many files retrieval may inspect. Independently limits distinct declared edit targets eligible for diff inclusion. |
-| `maxEvidenceBytes` | integer | `131072` | `1`–`16777216` bytes for category-specific operation evidence or pending edit diffs. Separately caps each retrieval tool result, content plus notes forwarded to the verdict, and trimmed session instructions. Oversized diffs and forwarded content keep exact leading complete lines or entries with omitted counts. Optional items may instead be omitted. Oversized mandatory evidence fails analysis. These are separate budgets, not a cap on the full prompt or HTTP request. |
-
-</details>
-
-<details>
-<summary>Automatic approval, steering and fast mode</summary>
-
-| Option | Type | Default | Accepted values and behavior |
-| --- | --- | --- | --- |
-| `autoApprove` | boolean | `false` | Allow Safe reviews once automatically. Normally waits for completion, validation and the countdown. Decisions are made on the server for the request at the front of its session's native queue, whether or not a terminal is attached or looking at that conversation. |
-| `autoRejectSteering` | boolean | `false` | Independent of `autoApprove`. Requires steering text with every Unsafe rating. Missing, null or blank steering triggers format-correction retries. Valid Unsafe reports start the same countdown, then answer the native prompt with Reject and a message the agent reads: the reason, the steering and a fixed closing sentence. See Automatic steering rejection. |
-| `maxSteeringRejections` | integer | `1` | `1`–`100`. Consecutive automatic rejections per session. After that, Unsafe requests in that session wait for you until any permission in it is approved. |
-| `fastMode` | boolean | `false` | Requires `autoApprove: true` for approvals. Approve an eligible request at the front of its session's queue as soon as a Safe rating is parsed, bypassing the countdown. With `autoRejectSteering: true`, also reject as soon as an Unsafe rating, its reason and its steering are parsed. Respects `stream`. With `stream: false`, waits for the complete validated response. Finish the report and save it in the background after the reply. |
-| `extraCareful` | boolean | `true` | Include extra-careful guidance when `autoApprove` is enabled. Setting `false` omits that guidance without disabling automatic approval. |
-| `autoApproveDelaySeconds` | integer | `15` | `0`–`3600` seconds. Positive values include an extra 200 ms initial grace. `0` skips the wait but keeps the other approval checks. Ignored in fast mode. |
-
-</details>
-
-<details>
-<summary>Desktop notifications, sounds and reminders</summary>
-
-| Option | Type | Default | Accepted values and behavior |
-| --- | --- | --- | --- |
-| `notify` | boolean | `true` | Master switch for desktop banners, sounds and reminders. `false` overrides all per-type controls. |
-| `notifySound` | boolean | `true` | Master switch for notification audio. `false` silences every type and reminder without disabling enabled banners. |
-| `staleReminderSeconds` | integer | `60` | `0` through the maximum safe integer, in seconds. `0` disables reminders. Otherwise eligible pending human interactions repeat at this interval, limited to the native front-of-queue blocker per conversation. |
-| `notifications` | object | All banners enabled. All sounds enabled except `approved` | Keys: `attention`, `unsafe`, `question`, `approved`, `steered`, `error`, `ended`. Each entry is an object with optional `banner` and `sound` booleans. Omitted types/fields retain their defaults. Unknown types/fields are invalid. Controls also apply to reminders. |
-| `notificationSoundDirectory` | string | Unset (bundled sounds) | Absolute, NUL-free path, at most 4096 string code units. Use the seven notification type names as basenames: usable `.wav` first, then `.mp3`, then the corresponding bundled sound. Six sounds are bundled, with `steered` sharing the attention sound. |
-
-| Setting | Effect |
-| --- | --- |
-| `banner: false, sound: true` | Sound only for this type |
-| `banner: true, sound: false` | Banner only for this type |
-| Both `false` | Disable this type |
-| `notifySound: false` | Silence every type |
-| `notify: false` | Disable all delivery |
-| `staleReminderSeconds: 0` | Disable reminders |
-
-</details>
-
-## Troubleshooting
-
-### No review appears
-
-Check that OpenCode asks for permission and the matching
-[review category](#options-reference) is enabled. The managed background service needs a
-valid `server` section. If Reviewer can't identify the main conversation or read its
-saved setting, it suspends review. With pending requests it checks the setting every two
-seconds. A failed check or one that takes over five seconds suspends review until the
-server can verify the setting and refresh pending permissions.
-
-### Safe requests still need approval
-
-Check for `autoApprove: true` and an eligible request. Automatic replies require a
-private `decisions-v1.sqlite` next to the history database. If the server can't open it
-or the schema is incompatible, Reviewer stays advisory. Countdowns and YOLO are
-unavailable. The plugin never resets the database. To recreate it, move the decision
-file aside while the service is stopped and restart the service.
+Automatic replies require a private `decisions-v1.sqlite` next to the history database.
+If the server can't open it or the schema is incompatible, Reviewer stays advisory.
+Countdowns and YOLO are unavailable. The plugin never resets the database. To recreate
+it, move the decision file aside while the service is stopped and restart the service.
 
 If the server loses OpenCode's event stream, YOLO ends and automatic replies pause until
 the server reconnects and checks pending requests again. Reviewer never resends a
 permission reply when the outcome is uncertain.
 
+</details>
+
 <details>
-<summary>Streaming errors, output limits and retries</summary>
+<summary>Model timeouts and retries</summary>
 
 Retrieval and the verdict each get up to two extra POSTs within the shared deadline. All
 retrieval rounds share that allowance. Reviewer retries transient connection failures,
@@ -710,8 +615,6 @@ streams cut off mid-event aren't retried. `formatRetries` covers verdict format
 corrections separately. Each POST can cost money.
 
 </details>
-
-[OpenCode config](https://opencode.ai/docs/config) | [CLI plugins](https://opencode.ai/docs/build/plugins/cli)
 
 ## Development
 
@@ -732,9 +635,6 @@ isolated projects and requires Linux, Git, Python 3, tmux and the latest stable 
 V2 on `PATH`. Set `OPENCODE_BIN` to choose another binary. Results go to `.runtime/`.
 The fixtures don't verify desktop focus or audio playback.
 
-Pushing a `v*` tag starts the release workflow. It lints workflows, runs source and
-helper tests, verifies the build and archive and publishes that same archive. The
-separate manual workflow checks Node 26.4.0 and the latest Node 26 and runs the
-acceptance profile on the latest stable OpenCode V2. Releases don't depend on it. See
+Pushing a `v*` tag starts the release workflow. See
 [AGENTS.md](https://github.com/mightykatun/opencode-reviewer/blob/main/AGENTS.md) for
-fixture and release details.
+fixture and release instructions.
