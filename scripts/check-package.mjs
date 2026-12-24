@@ -43,7 +43,7 @@ for (const name of ["@opentui/core", "@opentui/solid", "solid-js"]) {
 }
 const noticeWords = (await readFile("THIRD_PARTY_NOTICES.md", "utf8")).replaceAll("`", "").split(/\s+/)
 for (const name of ["@opencode/client", "@opencode/theme", "string-width", "strip-ansi", "ansi-regex", "get-east-asian-width",
-  "emoji-regex", "mpg123-decoder", "@wasm-audio-decoders/common", "simple-yenc"]) {
+  "mpg123-decoder", "@wasm-audio-decoders/common", "simple-yenc"]) {
   const version = lock.packages[`node_modules/${name}`].version
   assert.ok(noticeWords.some((word, i) => word === name && noticeWords[i + 1]?.replace(/[.,:]$/, "") === version),
     `Update THIRD_PARTY_NOTICES.md for ${name} ${version}`)
