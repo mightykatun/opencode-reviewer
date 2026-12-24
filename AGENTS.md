@@ -2,6 +2,10 @@
 
 `opencode-reviewer` is an OpenCode V2 plugin for Linux. It reviews pending permission requests with a separate LLM. It can answer them with native Allow once. It keeps report history, statistics and desktop notifications.
 
+## Maintenance
+
+When the user says **“do maintenance”**, follow [MAINTENANCE.md](MAINTENANCE.md) for a full repository audit and one written implementation plan. Prioritize code that [public OpenCode APIs](https://opencode.ai/docs/build/plugins) in the [latest stable V2 release](https://github.com/anomalyco/opencode/releases) can safely replace. Discover the current architecture, supported dependencies and checks from the checkout. Save the plan in the planning directory, report its path and stop. Leave the checkout unchanged. Implementation requires a separate request.
+
 ## Setup and checks
 
 Use Node.js >=26.4.0 with npm. `.nvmrc` selects Node 26. Development and the published package share this minimum. CI checks both 26.4.0 and the latest Node 26. Run commands from the repository root:
