@@ -6,8 +6,10 @@ Includes streaming explanations, reading relevant files/scripts, report history 
 permission auto-approval, auto model steering, and Linux desktop status notifications (Gnome) with distinct sounds.
 
 ### Commands:
-  - Review/outcome history panel: **Alt+h**
-  - Per session reviewer instructions: **Alt+i**
+  - Toggle Reviewer for the conversation: **Alt+R**
+  - Toggle YOLO while Reviewer is on: **Alt+Y**
+  - Review/outcome history panel: **Alt+H**
+  - Per session reviewer instructions: **Alt+I**
 
 This plugin is meant to enable you to run sessions with less frequent input in a safer way. Also giving the reviewer context of specific files the agent might want to run/see/... The review prompts are freely configurable, so you can determine the reviewers behavior very accurately.
 
@@ -403,11 +405,10 @@ steering rejection, below.
   as the request is eligible again. A change to the `server` section of the
   policy file starts a fresh review and countdown.
 - Highlighting Allow always or Reject in the native prompt doesn't pause the
-  countdown. Use Cancel, answer the prompt yourself or run `/reviewer-disable`.
+  countdown. Use Cancel, answer the prompt yourself or turn Reviewer off with Alt+R.
 - The panel never takes the keyboard. Enter, the arrows and Escape go to the
-  native prompt while a review runs, also after you click on the panel. Only the
-  open history view and the instructions dialog bind keys.
-- Cancel, `/reviewer-disable` and native rejection or interruption stop
+  native prompt while a review runs, also after you click on the panel.
+- Cancel, turning Reviewer off and native rejection or interruption stop
   automation for that request. Returning or re-enabling review doesn't restart it.
 - If the plugin can't confirm that an approval went through, it never resends it.
 - Automatic replies need the server's private decision record,
@@ -480,33 +481,33 @@ it normally appears red, but text matching native denial phrases such as
 
 | Command | Palette entry | Effect |
 | --- | --- | --- |
-| `/reviewer-disable` | Reviewer: Disable for conversation | Turns ordinary review off for the main conversation and all its subagents. Stops unapproved reviews and countdowns. |
-| `/reviewer-enable` | Reviewer: Enable for conversation | Turns review back on. |
-| `/reviewer-yolo` | Reviewer: Enable YOLO for conversation | Allows eligible pending and new permissions once without review until the conversation finishes. |
-| `/reviewer-yoloff` | Reviewer: Disable YOLO for conversation | Ends YOLO immediately and restores the saved reviewer setting. |
+| `/reviewer` or Alt+R | Reviewer: Toggle for conversation | Turns review on or off for the main conversation and all its subagents. Turning it off also ends YOLO and stops pending reviews and countdowns. |
+| `/reviewer-yolo` or Alt+Y | Reviewer: Toggle YOLO mode | Switches between ordinary review and temporary YOLO. Has no effect while Reviewer is off. |
 | `/reviewer-history` or Alt+H | Reviewer: Report history | Opens saved reports. |
 | `/reviewer-stats` | Reviewer: Statistics | Opens usage totals. |
 | `/reviewer-instructions` or Alt+I | Reviewer: Session instructions | Edits review rules for the conversation. |
 
-The enable and disable setting is saved and survives resume. Other terminals of
-this user pick up a change within a few seconds. Both commands work from a
-subagent and apply to the whole conversation. They also work when the
+Both toggles apply to the whole conversation, even from a subagent. The
+shortcuts work during permission prompts and take effect without confirmation.
+Reviewer remembers its on/off setting when you resume. Other terminals pick up
+the change within a few seconds. You can still change this setting when the
 review configuration is invalid.
 
-The main conversation's prompt footer shows **◈ Reviewer on** in green,
-**◈ Reviewer off** in orange, **◈ Reviewer YOLO** in red or **◈ Reviewer unavailable**
+The main conversation's prompt footer shows **■ Reviewer on** in green,
+**■ Reviewer off** in orange, **■ Reviewer YOLO** in red or **■ Reviewer unavailable**
 in muted text. Colors follow your OpenCode theme. On includes advisory review.
-The label stays hidden on Home, in empty sessions and on subagent routes.
+The label appears before the first message. It stays hidden on Home and on subagent routes.
 
 ### YOLO mode
 
-**YOLO can immediately approve destructive operations.** Run `/reviewer-yolo`
+**YOLO can immediately approve destructive operations.** With Reviewer on,
+press Alt+Y or run `/reviewer-yolo`
 from the main conversation or a subagent to let the server answer **Allow once**
 for the whole conversation, including subagents in other worktrees. This takes
 over pending requests, even ones with an Unsafe report or a running countdown.
 It skips the reviewer, retrieval, session instructions, steering and countdowns.
-It works with `autoApprove` off, disabled review categories and a disabled
-conversation. A valid server policy and a working decision ledger are required.
+It works with `autoApprove` off and with disabled review categories.
+A valid server policy and a working decision ledger are required.
 
 OpenCode's required decisions, canceled requests and permissions the server
 cannot verify stay manual. They still block later requests in the same session.
@@ -520,9 +521,9 @@ interruption also turns it off. YOLO clears on service restart, plugin reload,
 invalid server policy or loss of the server's event stream, hosting verification
 or decision ledger.
 
-Use `/reviewer-yoloff` to stop YOLO. Unsent requests return to ordinary handling.
-Replies already sent cannot be undone. `/reviewer-enable` and `/reviewer-disable`
-change the preference that resumes afterward. Both leave YOLO running.
+Press Alt+Y again to return to ordinary review, including for unsent requests.
+Press Alt+R to turn both off. Turning Reviewer back on always starts in ordinary
+mode. Replies already sent cannot be undone.
 
 YOLO approvals produce no approval notifications or Alt+H entries. Taking over
 a pending permission discards its unsaved report. Prior model usage and completed
