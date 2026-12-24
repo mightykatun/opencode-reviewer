@@ -286,3 +286,25 @@ Observer, accounting and persistence failures never change review or approval. D
 - `ci.yml` is manual. It runs checks on Node 26.4.0 and the latest Node 26, and the `v2-acceptance` profile on the latest V2. Release validation and publication use Node 26. CI's result never gates or vetoes publication.
 - After workflow edits, run `bash scripts/lint-workflows.sh`, which downloads actionlint. Its only ignore covers actionlint's missing support for `queue: max`, which helper tests check separately. Keep actions pinned to verified commit SHAs.
 - Offline tests replace signing, crypto and network boundaries. They never request OIDC tokens or write transparency logs. After a build, run `node --test test/release-artifact-smoke.test.mjs`. With the npm version that `test/npm-cli-smoke.test.mjs` requires, run that test too. Neither publishes.
+
+### GitHub release notes
+
+Compare the release tag with the previous release. Write one short bullet per user-facing change. Mark breaking changes with `**Breaking:**` and give the replacement. Skip internal work and omit empty sections.
+
+After publication, edit the GitHub release description and verify it. Keep the generated changelog link. For past releases, use the tags for that release and edit only the description.
+
+```markdown
+## Added
+
+- New feature or shortcut.
+
+## Changed
+
+- Change to existing behavior.
+
+## Fixed
+
+- Problem users no longer encounter.
+
+**Full Changelog**: https://github.com/mightykatun/opencode-reviewer/compare/PREVIOUS_TAG...RELEASE_TAG
+```
