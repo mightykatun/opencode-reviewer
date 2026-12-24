@@ -159,7 +159,7 @@ export const uiText = {
     instructions: "Reviewer: Session instructions",
   },
   sessionMode: {
-    status: { on: "■ Reviewer on", off: "■ Reviewer off", yolo: "■ Reviewer YOLO", unavailable: "■ Reviewer unavailable" },
+    status: { on: "■ reviewer on", off: "■ reviewer off", yolo: "■ reviewer yolo", unavailable: "■ reviewer unavailable" },
     yolo: (enabled: boolean) => enabled ? "YOLO enabled for this conversation." : "YOLO disabled for this conversation.",
     yoloFailed: "YOLO mode could not be changed.",
     saved: (enabled: boolean) => enabled

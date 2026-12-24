@@ -421,8 +421,8 @@ try {
   await verifiedSnapshot(service, project, phase === "invalid" ? { enabled: false, reason: "invalid-policy" } : { enabled: true })
 
   if (scenario === "yolo") {
-    assert.doesNotMatch(capture(), /■ Reviewer/)
-    const status = mode => `■ Reviewer ${mode}`
+    assert.doesNotMatch(capture(), /■ reviewer/i)
+    const status = mode => `■ reviewer ${mode}`
     sessionID = (await command({ type: "empty" })).id
     await until("new empty session", record => record.route?.sessionID === sessionID && capture().includes("V2 notification fixture"))
     await until("reviewer status before first message", () => capture().includes(status("on")))
@@ -441,7 +441,7 @@ try {
       runtime.tmux("send-keys", "-t", "v2-notifications", "Enter")
       await until("slash toggle " + name, () => capture().includes(status(mode)))
     }
-    await slash("/reviewer-yolo", "Reviewer: Toggle YOLO mode", "YOLO")
+    await slash("/reviewer-yolo", "Reviewer: Toggle YOLO mode", "yolo")
     await slash("/reviewer", "Reviewer: Toggle for conversation", "off")
     alt("r")
     await until("ordinary review without YOLO", () => capture().includes(status("on")))
@@ -454,13 +454,13 @@ try {
       send: (...keys) => runtime.tmux("send-keys", "-t", "v2-notifications", ...keys),
       capture: () => runtime.tmux("capture-pane", "-p", "-e", "-t", "v2-notifications"),
     }, title, screen => screen.includes(status(mode)))
-    await palette("Reviewer: Toggle YOLO mode", "YOLO")
+    await palette("Reviewer: Toggle YOLO mode", "yolo")
     await saveCapture("reviewer-yolo")
-    assert.match(capture(), /interrupt +■ Reviewer YOLO +shift\+tab/)
+    assert.match(capture(), /interrupt +■ reviewer yolo +shift\+tab/)
     alt("y")
     await until("Alt+Y restores review", () => capture().includes(status("on")))
     alt("y")
-    await until("Alt+Y activates YOLO", () => capture().includes(status("YOLO")))
+    await until("Alt+Y activates YOLO", () => capture().includes(status("yolo")))
     alt("r")
     await until("Alt+R disables both", () => capture().includes(status("off")) && capture().includes("Reviewer disabled for this conversation."))
     await saveCapture("reviewer-off")
@@ -472,7 +472,7 @@ try {
     })
     await palette("Reviewer: Toggle for conversation", "on")
     alt("y")
-    await until("YOLO for new permissions", () => capture().includes(status("YOLO")))
+    await until("YOLO for new permissions", () => capture().includes(status("yolo")))
     expectedReplies = 2
     releaseTools("handoff", [shell("first"), shell("second")])
     await until("two YOLO decisions and successful root", record => recordReplies(record).length === 2

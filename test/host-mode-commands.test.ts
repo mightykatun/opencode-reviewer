@@ -9,11 +9,11 @@ test("root footer uses the activity square and rejects foreign or inconsistent m
   const f = viewerFixture()
   t.after(() => f.life.stop())
   const label = (result: unknown) => uiText.sessionMode.status[reviewerStatus("root", result)]
-  assert.equal(label({ root: "root", enabled: true }), "■ Reviewer on")
-  assert.equal(label({ root: "root", enabled: false }), "■ Reviewer off")
-  assert.equal(label({ root: "root", enabled: true, yolo: true }), "■ Reviewer YOLO")
+  assert.equal(label({ root: "root", enabled: true }), "■ reviewer on")
+  assert.equal(label({ root: "root", enabled: false }), "■ reviewer off")
+  assert.equal(label({ root: "root", enabled: true, yolo: true }), "■ reviewer yolo")
   for (const value of [{ root: "other", enabled: true, yolo: true }, { root: "root", enabled: false, yolo: true },
-    { root: "root", enabled: true, yolo: 1 }]) assert.equal(label(value), "■ Reviewer unavailable")
+    { root: "root", enabled: true, yolo: 1 }]) assert.equal(label(value), "■ reviewer unavailable")
   assert.equal(f.runtime.rootRoute(), "root")
   f.route({ type: "session", sessionID: "child" })
   assert.equal(f.runtime.rootRoute(), undefined)

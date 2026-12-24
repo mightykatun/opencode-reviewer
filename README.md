@@ -493,8 +493,8 @@ Reviewer remembers its on/off setting when you resume. Other terminals pick up
 the change within a few seconds. You can still change this setting when the
 review configuration is invalid.
 
-The main conversation's prompt footer shows **■ Reviewer on** in green,
-**■ Reviewer off** in orange, **■ Reviewer YOLO** in red or **■ Reviewer unavailable**
+The main conversation's prompt footer shows **■ reviewer on** in green,
+**■ reviewer off** in orange, **■ reviewer yolo** in red or **■ reviewer unavailable**
 in muted text. Colors follow your OpenCode theme. On includes advisory review.
 The label appears before the first message. It stays hidden on Home and on subagent routes.
 
