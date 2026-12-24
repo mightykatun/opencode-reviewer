@@ -520,7 +520,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     if (!this.nativeApproval || !this.sessionHead || !this.approvalReady || !this.active(entry) || entry.view.resolved || this.managed(entry)
       || entry.fastApproval || (!entry.yolo && this.options.autoApprove !== true && this.options.autoRejectSteering !== true)
       || (this.modes && (!entry.root || this.yolo?.token(entry.root) !== entry.yolo
-        || (entry.yolo ? this.modes.status?.(entry.root) === "unavailable" : !this.modes.enabled(entry.root))))) return "pending"
+        || !this.modes.enabled(entry.root)))) return "pending"
     try {
       // Mode-less controllers have no ancestry provider and treat sessions independently.
       const root = this.modes ? entry.root : entry.view.request.sessionID
@@ -855,7 +855,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           await this.modes.load(root, entry.abort.signal)
           if (!active()) return null
           const token = this.yolo?.token(root)
-          if (token && this.yolo) {
+          if (token && this.yolo && this.modes.enabled(root)) {
             entry.yolo = token
             if (error || this.manual.has(request.id) || this.manualOnly?.(request, "once")) return null
             const prepare = this.yolo.prepare

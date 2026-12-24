@@ -170,9 +170,9 @@ export class SessionModes implements SessionModeGate {
   }
   /** Re-read after any earlier poll. A move, failure or switch retires the
    * cached object permanently, including a disable followed by an enable. */
-  async prepare(root: string, parent: AbortSignal, override?: () => boolean): Promise<(() => boolean) | undefined> {
+  async prepare(root: string, parent: AbortSignal, additionalCheck?: () => boolean): Promise<(() => boolean) | undefined> {
     const before = this.values.get(root)
-    const authorized = () => override ? this.status(root) !== "unavailable" && override() : this.enabled(root)
+    const authorized = () => this.enabled(root) && (!additionalCheck || additionalCheck())
     if (!before || !authorized()) return
     const current = () => !parent.aborted && this.values.get(root) === before && authorized()
     try {
@@ -319,6 +319,23 @@ export class SessionModes implements SessionModeGate {
     }
     // Revoke every outstanding proof before any listener can observe the change.
     for (const peer of affected) peer.notify(root, peer.status(root) === "unavailable" ? "unavailable" : "mode")
+  }
+  /** Read and start the write in one turn after any other terminal's write. */
+  async toggle(root: string, signal: AbortSignal) {
+    for (;;) {
+      await this.load(root, signal)
+      signal.throwIfAborted()
+      const saving = this.store.directory ? directories.get(this.store.directory)?.writes.get(root) : this.writes.get(root)
+      if (saving) {
+        await saving
+        continue
+      }
+      const current = this.status(root)
+      if (current === "unavailable") throw Error("Session mode unavailable")
+      const enabled = current === "disabled"
+      await this.set(root, enabled)
+      return enabled
+    }
   }
   async set(root: string, enabled: boolean): Promise<void> {
     const key = this.store.key?.(root)

@@ -27,6 +27,7 @@ const object = (required: Record<string, object>, optional: Record<string, objec
 } as const)
 const choices = (...values: string[]) => ({ type: "string", enum: values } as const)
 const either = (...schemas: object[]) => ({ anyOf: schemas })
+const modeChange = either(flag, choices("toggle"))
 const nullable = (schema: object) => either({ type: "null" }, schema)
 const usage = either(object({ input: count, output: count }, { cost: amount }), object({ cost: amount }))
 const assessment = object({ safe: flag, reason: nonempty, desc: nonempty }, { steering: nonempty, usage, toolCalls: count })
@@ -106,12 +107,12 @@ export const reviewerRpc = Rpc.define({
     statistics: { input: { type: "object", properties: { sessionID: text }, additionalProperties: false }, output: statistics, errors },
     /** Read or set the review mode of the named session's root conversation. */
     mode: {
-      input: { type: "object", properties: { sessionID: text, set: { type: "boolean" } }, required: ["sessionID"], additionalProperties: false },
+      input: object({ sessionID: text }, { set: modeChange }),
       output: object({ root: text, enabled: flag }, { yolo: flag }), errors,
     },
     yolo: {
-      input: object({ sessionID: text, set: flag }),
-      output: object({ root: text, yolo: flag }), errors,
+      input: object({ sessionID: text, set: modeChange }),
+      output: object({ root: text, yolo: flag }, { ignored: flag }), errors,
     },
     /** Read or replace the reviewer instructions of the named session's root conversation.
      * `limit` is the effective byte limit. A larger `set` is rejected with `invalid` before any write. */

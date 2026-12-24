@@ -39,8 +39,11 @@ try {
   const session = await client.session.create({ title: "Headless review fixture", location })
   await fixture.verified(configured ? { enabled: true } : { enabled: false, reason: "no-policy" })
   if (yolo) {
-    await rpc().mode({ sessionID: session.id, set: false }, { location })
-    assert.deepEqual(await rpc().yolo({ sessionID: session.id, set: true }, { location }), { root: session.id, yolo: true })
+    const toggle = { sessionID: session.id, set: "toggle" }
+    assert.deepEqual(await rpc().mode(toggle, { location }), { root: session.id, enabled: false })
+    assert.deepEqual(await rpc().yolo(toggle, { location }), { root: session.id, yolo: false, ignored: true })
+    assert.deepEqual(await rpc().mode(toggle, { location }), { root: session.id, enabled: true })
+    assert.deepEqual(await rpc().yolo(toggle, { location }), { root: session.id, yolo: true })
     assert.equal((await rpc().mode({ sessionID: session.id }, { location })).yolo, true)
   }
   await client.session.prompt({ sessionID: session.id, text: prompt })
@@ -99,9 +102,9 @@ try {
     assert.equal(statistics.totals.activity.autoApproved, 0)
     assert.equal(statistics.totals.activity.reviews, 0)
     assert.equal((await rpc().history({ sessionID: session.id }, { location })).total, 0)
-    await until("idle expiration restores disabled preference", async () => {
+    await until("idle expiration restores ordinary review", async () => {
       const mode = await rpc().mode({ sessionID: session.id }, { location })
-      return !mode.enabled && !mode.yolo
+      return mode.enabled && !mode.yolo
     })
   } else if (configured) {
     assert.equal(statistics.conversation.totals.safe + statistics.conversation.totals.unsafe, 1)

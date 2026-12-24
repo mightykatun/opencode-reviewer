@@ -855,19 +855,19 @@ async function yoloFixture(t: Parameters<typeof runtimeFixture>[0], options = {}
   return { ...f, posts, ask, set, ledger }
 }
 
-test("YOLO takes over a countdown and ignores disabled categories and saved disable", async t => {
+test("YOLO takes over a countdown and ignores disabled categories until Reviewer is disabled", async t => {
   const f = await yoloFixture(t, { autoApprove: true, autoApproveDelaySeconds: 60 })
   f.ask("first")
   await until("countdown", () => f.runtime.snapshot().views[0]?.view.autoApproval?.status === "countdown")
   await f.set(true)
   await until("takeover", () => f.replies.length === 1)
-  await f.runtime.modes.set("ses_root", false)
   const engine = f.runtime.engine()
   await writeFile(f.policy, JSON.stringify({ server: { ...serverPolicy, autoApprove: false, reviewBash: false, reviewTools: false } }))
   await until("valid policy replacement", () => !!f.runtime.engine() && f.runtime.engine() !== engine)
   f.ask("second")
-  await until("disabled override", () => f.replies.length === 2)
-  await f.set(false)
+  await until("category override", () => f.replies.length === 2)
+  await f.runtime.modes.set("ses_root", false)
+  assert.deepEqual(await f.set(true), { root: "ses_root", yolo: false, ignored: true })
   f.ask("third")
   await until("normal policy", () => f.runtime.snapshot().views.some(row => row.view.request.id === "third" && row.view.status === "unrelated"))
   await f.runtime.modes.load("ses_root", f.life.signal)
@@ -875,6 +875,46 @@ test("YOLO takes over a countdown and ignores disabled categories and saved disa
   assert.deepEqual(f.replies.map(item => [item.requestID, item.decision]), [["first", "once"], ["second", "once"]])
   assert.equal(f.posts.length, 1)
   assert.deepEqual(f.runtime.snapshot().recent, [])
+})
+
+test("server toggles use the saved master switch, never restore YOLO and serialize concurrent terminals", async t => {
+  const f = await yoloFixture(t)
+  const rpc = f.handlers["opencode-reviewer"]
+  const sessionID = "ses_root"
+  const toggle = () => rpc.mode({ sessionID, set: "toggle" }, f.call)
+  const yolo = () => rpc.yolo({ sessionID, set: "toggle" }, f.call)
+  const on = { root: sessionID, enabled: true }, off = { root: sessionID, enabled: false }
+  assert.deepEqual(await toggle(), off)
+  assert.deepEqual(await yolo(), { root: sessionID, yolo: false, ignored: true })
+  assert.deepEqual(await rpc.mode({ sessionID }, f.call), off)
+  assert.deepEqual(await toggle(), on)
+  assert.deepEqual(await yolo(), { root: sessionID, yolo: true })
+  assert.deepEqual(await yolo(), { root: sessionID, yolo: false })
+  assert.deepEqual(await rpc.mode({ sessionID }, f.call), on)
+  await yolo()
+  assert.deepEqual(await toggle(), off)
+  assert.deepEqual(await toggle(), on)
+  assert.deepEqual(await rpc.mode({ sessionID }, f.call), on)
+  assert.deepEqual(await Promise.all([toggle(), toggle()]), [off, on])
+  assert.deepEqual(await rpc.mode({ sessionID }, f.call), on)
+  assert.deepEqual(f.posts, [])
+})
+
+test("a disable followed by re-enable invalidates an in-flight YOLO activation", async t => {
+  const f = await yoloFixture(t)
+  const rpc = f.handlers["opencode-reviewer"]
+  const sessionID = "ses_root"
+  const get = { read: f.client.session.get }
+  const held = holdRead(get)
+  f.client.session.get = get.read
+  const activation = f.set(true)
+  await held.started
+  try {
+    await rpc.mode({ sessionID, set: "toggle" }, f.call)
+    await rpc.mode({ sessionID, set: "toggle" }, f.call)
+  } finally { held.release() }
+  await assert.rejects(activation, /YOLO unavailable/)
+  assert.deepEqual(await rpc.mode({ sessionID }, f.call), { root: sessionID, enabled: true })
 })
 
 test("YOLO preserves required queue heads, suppresses all model calls and exits on root interruption", async t => {
@@ -935,8 +975,9 @@ test("a subagent control shares YOLO across locations, with no effect on unrelat
     policy: { server: { ...serverPolicy, baseURL: await safeJudge(t, posts), retrieval: false, autoApprove: false } } }, host)
   const rpc = parent.handlers["opencode-reviewer"]
   await rpc.mode({ sessionID, set: false }, parent.call)
-  assert.deepEqual(await rpc.yolo({ sessionID, set: true }, parent.call), { root: "ses_root", yolo: true })
+  assert.deepEqual(await rpc.yolo({ sessionID, set: true }, parent.call), { root: "ses_root", yolo: false, ignored: true })
   await rpc.mode({ sessionID, set: true }, parent.call)
+  assert.deepEqual(await rpc.yolo({ sessionID, set: "toggle" }, parent.call), { root: "ses_root", yolo: true })
   assert.deepEqual(await rpc.mode({ sessionID }, parent.call), { root: "ses_root", enabled: true, yolo: true })
   host.sessions.set("independent", { id: "independent", projectID: project.id, location: other })
   for (const id of [sessionID, "independent"]) {
@@ -949,8 +990,18 @@ test("a subagent control shares YOLO across locations, with no effect on unrelat
     && f.runtime.snapshot().views.some(row => row.root === "independent" && row.view.status === "complete"))
   assert.equal(posts.length, 1)
   assert.equal(f.replies[0].sessionID, sessionID)
-  await parent.set(false)
-  assert.deepEqual(await rpc.mode({ sessionID }, parent.call), { root: "ses_root", enabled: true })
+  const held = holdVerification(f)
+  const request = { ...shellRequest("held-child"), sessionID }
+  captureShell(f, request)
+  f.pending.push(request)
+  f.push({ type: "permission.asked", location: other, data: request })
+  await held.started
+  try {
+    assert.deepEqual(await rpc.mode({ sessionID, set: "toggle" }, parent.call), { root: "ses_root", enabled: false })
+  } finally { held.release() }
+  await f.runtime.engine()!.refresh.refresh()
+  assert.equal(f.replies.length, 1)
+  assert.deepEqual(await rpc.mode({ sessionID }, parent.call), { root: "ses_root", enabled: false })
 })
 
 test("a native subscription gap clears YOLO and cannot release a stale verified write", async t => {
