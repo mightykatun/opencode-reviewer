@@ -8,10 +8,17 @@ Includes streaming explanations, reading relevant files/scripts, report history 
 permission auto-approval, auto model steering, and Linux desktop status notifications (Gnome) with distinct sounds.
 
 ### Commands:
-  - Toggle Reviewer for the conversation: **Alt+R**
-  - Toggle YOLO while Reviewer is on: **Alt+Y**
-  - Review/outcome history panel: **Alt+H**
-  - Per session reviewer instructions: **Alt+I**
+
+<table>
+  <tr>
+    <td>Toggle Reviewer for the conversation: <strong>Alt+R</strong></td>
+    <td>Toggle YOLO while Reviewer is on: <strong>Alt+Y</strong></td>
+  </tr>
+  <tr>
+    <td>Review/outcome history panel: <strong>Alt+H</strong></td>
+    <td>Per session reviewer instructions: <strong>Alt+I</strong></td>
+  </tr>
+</table>
 
 This plugin is meant to enable you to run sessions with less frequent input in a safer way. Also giving the reviewer context of specific files the agent might want to run/see/... The review prompts are freely configurable, so you can determine the reviewers behavior very accurately.
 
