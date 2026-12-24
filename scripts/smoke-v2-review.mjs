@@ -218,7 +218,7 @@ async function reviewMonitor(ctx, { record, location, options, save }) {
                session: ctx.data.session.get(command.sessionID), permissions: ctx.data.session.permission.list(command.sessionID),
                route: ctx.ui.router.current() } }
           } else if (command.type === "runtime-ready") {
-            value = { registered: ctx.keymap.commands().some(item => item.id === "reviewer.disable") }
+            value = { registered: ctx.keymap.commands().some(item => item.id === "reviewer.lifetime") }
           } else if (command.type === "prompt") {
            value = await ctx.client.session.prompt({ sessionID: command.sessionID, text: command.text }, options())
           } else if (command.type === "message") value = await ctx.client.session.message.get({ sessionID: command.sessionID,
@@ -228,7 +228,7 @@ async function reviewMonitor(ctx, { record, location, options, save }) {
             // config/keybind.ts and command-palette.tsx, plus the V2 keybind docs.
               assert.ok(["reviewer.history", "reviewer.history.toggle", "reviewer.lifetime", "session.sidebar.toggle", "command.palette.show",
                ...(fixture.instructionsCase ? ["reviewer.instructions"] : []),
-              ...(fixture.projectTransition ? ["reviewer.disable", "reviewer.enable"] : [])].includes(command.id),
+              ...(fixture.projectTransition ? ["reviewer.toggle"] : [])].includes(command.id),
               "Only public production browsing, fixture-scoped mode or native presentation commands")
            const registered = ctx.keymap.commands().find(item => item.id === command.id)
            const enabled = !!registered && (typeof registered.enabled === "function" ? registered.enabled() : registered.enabled !== false)
@@ -2389,7 +2389,7 @@ createInterface({input:process.stdin}).on('line',line=>{
      for (const [offset, owner] of [sessionID, childSession.id, sessionID].entries()) {
        const count = offset + 2, previousReplies = (await observations()).replied
        if (offset === 2) {
-         const disabled = await command({ type: "keymap", id: "reviewer.disable", dispatch: true })
+         const disabled = await command({ type: "keymap", id: "reviewer.toggle", dispatch: true })
          assert.equal(disabled.enabled, true)
          await until("native confirmation of saved conversation disable", () => capture().includes("Reviewer disabled for this conversation."))
        }
@@ -2422,7 +2422,7 @@ createInterface({input:process.stdin}).on('line',line=>{
        if (offset === 2) {
          await negativeWindow("disabled migrated conversation holds its real pending request without review", [request], previousReplies,
            markerLine.repeat(count - 1), count - 1, 1500, () => {}, owner)
-         const enabled = await command({ type: "keymap", id: "reviewer.enable", dispatch: true })
+         const enabled = await command({ type: "keymap", id: "reviewer.toggle", dispatch: true })
          assert.equal(enabled.enabled, true)
        }
        await until("production reviewer POST despite the actual startup/session project mismatch", () => reviewPOSTs === count && reviewResponse)

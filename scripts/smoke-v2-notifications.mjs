@@ -98,13 +98,14 @@ function notificationMonitor(ctx, { record, location, options }) {
           record.manual.push({ type: "interrupt", sessionID: command.sessionID })
           await ctx.client.session.interrupt({ sessionID: command.sessionID, resume: false }, options())
         } else if (command.type === "mode-command") {
-          assert.ok(["reviewer.enable", "reviewer.disable"].includes(command.id))
+          assert.equal(command.id, "reviewer.toggle")
           const registered = ctx.keymap.commands().find(item => item.id === command.id)
           assert.ok(registered, "Local conversation controls remain registered without review admission")
           assert.equal(registered.palette, true)
-          assert.equal(registered.slash.name, command.id.replace(".", "-"))
+          assert.equal(registered.slash.name, "reviewer")
+          assert.equal(registered.bind, "alt+r")
           value = { id: registered.id, title: registered.title, slash: registered.slash.name, palette: registered.palette }
-          ctx.keymap.dispatch(command.id)
+          if (command.dispatch) ctx.keymap.dispatch(command.id)
         } else throw Error("Unknown notification monitor control: " + command.type)
         return value
     },
@@ -133,6 +134,7 @@ const mainRequests = new Map()
 let version, server, cli, config, phase = scenario === "unavailable-review" ? "invalid" : "main"
 let sessionID, backgroundChildID, expectedReplies = 0, allowedManual = 0, expectedReviews = scenario === "manual-handoff" ? 2 : 0
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "v2-notifications")
+const alt = key => runtime.tmux("send-keys", "-t", "v2-notifications", "-l", "\x1b" + key)
 const saveCapture = async name => {
   await writeFile(path.join(artifacts, name + ".txt"), capture())
   await writeFile(path.join(artifacts, name + ".ansi.txt"), runtime.tmux("capture-pane", "-p", "-e", "-t", "v2-notifications"))
@@ -419,34 +421,63 @@ try {
   await verifiedSnapshot(service, project, phase === "invalid" ? { enabled: false, reason: "invalid-policy" } : { enabled: true })
 
   if (scenario === "yolo") {
-    assert.doesNotMatch(capture(), /◈ Reviewer/)
+    assert.doesNotMatch(capture(), /■ Reviewer/)
+    const status = mode => `■ Reviewer ${mode}`
     sessionID = (await command({ type: "empty" })).id
     await until("new empty session", record => record.route?.sessionID === sessionID && capture().includes("V2 notification fixture"))
-    await quiet("no reviewer label before first message", 0, 1500, () => assert.doesNotMatch(capture(), /◈ Reviewer/))
+    await until("reviewer status before first message", () => capture().includes(status("on")))
+    await quiet("one reviewer label before first message", 0, 1500, () => {
+      assert.equal(capture().split(status("on")).length, 2)
+      assert.equal(mainRequests.size, 0)
+    })
     await saveCapture("empty-session")
+    alt("r")
+    await until("Alt+R disables review in an empty session", () => capture().includes(status("off")))
+    alt("r")
+    await until("Alt+R restores review in an empty session", () => capture().includes(status("on")))
+    const slash = async (name, title, mode) => {
+      runtime.tmux("send-keys", "-t", "v2-notifications", "-l", name)
+      await until("slash suggestion " + name, () => capture().includes(title))
+      runtime.tmux("send-keys", "-t", "v2-notifications", "Enter")
+      await until("slash toggle " + name, () => capture().includes(status(mode)))
+    }
+    await slash("/reviewer-yolo", "Reviewer: Toggle YOLO mode", "YOLO")
+    await slash("/reviewer", "Reviewer: Toggle for conversation", "off")
+    alt("r")
+    await until("ordinary review without YOLO", () => capture().includes(status("on")))
+    assert.equal(mainRequests.size, 0)
     await command({ type: "prompt", sessionID, text: prompt("handoff") })
     await until("primary request", () => mainRequests.get("handoff")?.[0])
-    const status = mode => `◈ Reviewer ${mode}`
     await until("root prompt footer", () => capture().includes(status("on")))
     await saveCapture("reviewer-on")
-    const palette = (action, mode) => activatePalette({
-      query: `Reviewer: ${action} YOLO`,
+    const palette = (title, mode) => activatePalette({
       send: (...keys) => runtime.tmux("send-keys", "-t", "v2-notifications", ...keys),
       capture: () => runtime.tmux("capture-pane", "-p", "-e", "-t", "v2-notifications"),
-    }, `Reviewer: ${action} YOLO for conversation`, screen => screen.includes(status(mode)))
-    await palette("Enable", "YOLO")
+    }, title, screen => screen.includes(status(mode)))
+    await palette("Reviewer: Toggle YOLO mode", "YOLO")
     await saveCapture("reviewer-yolo")
-    assert.match(capture(), /interrupt +◈ Reviewer YOLO +shift\+tab/)
-    await palette("Disable", "on")
-    await command({ type: "mode-command", id: "reviewer.disable" })
-    await until("saved disable", () => capture().includes(status("off")))
+    assert.match(capture(), /interrupt +■ Reviewer YOLO +shift\+tab/)
+    alt("y")
+    await until("Alt+Y restores review", () => capture().includes(status("on")))
+    alt("y")
+    await until("Alt+Y activates YOLO", () => capture().includes(status("YOLO")))
+    alt("r")
+    await until("Alt+R disables both", () => capture().includes(status("off")) && capture().includes("Reviewer disabled for this conversation."))
     await saveCapture("reviewer-off")
-    await palette("Enable", "YOLO")
+    await until("earlier YOLO toasts gone", () => !/YOLO (enabled|disabled) for/.test(capture()))
+    alt("y")
+    await quiet("Alt+Y while off stays silent", 0, 1500, () => {
+      assert.ok(capture().includes(status("off")))
+      assert.doesNotMatch(capture(), /YOLO (enabled|disabled|mode could not)/)
+    })
+    await palette("Reviewer: Toggle for conversation", "on")
+    alt("y")
+    await until("YOLO for new permissions", () => capture().includes(status("YOLO")))
     expectedReplies = 2
     releaseTools("handoff", [shell("first"), shell("second")])
     await until("two YOLO decisions and successful root", record => recordReplies(record).length === 2
       && events(record, "session.execution.succeeded").length === 1)
-    await until("restored footer", () => capture().includes(status("off")))
+    await until("restored footer", () => capture().includes(status("on")))
     await quiet("YOLO never delivers approval banners or reminders", 0, 1500, async record => {
       const asked = events(record, "permission.asked").map(event => event.data.id)
       assert.equal(asked.length, 2)
@@ -657,11 +688,15 @@ try {
       assert.doesNotMatch(capture(), /Permission analysis|Allowed in/)
       const primaryBeforeModes = calls.filter(call => call.url === "/v1/chat/completions").length
       const controls = []
-      for (const [id, expected] of [["reviewer.disable", "Reviewer disabled for this conversation."],
-        ["reviewer.enable", "Reviewer enabled for this conversation."]]) {
-        controls.push(await command({ type: "mode-command", id }))
-        await until("actual saved-mode toast without review " + targetPhase + "/" + id, () => capture().includes(expected))
+      for (const action of ["disabled", "enabled"]) {
+        const dispatch = targetPhase === "invalid"
+        controls.push(await command({ type: "mode-command", id: "reviewer.toggle", dispatch }))
+        if (!dispatch) alt("r")
+        await until("actual saved-mode toast without review " + targetPhase + "/" + action,
+          () => capture().includes(`Reviewer ${action} for this conversation.`))
       }
+      alt("y")
+      await until("Alt+Y at a pending permission requires valid policy", () => capture().includes("YOLO mode could not be changed."))
       await quiet("local fallback controls cannot dispatch reviews, primary requests or permission replies", 2, 1500, async record => {
         assert.equal(calls.filter(call => call.url === "/v1/chat/completions").length, primaryBeforeModes)
         assert.equal(reviewCalls().length, 0); assert.deepEqual(recordReplies(record), [])

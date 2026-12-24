@@ -154,7 +154,7 @@ export const uiText = {
     history: "Reviewer: Report history",
     category: "Reviewer",
     toggle: "Reviewer: Toggle for conversation",
-    yolo: "Reviewer: Toggle YOLO for conversation",
+    yolo: "Reviewer: Toggle YOLO mode",
     lifetime: "Reviewer: Statistics",
     instructions: "Reviewer: Session instructions",
   },

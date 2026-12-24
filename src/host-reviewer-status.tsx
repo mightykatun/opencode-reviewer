@@ -19,8 +19,7 @@ export function setupReviewerStatus(ctx: Plugin.Context, lookup: (location: Revi
     const session = createMemo(() => {
       const route = ctx.ui.router.current()
       if (route.type === "session" && input.sessionID === route.sessionID
-        && conversationRoot(route.sessionID, id => ctx.data.session.get(id)) === route.sessionID
-        && ctx.data.session.message.list(route.sessionID).length > 0) return route.sessionID
+        && conversationRoot(route.sessionID, id => ctx.data.session.get(id)) === route.sessionID) return route.sessionID
     })
     const owner = createMemo(() => {
       const id = session()

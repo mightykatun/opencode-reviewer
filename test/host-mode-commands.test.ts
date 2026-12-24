@@ -28,7 +28,7 @@ test("palette, slash and shortcut toggles share conversation controls and show o
   const reviewer = f.command("reviewer.toggle"), yolo = f.command("reviewer.yolo")
   for (const [command, title, name, bind] of [
     [reviewer, "Reviewer: Toggle for conversation", "reviewer", "alt+r"],
-    [yolo, "Reviewer: Toggle YOLO for conversation", "reviewer-yolo", "alt+y"],
+    [yolo, "Reviewer: Toggle YOLO mode", "reviewer-yolo", "alt+y"],
   ] as const) {
     assert.deepEqual([command.title, command.group, command.palette, command.slash, command.bind],
       [title, "Reviewer", true, { name }, bind])

@@ -33,7 +33,7 @@ function worktreeMonitor(ctx, { record, location, options }) {
         await ctx.client.session.prompt({ sessionID: session.id, text: fixture.rootPrompt }, options())
         return session
       }
-      if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.disable")
+      if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.lifetime")
       if (command.type === "child") return ctx.client.session.create({ title: "Worktree subagent", parentID: command.sessionID, location,
         model: { providerID: "fixture", id: "fixture" } }, options())
       if (command.type === "worktree") {

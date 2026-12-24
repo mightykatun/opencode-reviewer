@@ -47,7 +47,7 @@ function steeringMonitor(ctx, { record, location, options, save }) {
         return session
       }
       if (command.type === "prompt") await ctx.client.session.prompt({ sessionID: command.sessionID, text: "Run the fixture command again." }, options())
-      else if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.disable")
+      else if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.lifetime")
       else if (command.type === "pending") return ctx.client.permission.list({ sessionID: command.sessionID }, options())
       else if (command.type === "history") ctx.keymap.dispatch("reviewer.history")
       else if (command.type === "statistics") ctx.keymap.dispatch("reviewer.lifetime")
