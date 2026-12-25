@@ -2,7 +2,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { boundedCopy } from "../src/tool-evidence.js"
 import type { PermissionRequest } from "@opencode/client"
-import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, readHostInvocation, readHostRequest, readHostScope, readPendingInventory, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON, hostRequestWire } from "../src/host-request.js"
+import { hostRequestWire } from "./review-fixtures.js"
+import { boundedHostJSON, hostJSONBytes, hostOperationJSONBytes, issuedAt, readHostInvocation, readHostRequest, readHostScope, readPendingInventory, sameHostJSON, sameRequest, snapshotRequest, serverRequestJSON } from "../src/host-request.js"
 
 const at = () => ({ location: { directory: "/project/A", workspaceID: "workspace-A" }, epoch: "connection-A" })
 
@@ -36,6 +37,25 @@ test("owned request wire round-trip restores only native source spelling and can
   assert.deepEqual(hostRequestWire(snapshot), raw)
   assert.ok(sameRequest(snapshot, snapshotRequest(hostRequestWire(snapshot), at())!))
   assert.equal(hostRequestWire({ request: snapshot.request, scope: snapshot.scope }), undefined)
+})
+
+test("scope preflight agrees with wire reconstruction at the exact request limits", () => {
+  const minimal = { id: "p", sessionID: "s", action: "tool", resources: [] }
+  const limit = hostJSONBytes - Buffer.byteLength(JSON.stringify({ ...shell(), message: "" }))
+  assert.equal(snapshotRequest({ ...shell(), message: "x".repeat(limit + 1) }, at()), undefined)
+  for (const raw of [minimal, shell(), { ...minimal, message: "", save: [], metadata: {} },
+    { ...shell(), metadata: { escaped: "\"\\\n\ud800", signed: -0, zero: 0 } },
+    { ...shell(), message: "x".repeat(limit) }]) {
+    const snapshot = snapshotRequest(raw, at())!
+    assert.ok(snapshot)
+    for (const value of [snapshot, Object.freeze({ ...snapshot }), structuredClone(snapshot)]) {
+      for (const scope of [at(), { ...at(), epoch: "new" }, { ...at(), location: { directory: "/project/A" } },
+        { ...at(), location: { ...at().location, workspaceID: "new" } }, { ...at(), location: { ...at().location, directory: "/other" } }]) {
+        const rebuilt = snapshotRequest(hostRequestWire(value), scope)
+        assert.equal(issuedAt(value, scope), !!rebuilt && sameRequest(value, rebuilt))
+      }
+    }
+  }
 })
 
 test("pinned tool source maps exact assistant and call IDs without renaming shell", () => {

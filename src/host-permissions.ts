@@ -1,6 +1,6 @@
 import type { OpenCodeClient, SessionInfo } from "@opencode/client"
 import type { CompanionAccess } from "./companion-access.js"
-import { hostRequestWire, readHostScope, readPendingInventory, sameRequest, serverRequestJSON, snapshotRequest } from "./host-request.js"
+import { issuedAt, readHostScope, readPendingInventory, sameRequest, serverRequestJSON, snapshotRequest } from "./host-request.js"
 import { transportOwnership } from "./transport-ownership.js"
 import type { HostPendingRequest, HostPendingSnapshot, HostRequestSnapshot, HostScope } from "./host-types.js"
 
@@ -123,9 +123,9 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
   }
   const reply = async (snapshot: HostRequestSnapshot, signal: AbortSignal, dispatch: () => boolean,
     decision: NativeDecision, message?: string): Promise<OnceSubmission> => {
+    if (!issuedAt(snapshot, scope) || manualOnly(snapshot.request)) return { status: "unavailable" }
     const key = identity(snapshot.request.sessionID, snapshot.request.id)
-    const bound = snapshotRequest(hostRequestWire(snapshot), scope)
-    if (!bound || manualOnly(bound.request) || !sameRequest(bound, snapshot) || reservations.has(key) || dispatchedSnapshots.has(snapshot)) return { status: "unavailable" }
+    if (reservations.has(key) || dispatchedSnapshots.has(snapshot)) return { status: "unavailable" }
     // Reserve before awaited reads so concurrent contenders cannot race past
     // the fresh identity check. No retries after dispatch, even on rejection.
     const reservation: Reservation = { decision, dispatched: false, acknowledged: false }

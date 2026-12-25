@@ -202,6 +202,12 @@ test("parallel attempts are single-flight and uncertain writes cannot be retried
 
 test("a snapshot from another connection cannot write, including metadata-only mutations", async () => {
   const f = fixture()
+  const original = snapshotRequest(raw(), scope)!
+  for (const value of [Object.freeze({ ...original }), structuredClone(original),
+    snapshotRequest(raw(), { ...scope, location: { ...location, workspaceID: "foreign" } })!]) {
+    assert.equal((await f.transport.once(value, signal(), () => assert.fail("unissued or foreign snapshot"))).status, "unavailable")
+  }
+  assert.equal(f.state.reads, 0)
   const other = snapshotRequest(raw(), { ...scope, epoch: "20000000-1000-4000-8000-100000000000" })!
   assert.equal((await f.transport.once(other, signal(), () => true)).status, "unavailable")
   const withMetadata = snapshotRequest({ ...raw(), metadata: { command: "different" } }, scope)!

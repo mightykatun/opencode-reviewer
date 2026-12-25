@@ -211,11 +211,7 @@ export function sameRequest(left: HostRequestSnapshot, right: HostRequestSnapsho
   return identity !== undefined && identity === identities.get(right)
 }
 
-/** Reverse only the documented native source projection of an owned snapshot.
- * This retains native action/resources/save and optional-field absence. */
-export function hostRequestWire(snapshot: HostRequestSnapshot): JSONObject | undefined {
-  if (!identities.has(snapshot)) return
-  const { source, ...rest } = snapshot.request
-  const copy = boundedHostJSON({ ...rest, ...(source ? { source: { type: "tool", messageID: source.assistantID, id: source.id } } : {}) })
-  return object(copy) ? copy : undefined
+/** Only this boundary issues immutable request snapshots. No host read is implied. */
+export function issuedAt(snapshot: HostRequestSnapshot, scope: HostScope): boolean {
+  return identities.has(snapshot) && sameHostJSON(snapshot.scope, scope)
 }

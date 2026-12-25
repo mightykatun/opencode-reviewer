@@ -1,6 +1,6 @@
 import type { HostDirectoryEvidence, HostEditEvidence, HostShellEvidence, HostSkillEvidence } from "../src/host-evidence.js"
 import type { HostInvocationRead } from "../src/host-reader.js"
-import { readHostInvocation, snapshotRequest } from "../src/host-request.js"
+import { boundedHostJSON, readHostInvocation, sameRequest, snapshotRequest } from "../src/host-request.js"
 import type { HostInvocation, HostScope, JSONObject } from "../src/host-types.js"
 import type { OpenCodeClient } from "@opencode/client"
 import { directCompanionAccess } from "../src/companion-access.js"
@@ -9,10 +9,16 @@ import { companionProtocol } from "../src/companion-protocol.js"
 import { InvocationCapture } from "../src/invocation-capture.js"
 import { collectHostOperation } from "../src/host-evidence.js"
 import { runRetrievalTool } from "../src/retrieval-tools.js"
-import { hostRequestWire } from "../src/host-request.js"
 import type { FileAccess } from "../src/file-access.js"
 import { parseConfig, retrievalEnabled, type Config } from "../src/config.js"
 import { StreamingAssessment } from "../src/streaming-assessment.js"
+
+/** Reconstruct the original native wire form for fixture reads and preflight comparisons. */
+export function hostRequestWire(snapshot: HostInvocationRead["snapshot"]): JSONObject | undefined {
+  if (!sameRequest(snapshot, snapshot)) return
+  const { source, ...rest } = snapshot.request
+  return boundedHostJSON({ ...rest, ...(source ? { source: { type: "tool", messageID: source.assistantID, id: source.id } } : {}) }) as JSONObject | undefined
+}
 
 export function parseAssessment(content: string, steering = false) {
   const parser = new StreamingAssessment({ steering })
