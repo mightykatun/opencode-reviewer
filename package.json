@@ -58,8 +58,8 @@
     "check": "npm run typecheck && npm test && npm run test:helpers && npm run build"
   },
   "devDependencies": {
-    "@babel/core": "7.29.7",
-    "@babel/preset-typescript": "7.28.5",
+    "@babel/core": "7.29.21",
+    "@babel/preset-typescript": "7.29.17",
     "@opencode/client": "^2.0.0",
     "@opencode/plugin": "^2.0.0",
     "@opencode/theme": "^2.0.0",
