@@ -163,12 +163,15 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   // An evaluator still reading evidence has no chain handle to invalidate yet.
   const chains = new SteeringChains()
   const preparing = new Set<{ sessionID: string; root: string }>()
-  const invalidateChains = (id?: string, forget?: "deleted" | "moved") => {
+  const invalidateChains = (id?: string, reason?: "deleted" | "moved" | "mode") => {
     for (const pending of preparing) {
       if (!id || pending.sessionID === id || pending.root === id) preparing.delete(pending)
     }
-    if (id && forget) chains.forget(id, forget === "moved")
-    else chains.invalidate(id)
+    // A loss of ownership must seal the transaction before retiring its
+    // ticket, including when native resolution already removed the view.
+    if (reason !== "mode") engine?.controller.interruptApprovals(id, "reject")
+    if (id && (reason === "deleted" || reason === "moved")) chains.forget(id, reason === "moved")
+    else chains.invalidate(id, reason === "mode")
   }
   lifecycle.addCleanup(() => chains.dispose())
   const sameLocation = (value: { directory: string; workspaceID?: string } | undefined) =>
@@ -186,7 +189,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const home = ancestry.location(root)
     return home?.directory ? JSON.stringify({ directory: home.directory, ...(home.workspaceID ? { workspaceID: home.workspaceID } : {}) }) : undefined
   }
-  const modes = new SessionModes(new SessionModeStore(path.join(stateRoot, "session-mode-v2"), modeHost), ancestry)
+  const modes = new SessionModes(new SessionModeStore(path.join(stateRoot, "session-mode-v2"), modeHost), ancestry,
+    root => invalidateChains(root, "mode"))
   lifecycle.addCleanup(() => modes.flush())
   lifecycle.addCleanup(() => modes.refreshSettled(), false)
   const instructions = new SessionInstructionsStore(path.join(stateRoot, "session-instructions-v1"))
@@ -310,7 +314,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   let engine: ServerEngine | undefined
   lifecycle.addCleanup(modes.subscribe((root, reason) => {
-    invalidateChains(root)
+    invalidateChains(root, "mode")
     if (!modes.enabled(root)) {
       revokeActivation(root)
       yolo.set(root, false)
@@ -328,7 +332,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let eventsHealthy = false
   const client = (): OpenCodeClient | undefined => { const state = hostingBinder.current; return state.status === "verified" ? state.client : undefined }
   const yolo = new SessionYolo(stateRoot, location, client, root => {
-    invalidateChains(root)
+    invalidateChains(root, "mode")
     engine?.controller.yoloChanged(root)
     modeRevision++
     changed()
@@ -824,7 +828,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const active = () => owner && owner === engine && owner.generation === serverGeneration && owner.client === client()
       && !lifecycle.signal.aborted && eventsHealthy && ledgerHealthy && watcher.current?.server?.config.autoRejectSteering
     if (!located && !active()) return
-    const sink = chains.terminal(call)
+    const sink = chains.terminal(call, located)
     if (!sink) return
     const { tool, digest } = sink
     if (!tool || !digest) {

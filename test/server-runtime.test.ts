@@ -1315,10 +1315,11 @@ async function steeringFixture(t: Parameters<typeof runtimeFixture>[0], options:
   return { ...f, db, ledger, server, first, endpoint, replace, enqueue, context, ask, dispatch, reject, manual, capped, view }
 }
 
-async function reconnectSteering(t: Parameters<typeof reconnectSleeps>[0], f: ReturnType<typeof fakeHost>) {
+async function reconnectSteering(t: Parameters<typeof reconnectSleeps>[0], f: ReturnType<typeof fakeHost>, duringGap?: () => void) {
   const waits = reconnectSleeps(t)
   f.push(null)
   await until("reconnect backoff", () => waits.length === 1)
+  duringGap?.()
   const inventory = holdNextInventory(f)
   waits[0]!.release()
   await inventory.started
@@ -1496,6 +1497,17 @@ test("a gap cannot make an earlier rejected permission disappear from the same i
   assert.equal((await f.ask("after", "none")).context?.issues[0]?.ref, ref)
 })
 
+test("a reviewed prerequisite whose decision was missed during a gap still blocks closure", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  const first = await f.ask("prerequisite", "none", { directory: true, command: "echo outside" })
+  await reconnectSteering(t, f, () => { assert.equal(f.pending.shift().id, first.request.id) })
+  const second = await f.ask("operation", `resolve:${ref}`, { sameCall: first.request, command: "echo outside" })
+  await f.manual(second.request, "once")
+  f.push(toolEvent(second.request))
+  await nextTurn()
+  assert.deepEqual((await f.ask("after", "none")).context?.issues.map(issue => issue.ref), [ref])
+})
+
 test("a scoped terminal verification that finishes after reconnection cannot complete an old join", async t => {
   const f = await steeringFixture(t), ref = await f.reject("initial")
   const { request } = await f.ask("fix", `resolve:${ref}`)
@@ -1511,7 +1523,7 @@ test("a scoped terminal verification that finishes after reconnection cannot com
   assert.equal((await f.ask("after", "none")).context?.issues[0]?.ref, ref)
 })
 
-test("a native gap between reject and acknowledgement keeps the debit and fences the late confirmation", async t => {
+for (const boundary of ["gap", "interrupted", "failed", "unrelated", "disable"]) test(`reject before ACK across ${boundary} keeps public and private confirmation consistent`, async t => {
   const f = await steeringFixture(t), ref = await f.reject("initial")
   await f.ask("uncertain", `retry:${ref}`)
   await until("armed retry", () => f.runtime.engine()!.controller.expeditable("uncertain"))
@@ -1522,16 +1534,47 @@ test("a native gap between reject and acknowledgement keeps the debit and fences
     await until("native resolution before local acknowledgement", () => f.ledger.read(key("uncertain"))?.state === "resolved")
     assert.deepEqual(f.replies.map(reply => reply.decision), ["reject", "reject"])
     assert.ok(f.replies[1].message.includes(`[${ref}]`))
-    await reconnectSteering(t, f)
+    if (boundary === "gap") await reconnectSteering(t, f)
+    else if (boundary === "disable") {
+      const rpc = f.handlers["opencode-reviewer"]
+      await rpc.mode({ sessionID: "ses_root", set: false }, f.call)
+      await rpc.mode({ sessionID: "ses_root", set: true }, f.call)
+    } else {
+      const sessionID = boundary === "unrelated" ? "ses_other" : "ses_root"
+      f.push({ type: boundary === "failed" ? "session.execution.failed" : "session.execution.interrupted", location,
+        durable: { aggregateID: sessionID, seq: 1 }, data: { sessionID } })
+      f.push(birth("processed"))
+      await until("interruption processed", () => !!f.ledger.read(key("processed")))
+    }
     f.push(answer("uncertain", "reject"))
     await nextTurn()
   } finally { release() }
   await write
   await nextTurn()
+  const confirmed = boundary === "unrelated" || boundary === "disable"
   const next = await f.capped("after-gap", ref)
-  assert.deepEqual(next.context?.issues[0]?.recent, [], "no unconfirmed feedback entered the issue")
-  assert.deepEqual(f.runtime.snapshot().recent.map(item => item.permissionID), ["initial"])
+  assert.deepEqual(next.context?.issues[0]?.recent.map(item => item.outcome), confirmed ? ["rejected"] : [])
+  assert.deepEqual(f.runtime.snapshot().recent.map(item => item.permissionID), confirmed ? ["initial", "uncertain"] : ["initial"])
   assert.equal(f.replies.length, 2)
+})
+
+test("a root disable revokes worktree completion even after the final prompt released the mode cache", async t => {
+  const home = await steeringFixture(t), remote = { directory: "/server/project/worktree" }
+  const f = await steeringFixture(t, { home: remote, stateRoot: home.dir })
+  const sessionID = "ses_child", root = "ses_root"
+  f.sessions.get(root).location = location
+  f.sessions.set(sessionID, { id: sessionID, parentID: root, projectID: project.id, location: remote })
+  const ref = await f.reject("child", undefined, { sessionID })
+  const fix = await f.ask("fix", `resolve:${ref}`, { sessionID })
+  await f.manual(fix.request, "once")
+  assert.equal(f.runtime.modes.status(root), "unavailable")
+  const rpc = home.handlers["opencode-reviewer"]
+  assert.equal((await rpc.mode({ sessionID: root, set: false }, home.call)).enabled, false)
+  assert.equal(f.runtime.modes.status(root), "unavailable", "no cached mode is acquired for a detached call")
+  f.push({ ...toolEvent(fix.request), location: remote })
+  await nextTurn()
+  assert.equal((await rpc.mode({ sessionID: root, set: true }, home.call)).enabled, true)
+  assert.equal((await f.ask("after", "none", { sessionID })).context?.issues[0]?.ref, ref)
 })
 
 for (const boundary of ["disable", "interruption", "gap", "policy", "ledger"]) {

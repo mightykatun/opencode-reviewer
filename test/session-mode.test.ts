@@ -17,6 +17,28 @@ function deferred<T>() {
 }
 const memory = (): ModeStore => ({ read: async () => true, write: async () => {}, flush: async () => {} })
 
+test("disabling a shared root revokes detached work without granting an idle peer cached mode", async t => {
+  const ancestry = new SessionAncestry(async id => ({ id }))
+  const store = { ...memory(), directory: "detached-mode-test" }
+  const home = new SessionModes(store, ancestry)
+  const changes: string[] = []
+  const broken = new SessionModes(store, ancestry, () => { throw Error("observer unavailable") })
+  const peer = new SessionModes(store, ancestry, root => changes.push(root))
+  t.after(home.subscribe(() => {}))
+  t.after(broken.subscribe(() => {}))
+  const unsubscribe = peer.subscribe(() => changes.push("cached"))
+  t.after(unsubscribe)
+  await peer.load("root", signal())
+  peer.forget("root")
+  await home.set("root", false)
+  await home.set("root", true)
+  assert.deepEqual(changes, ["root"])
+  assert.equal(peer.status("root"), "unavailable")
+  unsubscribe()
+  await home.set("root", false)
+  assert.deepEqual(changes, ["root"])
+})
+
 function readFixture(t: import("node:test").TestContext) {
   const calls: { root: string; signal: AbortSignal; value: ReturnType<typeof deferred<boolean>>; cleanup: ReturnType<typeof deferred<void>> }[] = []
   const perRoot = new Map<string, number>()

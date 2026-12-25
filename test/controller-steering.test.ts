@@ -197,6 +197,16 @@ test("Unsafe steering arms the shared countdown, rejects natively with the exact
   assert.doesNotMatch(JSON.stringify([f.controller.views, f.lifecycle]), /"chain"|R-7BF014|private-(prompt|digest|claim)/)
 })
 
+test("a failed ledger preparation cannot suppress attention after the issue selection goes stale", async t => {
+  const f = fixture(t, { checkpoint: { manual: new Map([["manual", "preparation-failed"]]) } })
+  await f.ask(make("manual"))
+  assert.equal(f.view("manual")?.autoApproval?.status, "failed")
+  f.chains.invalidate()
+  f.controller.refreshApprovalEligibility()
+  f.manual("manual")
+  assert.deepEqual(f.writes, [])
+})
+
 test("expedited rejections spend the same follow-up allowance even when accounting observers throw", async t => {
   const f = fixture(t, { brokenObservers: true })
   await f.reject(make("initial"), steered, false)

@@ -122,7 +122,8 @@ export class SessionModes implements SessionModeGate {
   private loadQueue = new Map<string, ModeSlot>()
   private refreshQueue = new Map<string, ModeSlot>()
   private refreshes = new Map<string, { before: ModeValue; end: number; wait: Promise<void> }>()
-  constructor(private store: ModeStore, private ancestry: Pick<SessionAncestry, "root" | "deleted" | "confirmRoot">) {}
+  constructor(private store: ModeStore, private ancestry: Pick<SessionAncestry, "root" | "deleted" | "confirmRoot">,
+    private readonly revokeUncached?: (root: string) => void) {}
   private directory() {
     const key = this.store.directory
     if (!key) return
@@ -318,6 +319,12 @@ export class SessionModes implements SessionModeGate {
       peer.values.set(root, next)
     }
     // Revoke every outstanding proof before any listener can observe the change.
+    // A terminal tool event can still be pending after the last permission
+    // released its cached mode. Never repopulate a peer's cache to notify it.
+    if (value.status !== "enabled") for (const peer of directory?.peers ?? []) {
+      if (affected.has(peer)) continue
+      try { peer.revokeUncached?.(root) } catch { /* Continue revoking the other peers. */ }
+    }
     for (const peer of affected) peer.notify(root, peer.status(root) === "unavailable" ? "unavailable" : "mode")
   }
   /** Read and start the write in one turn after any other terminal's write. */

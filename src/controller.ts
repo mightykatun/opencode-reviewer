@@ -204,8 +204,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
   get revision() { return this.version }
   invalidateVerification() { this.version++ }
-  interruptApprovals() {
-    for (const transaction of this.approvalTransactions) if (transaction.dispatched) transaction.abort()
+  interruptApprovals(sessionID?: string, decision?: NativeDecision) {
+    for (const transaction of this.approvalTransactions) {
+      if (!transaction.dispatched || (decision && transaction.decision !== decision)) continue
+      if (!sessionID || transaction.root === sessionID || transaction.request.sessionID === sessionID) transaction.abort()
+    }
   }
   /** Reconciliation publishes synchronous facts and one final server snapshot revision. */
   get reconciling() { return this.reconciliation > 0 }
@@ -987,7 +990,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
         entry.view = assessment ? { ...entry.view, status: "complete", assessment, progress: undefined }
           : { ...entry.view, status: "unrelated", progress: undefined }
         if (!assessment) this.releaseMode(entry.root)
-        if (this.automatic(entry) === "reject") entry.view = { ...entry.view, steerable: true }
+        if (!this.manual.has(request.id) && this.automatic(entry) === "reject") entry.view = { ...entry.view, steerable: true }
         if (!this.matches(entry)) this.pauseRating(entry)
         // Count final accepted reviews, not previews, transport attempts or UI
         // publications. Accounting failures cannot affect review or approval.
