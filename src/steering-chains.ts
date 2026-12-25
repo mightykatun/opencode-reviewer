@@ -142,6 +142,10 @@ export class SteeringChains {
   private sessions = new Map<string, Session>()
   private calls = new Map<string, Call>()
   private permissions = new Map<string, Permission>()
+  // A handled inner error may still produce outer success. Keep negative
+  // ownership even when the very first permission could not enter the join.
+  private incomplete = new Map<string, string>()
+  private lostOwnership = false
   private reviews = new Map<ChainHandle, Review>()
   private ordinal = 0
   private buckets = 0
@@ -169,9 +173,12 @@ export class SteeringChains {
     if (this.permissions.size >= this.limits.permissions) {
       const existing = this.calls.get(tuple)
       if (existing) existing.veto = true
+      else if (this.incomplete.size < chainLimits.permissions) this.incomplete.set(tuple, sessionID)
+      else this.lostOwnership = true
       return
     }
     const call: Call = this.calls.get(tuple) ?? { key: tuple, sessionID, assistantID, callID, permissions: new Set() }
+    if (this.incomplete.has(tuple) || this.lostOwnership) call.veto = true
     this.calls.set(tuple, call)
     const permission: Permission = { call, key }
     call.permissions.add(permission)
@@ -356,7 +363,9 @@ export class SteeringChains {
   }
   /** Capture a single-use sink before any asynchronous scoped verification. */
   terminal(identity: CallIdentity) {
-    const call = this.calls.get(callKey(identity))
+    const key = callKey(identity)
+    const call = this.calls.get(key)
+    this.incomplete.delete(key)
     if (!call || call.outcome !== undefined) return
     return { tool: call.tool, digest: call.digest, finish: (success: boolean, metadata?: unknown) => {
       if (this.calls.get(call.key) !== call || call.outcome !== undefined) return
@@ -443,6 +452,7 @@ export class SteeringChains {
   }
   forget(id: string, moved = false) {
     this.invalidate(id)
+    for (const [key, sessionID] of this.incomplete) if (sessionID === id) this.incomplete.delete(key)
     for (const [key, session] of this.sessions) if (key === id || (!moved && session.root === id)) {
       for (const issue of [...session.issues]) this.remove(session, issue)
       for (const step of session.steps) this.bytes -= serializedBytes(step)
@@ -454,6 +464,7 @@ export class SteeringChains {
     this.stopped = true
     this.invalidate()
     this.sessions.clear()
+    this.incomplete.clear()
     this.bytes = this.buckets = 0
   }
 }
