@@ -134,5 +134,6 @@ const terminalSource = await readFile("dist/tui.js", "utf8")
 assertNoBundledHistoryWorker(terminalSource)
 for (const key of ["chainResponse", "chainCorrection", "steeringFollowUp", "steeringRejection"]) {
   const marker = prompts[key].slice(0, 40)
-  if (!source.includes(marker) || terminalSource.includes(marker)) throw Error(`Wrong role for embedded contract: ${key}`)
+  if (!source.includes(`${key}: `) || !source.includes(marker) || terminalSource.includes(marker))
+    throw Error(`Wrong role for embedded contract: ${key}`)
 }

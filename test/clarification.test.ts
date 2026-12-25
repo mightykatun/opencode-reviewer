@@ -82,3 +82,46 @@ test("the clarification prompt is a named built-in that a prompt directory can o
   assert.equal(prompts.clarification, "Custom clarification guidance.")
   assert.equal(prompts.retrieval, BUILTIN_PROMPTS.retrieval)
 })
+
+test("only verdicts and their correction see open issues, including after a failed clarification", async () => {
+  for (const fail of [false, true]) {
+    const asks: string[] = [], retrieval: string[] = [], verdicts: string[] = [], observations: unknown[] = []
+    const ref = "R-123456"
+    const evidence = shellEvidence()
+    const report = await review(evidence, config({ autoRejectSteering: true, formatRetries: 1 }), signal(), {
+      steeringContext: {
+        issues: [{ ref, original: { operation: { category: "edit", tool: "write", input: { path: "prior-private" } } }, recent: [] }],
+        claim: { status: "present", refs: [ref], explanation: "private-explanation" }, recentOutput: [],
+      },
+      observation: { review: "private-test", observe: event => observations.push(event) },
+      retrieval: { execute: async () => ({}) },
+      clarification: { ask: async prompt => {
+        asks.push(prompt)
+        if (fail) throw Error("unavailable")
+        return "This is a check."
+      } },
+      fetcher: async (_, init) => {
+        const raw = String(init?.body), body = JSON.parse(raw)
+        if (body.tools) {
+          const ask = !retrieval.length
+          retrieval.push(raw)
+          return Response.json({ choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null,
+            tool_calls: [{ id: ask ? "ask" : "finish", type: "function", function: {
+              name: ask ? "ask_context" : "finish", arguments: JSON.stringify(ask ? { questions: "Why?" } : { items: [] }),
+            } }] } }] })
+        }
+        verdicts.push(body.messages[1].content)
+        return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({
+          safe: true, chain: verdicts.length === 1 ? "resolve:R-BAD000" : "none", reason: "Reads only.", desc: "No changes.",
+        }) } }] })
+      },
+    })
+    assert.equal(report.safe, true)
+    assert.equal(asks.length, 1)
+    assert.equal(retrieval.length, 2)
+    assert.equal(verdicts.length, 2)
+    assert.equal(verdicts[0], verdicts[1])
+    assert.match(verdicts[0]!, /private-explanation/)
+    assert.doesNotMatch(JSON.stringify([asks, retrieval, observations, evidence]), /steeringContext|prior-private|private-explanation|R-123456/)
+  }
+})
