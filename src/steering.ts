@@ -15,11 +15,18 @@ export function steeringFollowUpSentence(category?: ReviewKind): string {
   return STEERING_REJECTION_CONTRACT.replace(/\s+/g, " ").replaceAll("{{call}}", () => call)
 }
 
-/** One line: whitespace runs, including newlines, collapse to single spaces. */
+/** Normalize the exact components retained for a dispatched correction. */
+export function normalizeSteering(reason: string, steering: string) {
+  const sentence = (value: string) => {
+    const text = value.replace(/\s+/g, " ").trim()
+    return /[.!?]$/.test(text) ? text : `${text}.`
+  }
+  return Object.freeze({ reason: sentence(reason), steering: sentence(steering) })
+}
+
 export function steeringMessage(reason: string, steering: string, category?: ReviewKind): string {
-  const clean = (text: string) => text.replace(/\s+/g, " ").trim()
-  const why = clean(reason), how = clean(steering)
-  return `${STEERING_PREFIX} ${/[.!?]$/.test(why) ? why : `${why}.`} ${/[.!?]$/.test(how) ? how : `${how}.`} ${steeringFollowUpSentence(category)}`
+  const text = normalizeSteering(reason, steering)
+  return `${STEERING_PREFIX} ${text.reason} ${text.steering} ${steeringFollowUpSentence(category)}`
 }
 
 /** A Unsafe rating whose reason and steering are complete and nonempty. */
