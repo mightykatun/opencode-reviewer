@@ -900,6 +900,49 @@ test("server toggles use the saved master switch, never restore YOLO and seriali
   assert.deepEqual(f.posts, [])
 })
 
+for (const race of ["interrupted", "failed", "disable", "reconnect", "unrelated"]) {
+  test(`YOLO activation during cold ancestry lookup: ${race}`, async t => {
+    const f = await yoloFixture(t)
+    const root = "ses_root", rpc = f.handlers["opencode-reviewer"]
+    const sessionID = race === "interrupted" ? root : "ses_child"
+    f.sessions.set("ses_child", { id: "ses_child", parentID: root, location, projectID: project.id })
+    const read = { read: f.ctx.session.get }
+    const held = holdRead(read)
+    t.mock.method(f.ctx.session, "get", (...args: Parameters<typeof read.read>) => read.read(...args))
+    const activation = rpc.yolo({ sessionID, set: "toggle" }, f.call)
+    await held.started
+    try {
+      if (race === "disable") {
+        for (const set of [false, true]) assert.equal((await rpc.mode({ sessionID: root, set }, f.call)).enabled, set)
+      } else if (race === "reconnect") {
+        const waits = reconnectSleeps(t)
+        f.push(null)
+        await until("stream ended", () => !!waits.length)
+        const inventory = holdNextInventory(f)
+        waits[0]!.release()
+        await inventory.started
+        inventory.release()
+        await nextTurn()
+      } else {
+        const id = race === "unrelated" ? "ses_other" : root
+        const outcome = race === "failed" ? "failed" : "interrupted"
+        if (id === root) f.sessions.get(root).outcome = outcome
+        f.push({ type: `session.execution.${outcome}`, durable: { aggregateID: id, seq: 1 }, data: { sessionID: id } })
+        f.push(birth("barrier"))
+        await until("terminal event consumed", () => !!f.ledger.read(key("barrier")))
+      }
+    } finally { held.release() }
+    if (race === "unrelated") assert.deepEqual(await activation, { root, yolo: true })
+    else {
+      await assert.rejects(activation, /YOLO unavailable/)
+      assert.deepEqual(await rpc.mode({ sessionID: root }, f.call), { root, enabled: true })
+      assert.deepEqual(await f.set(true), { root, yolo: true })
+    }
+    assert.deepEqual(f.replies, [])
+    assert.deepEqual(f.posts, [])
+  })
+}
+
 test("a disable followed by re-enable invalidates an in-flight YOLO activation", async t => {
   const f = await yoloFixture(t)
   const rpc = f.handlers["opencode-reviewer"]

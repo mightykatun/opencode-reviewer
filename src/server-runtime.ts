@@ -285,7 +285,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let soundGeneration = 0, soundDirectory: string | undefined
   const watcher = new PolicyWatcher(dependencies.policyFile ?? policyFile(), change => {
     if (change.changed.server) serverGeneration++
-    if (!watcher.current?.server) yolo.invalidate()
+    if (!watcher.current?.server) invalidateYolo()
     const directory = watcher.current?.tui?.notificationSoundDirectory
     if (directory !== soundDirectory) { soundDirectory = directory; soundGeneration++ }
     changed()
@@ -296,7 +296,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let engine: ServerEngine | undefined
   lifecycle.addCleanup(modes.subscribe((root, reason) => {
     if (!modes.enabled(root)) {
-      switching.delete(root)
+      revokeActivation(root)
       yolo.set(root, false)
     }
     modeRevision++
@@ -319,33 +319,50 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   })
   const yoloToken = (root: string) => yolo.token(root, ancestry.location(root))
   lifecycle.addCleanup(() => yolo.dispose())
-  const switching = new Map<string, object>()
-  const setYolo = async (sessionID: string, set: boolean | "toggle", signal: AbortSignal) => {
-    const root = await historyRoot(sessionID, signal)
-    if (!sameLocation(ancestry.location(root))) throw Error("YOLO root unavailable")
-    const enabled = set === "toggle" ? !yoloToken(root) : set
-    switching.delete(root)
-    if (!enabled) {
-      yolo.set(root, false)
-      return { root, yolo: false }
+  // During ancestry resolution a command may belong to any root. Record
+  // revocations only for those outstanding lookups, failing closed on overflow.
+  const switching = new Map<Set<string>, string | undefined>()
+  const revokeActivation = (root: string, before?: Set<string>) => {
+    for (const [ticket, owner] of switching) {
+      if (ticket === before) break
+      if (owner === root || (!owner && ticket.size >= MAX_BUFFERED_EVENTS)) switching.delete(ticket)
+      else if (!owner) ticket.add(root)
     }
+  }
+  const invalidateYolo = () => {
+    switching.clear()
+    yolo.invalidate()
+  }
+  const setYolo = async (sessionID: string, set: boolean | "toggle", signal: AbortSignal) => {
+    if (switching.size >= MAX_BUFFERED_EVENTS) throw Error("YOLO unavailable")
     const generation = serverGeneration
-    const ticket = {}
-    switching.set(root, ticket)
+    const ticket = new Set<string>()
+    switching.set(ticket, undefined)
     try {
+      const root = await historyRoot(sessionID, signal)
+      if (!sameLocation(ancestry.location(root))) throw Error("YOLO root unavailable")
+      if (!switching.has(ticket) || ticket.has(root)) throw Error("YOLO unavailable")
+      // Only supersede earlier commands, even if their ancestry lookup is slower.
+      revokeActivation(root, ticket)
+      switching.set(ticket, root)
+      ticket.clear()
+      if (set === false || (set === "toggle" && yoloToken(root))) {
+        yolo.set(root, false)
+        return { root, yolo: false }
+      }
       await modes.load(root, signal)
       if (modes.status(root) === "disabled") return { root, yolo: false, ignored: true }
-      if (switching.get(root) !== ticket || !modes.enabled(root)) throw Error("YOLO unavailable")
+      if (!switching.has(ticket) || !modes.enabled(root)) throw Error("YOLO unavailable")
       if (yoloToken(root)) return { root, yolo: true }
       const finishing = await yolo.finishing(root, signal)
       await modes.load(root, signal)
       signal.throwIfAborted()
       if (!engine || generation !== serverGeneration || engine.generation !== generation || engine.client !== client()
         || !watcher.current?.server || !ledgerHealthy || !eventsHealthy || lifecycle.signal.aborted
-        || switching.get(root) !== ticket || !modes.enabled(root) || !sameLocation(ancestry.location(root))) throw Error("YOLO unavailable")
+        || !switching.has(ticket) || !modes.enabled(root) || !sameLocation(ancestry.location(root))) throw Error("YOLO unavailable")
       yolo.set(root, true, finishing)
       return { root, yolo: true }
-    } finally { if (switching.get(root) === ticket) switching.delete(root) }
+    } finally { switching.delete(ticket) }
   }
 
   /** Explicit controls, native resolutions and steering caps carried across engine generations. */
@@ -354,7 +371,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const setLedgerHealthy = (healthy: boolean) => {
     if (healthy === ledgerHealthy) return
     ledgerHealthy = healthy
-    if (!healthy) yolo.invalidate()
+    if (!healthy) invalidateYolo()
     const config = watcher.current?.server?.config
     if (config?.autoApprove || config?.autoRejectSteering) {
       serverGeneration++
@@ -750,8 +767,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   }
   hostingBinder.onChange(() => {
     if (!client() || (engine && engine.client !== client())) {
-      switching.clear()
-      yolo.invalidate()
+      invalidateYolo()
     }
     changed()
     void reconsider()
@@ -787,7 +803,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           if (lifecycle.signal.aborted) return
           if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed"
             || event.type === "session.execution.succeeded" || event.type === "session.moved" || event.type === "session.deleted")
-            switching.delete(event.data.sessionID)
+            revokeActivation(event.data.sessionID)
           if (yolo.any) yolo.event(event)
           if (event.type.startsWith("session.execution.") || event.type.startsWith("form.") || event.type.startsWith("session.shell.")
             || event.type.startsWith("persistent-pty.") || event.type === "session.created" || event.type === "experimental.job.updated"
@@ -834,7 +850,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               // A partial replay cannot establish ordering or confirmation.
               buffered.length = 0
               eventsHealthy = false
-              yolo.invalidate()
+              invalidateYolo()
               eventsPendingReconcile = true
             }
             buffered.push(fact)
@@ -847,8 +863,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       if (eventsHealthy && performance.now() - started >= 5000) attempt = 0
       // The stream ended without the plugin ending. Fence writes and resubscribe.
       eventsHealthy = false
-      switching.clear()
-      yolo.invalidate()
+      invalidateYolo()
       eventsPendingReconcile = false
       buffered.length = 0
       // Invalidate pre-gap inventories and optional pairing state synchronously.
