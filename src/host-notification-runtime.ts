@@ -6,7 +6,7 @@ import type { HostRequest } from "./host-types.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import { atLocation, type ReviewLocation } from "./host-locations.js"
 import { hostPermissionIdentities, nativeObservationLimit } from "./host-queue.js"
-import { refreshNativeFamilies } from "./host-native-observations.js"
+import { nativeRoot, refreshNativeFamily } from "./host-native-observations.js"
 import { setupHostNotifications, type HostNotificationOptions, type ViewerNotifications } from "./host-notifications.js"
 import { PendingRefresh } from "./pending-refresh.js"
 import { conversationRoot } from "./route-approval.js"
@@ -186,21 +186,30 @@ export function setupHostNotificationOnly(ctx: Plugin.Context, state: ViewerNoti
     }
   }
   const readFamily = async (seeds: Set<string>, parent: AbortSignal) => {
-    const values: HostRequest[] = [], members: string[] = []
-    const roots = await refreshNativeFamilies(seeds, familyReader, parent, async (id, root) => {
+    if (seeds.size > nativeObservationLimit) throw Error("Native seeds unavailable")
+    let root: string | undefined
+    for (const id of seeds) {
+      const owner = await nativeRoot(id, familyReader, parent)
+      if (root && root !== owner) throw Error("Native family scope changed")
+      root = owner
+    }
+    if (!root) throw Error("Native family unavailable")
+    // Resolve again during sync. A move can change ownership before or during queue reads.
+    const members = await refreshNativeFamily(seeds, familyReader, parent)
+    const verify = () => {
+      if (members.some(id => conversationRoot(id, session) !== root)) throw Error("Native family scope changed")
+    }
+    verify()
+    const values: HostRequest[] = []
+    for (const id of members) {
       parent.throwIfAborted()
       if (!atLocation(session(root)?.location, location)) throw Error("Native family moved")
       const pending = await owned(cache.permissions(id))
       parent.throwIfAborted()
-      members.push(id)
       if (values.length + pending.length > nativeObservationLimit) throw Error("Native permission limit reached")
       for (const value of pending) values.push(request(value))
-    })
-    parent.throwIfAborted()
-    const root = roots.size === 1 ? roots.values().next().value : undefined
-    const observed = new Set(members)
-    if (!root || [...seeds].some(id => !observed.has(id)) || members.some(id => conversationRoot(id, session) !== root))
-      throw Error("Native family unavailable")
+    }
+    verify()
     return { root, values, members: Object.freeze(members), until: performance.now() + 5000 }
   }
   // One update per group of completions. Never publish a partial family's

@@ -637,6 +637,69 @@ test("fallback ignores unrelated text without extra reads and scopes current job
   }
 })
 
+for (const failure of ["root-read", "member-sync", "queue-sync", "move-during-read"]) {
+  test(`scheduled family failure leaves only the independent root healthy: ${failure}`, async t => {
+    const f = contextFixture()
+    t.after(() => f.life.stop())
+    if (failure === "root-read") {
+      f.sessions.delete("root")
+      f.hooks.ancestry = async () => { throw Error("Unreadable ancestry") }
+    }
+    f.hooks.sync = async id => {
+      if (failure === "member-sync" && id === "child") throw Error("Unreadable child")
+    }
+    f.hooks.permission = async id => {
+      if (id !== "child") return
+      if (failure === "queue-sync") throw Error("Unreadable native queue")
+      if (failure === "move-during-read") f.sessions.get("deep")!.parentID = "unvisited"
+    }
+    for (const id of ["root", "unvisited"]) f.permissions.set(id, [permission(id, id)])
+    const runtime = f.compose(f.state)
+    t.mock.method(runtime.notifications, "trackedSessions", () => new Set(["root", "unvisited"]))
+    await f.flush()
+    assert.ok(f.syncs.includes("permission:unvisited"))
+    assert.deepEqual(runtime.views().map(v => v.request.id), ["unvisited"])
+    assert.equal(f.syncs.includes("form:root"), false)
+  })
+}
+
+test("a root change between scheduling and metadata refresh prevents all permission reads", async t => {
+  const f = contextFixture()
+  t.after(() => f.life.stop())
+  f.sessions.delete("deep")
+  let calls = 0
+  f.hooks.ancestry = async () => ++calls === 1 ? "unvisited" : "root"
+  f.hooks.sync = async id => {
+    if (id === "deep") f.sessions.set(id, { id, location, parentID: "child" })
+  }
+  const runtime = f.compose(f.state)
+  t.mock.method(runtime.notifications, "trackedSessions", () => new Set(["deep"]))
+  await tick()
+  assert.equal(calls, 2)
+  assert.ok(f.syncs.includes("session:deep"))
+  assert.ok(!f.syncs.some(call => call.startsWith("permission:")))
+  assert.deepEqual(runtime.views(), [])
+})
+
+test("aborting a scheduled permission read stops later members and queued roots", async t => {
+  const f = contextFixture()
+  t.after(() => f.life.stop())
+  const roots = ["root", "a", "b", "c", "queued"]
+  for (const id of roots.slice(1)) f.sessions.set(id, { id, location })
+  f.hooks.permission = async id => { if (id === "root") void f.life.stop() }
+  const runtime = f.compose(f.state)
+  t.mock.method(runtime.notifications, "trackedSessions", () => new Set(roots))
+  t.mock.method(runtime.notifications, "live", () => true)
+  const hold = deferred<void>()
+  f.hooks.sync = async id => { if (["a", "b", "c"].includes(id)) await hold.promise }
+  await tick()
+  hold.resolve()
+  await f.life.settled()
+  assert.ok(f.syncs.includes("permission:root"))
+  assert.ok(!f.syncs.includes("permission:deep"))
+  assert.ok(!f.syncs.includes("session:queued"))
+})
+
 test("notification-only fallback isolates an unreadable independent conversation instead of silencing the current root", async t => {
   const f = fixture(); t.after(() => f.life.stop())
   await f.flush()
