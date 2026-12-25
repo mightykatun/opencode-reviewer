@@ -1,5 +1,5 @@
 import type { Config } from "./config.js"
-import type { Assessment, AssessmentPreview, ReviewProgress, ReviewResult, ReviewObservation, ReviewAttemptEvent } from "./types.js"
+import type { VerdictPreview, VerdictProgress, VerdictResult, ReviewObservation, ReviewAttemptEvent } from "./types.js"
 import { randomUUID } from "node:crypto"
 import { BUILTIN_PROMPTS, STEERING_FOLLOW_UP_CONTRACT, correctionPrompt, reviewContract, sessionInstructionsPrompt, type PromptSet } from "./prompts.js"
 import type { usageAttempt, PricingLookup, Usage } from "./usage.js"
@@ -14,7 +14,7 @@ import type { HostReviewEvidence } from "./host-evidence.js"
 import { retrievalConnection, retrievalEnabled } from "./config.js"
 import { retrieveDocuments, type RetrievalExecutor, type RetrievalSection } from "./retrieval.js"
 import type { ContextAsker } from "./clarification.js"
-import type { SteeringFollowUpEvidence } from "./steering-follow-up.js"
+import type { SteeringContext } from "./steering-chains.js"
 import { reasoningRequest } from "./model-endpoint.js"
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 const textMetadata = (message: Record<string, unknown>) => (message.role === undefined || message.role === "assistant")
@@ -35,27 +35,26 @@ const reasoning = (delta: Record<string, unknown>) => [delta.reasoning, delta.re
 /** Observations of one streamed attempt. firstReasoning fires once, only when
  * reasoning arrives before any answer text. */
 interface StreamEvents {
-  progress(preview?: AssessmentPreview): void
+  progress(preview?: VerdictPreview): void
   content(): void
   firstReasoning(): void
 }
 
-const previewKeys = ["safe", "reason", "reasonComplete", "steering", "steeringComplete", "desc"] as const
-const samePreview = (left?: AssessmentPreview, right?: AssessmentPreview) => previewKeys.every(key => left?.[key] === right?.[key])
+const previewKeys = ["safe", "chain", "chainComplete", "reason", "reasonComplete", "steering", "steeringComplete", "desc"] as const
+const samePreview = (left?: VerdictPreview, right?: VerdictPreview) => previewKeys.every(key => left?.[key] === right?.[key])
 
 async function streamedAssessment(response: Response, signal: AbortSignal, ownership: TransportOwnership, accounting: ReturnType<typeof usageAttempt>,
-  events: StreamEvents, steering: boolean): Promise<StreamingAssessment> {
+  assessment: StreamingAssessment, events: StreamEvents): Promise<void> {
   const progress = events.progress
   let answering = false, thinking = false
   if (response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "text/event-stream") {
     ownership.track(cancelBody(response))
     throw new Error("Reviewer expected an SSE response")
   }
-  const assessment = new StreamingAssessment({ steering })
   let stopped = false, done = false
   let finished: string | undefined
   let id: string | undefined, model: string | undefined
-  let last: AssessmentPreview | undefined
+  let last: VerdictPreview | undefined
   let failure: AssessmentStreamError | TerminalAssessmentRejection | undefined
   function invalid(retryable = true): never {
     const message = "Reviewer API did not return a text assessment stream"
@@ -162,7 +161,6 @@ async function streamedAssessment(response: Response, signal: AbortSignal, owner
   sse.finish()
   if (failure) throw failure
   if (!done || !stopped) throw new AssessmentStreamError("Reviewer stream ended without stop and DONE")
-  return assessment
 }
 
 export interface ReviewerDependencies {
@@ -173,7 +171,7 @@ export interface ReviewerDependencies {
   pricing?: PricingLookup
   retrievalPricing?: PricingLookup
   onUsage?: (usage: Usage) => void
-  onProgress?: (progress: ReviewProgress) => void
+  onProgress?: (progress: VerdictProgress) => void
   onDiagnostics?: DiagnosticObserver
   onRetry?: () => unknown
   observation?: ReviewObservation
@@ -182,8 +180,17 @@ export interface ReviewerDependencies {
   retrieval?: RetrievalExecutor
   /** The root conversation's own model, offered to retrieval as ask_context. */
   clarification?: ContextAsker
-  /** Verdict-only context for the request following a steering rejection. Retrieval never sees it. */
-  steeringFollowUp?: SteeringFollowUpEvidence
+  /** Open issues and untrusted assistant evidence for the verdict only. */
+  steeringContext?: SteeringContext
+}
+
+/** Detach the offered evidence before retrieval. Keep internal session and issue
+ * identities outside the model conversation even if present on the source. */
+function verdictContext({ issues, claim, recentOutput, limitations, omittedOlderItems }: SteeringContext): SteeringContext {
+  return structuredClone({
+    issues: issues.map(({ ref, original, recent, omittedAttempts }) => ({ ref, original, recent, omittedAttempts })),
+    claim, recentOutput, limitations, omittedOlderItems,
+  })
 }
 
 export async function review(
@@ -192,19 +199,23 @@ export async function review(
   signal: AbortSignal,
   { fetcher = fetch, environment = process.env, prompts = BUILTIN_PROMPTS,
     pricing, retrievalPricing, onUsage, onProgress, onDiagnostics, onRetry, sessionInstructions, observation = { review: randomUUID() }, retrieval, clarification,
-    steeringFollowUp }: ReviewerDependencies = {},
-): Promise<ReviewResult> {
+    steeringContext: context }: ReviewerDependencies = {},
+): Promise<VerdictResult> {
   // Production already shares a deadline with evidence collection. Direct
   // callers get the same bound, including all internal backoff and POSTs.
   if (remainingTime(signal) === Infinity) {
-    let worker: Promise<ReviewResult> | undefined
+    let worker: Promise<VerdictResult> | undefined
     try {
       return await withDeadline(signal, config.timeoutMs, (bounded) =>
         worker = review(evidence, config, bounded, { fetcher, environment, prompts, pricing, retrievalPricing, onUsage, onProgress, onDiagnostics, onRetry,
-          sessionInstructions, observation, retrieval, clarification, steeringFollowUp }))
+          sessionInstructions, observation, retrieval, clarification, steeringContext: context }))
     } finally { await worker?.catch(() => {}) }
   }
   const key = modelApiKey(config, environment)
+  const steering = config.autoRejectSteering
+  const steeringContext = steering && context?.issues.length ? verdictContext(context) : undefined
+  const offered = steeringContext?.issues.map(issue => issue.ref)
+  const chains = steeringContext !== undefined
   const observe = (event: ReviewAttemptEvent) => {
     try { void Promise.resolve(observation.observe?.(event)).catch(() => {}) } catch {}
   }
@@ -233,10 +244,10 @@ export async function review(
   const messages = [
     { role: "system", content: [prompt.instructions, ...(config.autoApprove && config.extraCareful ? [prompts.extraCareful] : []),
       ...(sessionInstructions ? [sessionInstructionsPrompt(sessionInstructions)] : []),
-      ...(config.autoRejectSteering ? [prompts.steering] : []), reviewContract(config.autoRejectSteering),
-      ...(steeringFollowUp ? [STEERING_FOLLOW_UP_CONTRACT] : [])].join("\n\n") },
+      ...(steering ? [prompts.steering] : []), reviewContract(steering, chains),
+      ...(chains ? [STEERING_FOLLOW_UP_CONTRACT] : [])].join("\n\n") },
     { role: "user", content: JSON.stringify({ ...evidence, limitations: [...evidence.limitations, ...extra], retrieval: section,
-      ...(steeringFollowUp ? { steeringFollowUp } : {}) }) },
+      ...(chains ? { steeringContext } : {}) }) },
   ]
   const transport = chatTransport("Reviewer", config, { fetcher, pricing, onUsage, onRetry, observe, review: observation.review }, prior)
   let corrections = 0
@@ -245,8 +256,10 @@ export async function review(
   let retry: "initial" | "transport" | "format" = "initial"
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted()
-    const progress = (phase: ReviewProgress["phase"], preview?: AssessmentPreview, ordinal = attempt) => {
+    let previewActive = false
+    const progress = (phase: VerdictProgress["phase"], preview?: VerdictPreview, ordinal = attempt) => {
       if (signal.aborted) return
+      previewActive = !!preview
       try { void Promise.resolve(onProgress?.({ attempt: ordinal, phase, ...(preview ? { preview: { ...preview } } : {}) })).catch(() => {}) }
       catch { /* Observational callbacks cannot change review outcomes. */ }
     }
@@ -264,15 +277,15 @@ export async function review(
         ownership.track(cancelBody(response))
         throw httpFailure(response)
       }
-      let assessment: StreamingAssessment
-      if (config.stream) assessment = await streamedAssessment(response, signal, ownership, accounting, {
+      const assessment = new StreamingAssessment({ steering, offered })
+      if (config.stream) await streamedAssessment(response, signal, ownership, accounting, assessment, {
         progress: preview => {
           if (typeof preview?.safe === "boolean") diagnose?.("first-rating")
           progress("streaming", preview)
         },
         content: () => { contentStarted = true; diagnose?.("first-content") },
         firstReasoning: () => progress("thinking"),
-      }, config.autoRejectSteering)
+      })
       else {
         let envelope: unknown
         try { envelope = JSON.parse(await responseText(response, signal, ownership)) }
@@ -295,15 +308,15 @@ export async function review(
           throw new Error("Reviewer API did not return a text assessment")
         }
         if (message.content) { contentStarted = true; diagnose?.("first-content") }
-        assessment = new StreamingAssessment({ steering: config.autoRejectSteering })
         assessment.push(message.content)
         if (diagnose && typeof assessment.preview()?.safe === "boolean") diagnose("first-rating")
       }
       reviewStage(signal, "Assessment validation")
       try {
-        let result: Assessment
+        let result: VerdictResult
         try { result = assessment.finish() } finally { diagnose?.("final-validation") }
-        if (config.stream) progress("streaming", { ...result, reasonComplete: true, ...(config.autoRejectSteering ? { steeringComplete: true } : {}) })
+        if (config.stream) progress("streaming", { ...result, reasonComplete: true,
+          ...(steering && { steeringComplete: true }), ...(result.chain && { chainComplete: true }) })
         signal.throwIfAborted()
         return { ...result, toolCalls, metadata: {
           review: observation.review, kind: evidence.kind, configuredModel: config.model, provider: config.baseURL,
@@ -312,10 +325,11 @@ export async function review(
       }
       catch (error) {
         if (!(error instanceof AssessmentFormatError)) throw error
+        if (previewActive) progress("streaming")
         if (corrections++ === config.formatRetries) throw new Error("Reviewer response format invalid after configured attempts")
         messages.push(
           { role: "assistant", content: assessment.content },
-          { role: "user", content: correctionPrompt(error.message, config.autoRejectSteering) },
+          { role: "user", content: correctionPrompt(error.message, steering, chains) },
         )
       }
     }
@@ -327,6 +341,7 @@ export async function review(
       }
       retry = "format"
     } catch (error) {
+      if (previewActive) progress("streaming")
       if (contentStarted && !(error instanceof AssessmentStreamError)) throw error
       if (!await retries.wait(error, signal, () => {
         startedAttempt = attempt + 1

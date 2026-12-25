@@ -23,11 +23,12 @@ async function review(...args: Parameters<typeof reviewWithMetadata>) {
   assert.equal(metadata.provider, args[1].baseURL)
   return result
 }
-import { BUILTIN_PROMPTS, CORRECTION, correctionPrompt, loadPrompts, reviewContract } from "../src/prompts.js"
+import { BUILTIN_PROMPTS, CORRECTION, correctionPrompt, loadPrompts, reviewContract, STEERING_FOLLOW_UP_CONTRACT } from "../src/prompts.js"
 import { attachHostConversation, collectHostOperation } from "../src/host-evidence.js"
 import { FileAccess } from "../src/file-access.js"
 import { parseAssessment, shellEvidence, editEvidence, directoryEvidence, nativeInvocation, verdictEvidence } from "./review-fixtures.js"
-import type { ReviewProgress } from "../src/types.js"
+import type { ReviewAttemptEvent, ReviewProgress, VerdictProgress } from "../src/types.js"
+import type { SteeringContext } from "../src/steering-chains.js"
 import { usageText, type Usage } from "../src/usage.js"
 import { lifetimeCost } from "../src/lifetime.js"
 import { DatabaseSync } from "node:sqlite"
@@ -1498,4 +1499,135 @@ test("steering mode appends the steering prompt and contract, corrects with the 
   await review(evidence, plain.config, signal(), { environment: {} })
   assert.equal(plain.requests[0]!.body.messages[0].content, [BUILTIN_PROMPTS.shell.instructions, reviewContract(false)].join("\n\n"))
   assert.doesNotMatch(plain.requests[0]!.body.messages[0].content, /"steering"/)
+})
+
+function chainContext(): SteeringContext {
+  return {
+    issues: ["R-7BF014", "R-39AC02"].map(ref => ({ ref, recent: [], original: {
+      operation: { category: "shell", tool: "shell", input: { command: "prior-operation" } },
+      reason: "Prior concern.", steering: "Please narrow it.",
+    } })),
+    claim: { status: "present", refs: ["R-ABCDEF"], liveRefs: [], explanation: "Unverified claim." },
+    recentOutput: [{ type: "text", text: "Earlier output." }], omittedOlderItems: 1,
+  }
+}
+
+test("only enabled steering with open issues requests a chain and accepts it in one verdict POST", async () => {
+  for (const stream of [false, true]) for (const steering of [false, true]) for (const open of [false, true]) {
+    const config = { ...streamConfig(), stream, autoRejectSteering: steering }
+    const steeringContext = open ? chainContext() : { ...chainContext(), issues: [] }
+    const chains = steering && open
+    const bodies: any[] = []
+    const content = JSON.stringify({ safe: false, ...(chains && { chain: "uncertain" }), reason: "Concern.",
+      ...(steering && { steering: "Please stop." }), desc: "Details." })
+    const result = await review(evidence, config, signal(), { steeringContext, fetcher: async (_, init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      return stream ? streamText(event(chunk(content, "stop")) + done) : new Response(envelope(content))
+    } })
+    assert.equal(bodies.length, 1)
+    assert.equal(bodies[0].tools, undefined)
+    assert.equal(bodies[0].messages[0].content, [BUILTIN_PROMPTS.shell.instructions,
+      ...(steering ? [BUILTIN_PROMPTS.steering] : []), reviewContract(steering, chains),
+      ...(chains ? [STEERING_FOLLOW_UP_CONTRACT] : [])].join("\n\n"))
+    assert.deepEqual(JSON.parse(bodies[0].messages[1].content), { ...verdictEvidence(evidence, config), ...(chains && { steeringContext }) })
+    assert.deepEqual(result, { safe: false, reason: "Concern.", desc: "Details.",
+      ...(steering && { steering: "Please stop." }), ...(chains && { chain: { kind: "uncertain" } }) })
+  }
+})
+
+test("a late chain quote publishes readiness before desc, with no unvalidated token prefixes", async () => {
+  let writer!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(value) { writer = value } })
+  const progress: VerdictProgress[] = []
+  const pending = review(evidence, { ...streamConfig(), autoRejectSteering: true }, signal(), {
+    steeringContext: chainContext(), fetcher: async () => new Response(body, { headers: { "Content-Type": "text/event-stream" } }),
+    onProgress: value => {
+      progress.push(structuredClone(value))
+      if (value.preview?.chain) value.preview.chain = { kind: "new" }
+    },
+  })
+  writer.enqueue(Buffer.from(event(chunk('{"safe":false,"reason":"r","steering":"s","chain":"retry:R-7BF01'))
+    + event(chunk("\\u0034"))))
+  await settle()
+  const readyText = { safe: false, reason: "r", reasonComplete: true, steering: "s", steeringComplete: true }
+  assert.deepEqual(progress.at(-1)?.preview, readyText)
+  assert.doesNotMatch(JSON.stringify(progress), /chain|retry:|R-7BF/)
+  writer.enqueue(Buffer.from(event(chunk('"'))))
+  await settle()
+  const chain = { kind: "retry", ref: "R-7BF014" }
+  assert.deepEqual(progress.at(-1), { attempt: 0, phase: "streaming", preview: { ...readyText, chain, chainComplete: true } })
+  writer.enqueue(Buffer.from(event(chunk(',"desc":"d"}', "stop")) + done))
+  writer.close()
+  assert.deepEqual(await pending, { safe: false, reason: "r", steering: "s", desc: "d", chain })
+  assert.deepEqual(progress.at(-1)?.preview, { ...readyText, chain, chainComplete: true, desc: "d" })
+})
+
+test("chain corrections use the original verdict snapshot and keep it out of retrieval, clarification and accounting", async () => {
+  for (const stream of [false, true]) {
+    const context = chainContext()
+    const steeringContext = { ...context, boundaries: ["private-boundary"],
+      issues: context.issues.map(issue => ({ ...issue, ordinal: 17, revision: 42 })) }
+    const bodies: any[] = [], questions: string[] = [], attempts: ReviewAttemptEvent[] = [], diagnostics: unknown[] = []
+    const progress: VerdictProgress[] = []
+    const tool = (name: string, args: unknown) => Response.json({ choices: [{ index: 0, finish_reason: "tool_calls",
+      message: { role: "assistant", content: null, tool_calls: [{ id: name, type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] })
+    const bad = '{"safe":false,"chain":"retry:R-ABCDEF","reason":"r","steering":"s","desc":"d"}'
+    const good = '{"chain":"resolve:R-39AC02,R-7BF014","reason":"r","steering":null,"desc":"d","safe":true}'
+    const result = await reviewWithMetadata(evidence, { ...streamConfig(), stream, autoRejectSteering: true }, signal(), {
+      steeringContext, retrieval: { execute: async () => assert.fail("unexpected file inspection") },
+      clarification: { ask: async prompt => { questions.push(prompt); return "Answer." } },
+      observation: { review: "review", observe: value => attempts.push(value) },
+      onProgress: value => { progress.push(value) }, onDiagnostics: value => { diagnostics.push(value) },
+      fetcher: async (_, init) => {
+        bodies.push(JSON.parse(String(init?.body)))
+        if (bodies.length === 1) {
+          steeringContext.issues[0]!.ref = "R-ABCDEF"
+          return tool("ask_context", { questions: "Why?" })
+        }
+        if (bodies.length === 2) return tool("finish", { items: ["c1"] })
+        const content = bodies.length === 3 ? bad : good
+        return stream ? streamText(event(chunk(content, "stop")) + done) : new Response(envelope(content))
+      },
+    })
+    assert.equal(bodies.length, 4)
+    assert.equal(questions.length, 1)
+    assert.match(questions[0]!, /pendingOperation/)
+    assert.doesNotMatch(JSON.stringify([bodies.slice(0, 2), questions, attempts, diagnostics, result.metadata, evidence]),
+      /steeringContext|R-7BF014|R-ABCDEF|prior-operation|Prior concern|Unverified claim|Earlier output/)
+    assert.doesNotMatch(JSON.stringify(bodies), /private-boundary|"ordinal"|"revision"/)
+    const initial = bodies[2].messages, corrected = bodies[3].messages
+    assert.deepEqual(JSON.parse(initial[1].content).steeringContext, context)
+    assert.deepEqual(corrected, [...initial, { role: "assistant", content: bad },
+      { role: "user", content: correctionPrompt("Invalid chain selection for the rating or offered references", true, true) }])
+    assert.match(corrected[3].content, /"chain"/)
+    assert.deepEqual(attempts.filter(e => e.type === "dispatched").map(e => e.retry), ["initial", "initial", "initial", "format"])
+    assert.deepEqual(attempts.filter(e => e.type === "finalized").map(e => e.attempt),
+      attempts.filter(e => e.type === "dispatched").map(e => e.attempt))
+    assert.equal(result.metadata?.review, "review")
+    assert.equal(result.toolCalls, 1)
+    assert.deepEqual(result.chain, { kind: "resolve", refs: ["R-39AC02", "R-7BF014"] })
+    assert.ok(result.chain?.kind === "resolve" && Object.isFrozen(result.chain.refs))
+    assert.ok(progress.some(p => p.phase === "retrying" && p.attempt === 1 && !p.preview))
+    assert.ok(progress.every(p => !p.preview?.chain || (stream && p.attempt === 1 && p.preview.chainComplete)))
+  }
+})
+
+test("missing or invalid chain selections respect zero format retries and clear rejected streaming previews", async () => {
+  for (const stream of [false, true]) for (const suffix of ["", ',"chain":"retry:R-ABCDEF"', ',"chain":"new","chain":"uncertain"']) {
+    const progress: VerdictProgress[] = []
+    let calls = 0
+    const start = '{"safe":false,"reason":"r","steering":"s","desc":"d"'
+    await assert.rejects(review(evidence, { ...streamConfig(), stream, autoRejectSteering: true, formatRetries: 0 }, signal(), {
+      steeringContext: chainContext(), onProgress: value => { progress.push(value) },
+      fetcher: async () => {
+        calls++
+        return stream ? streamText(event(chunk(start)) + event(chunk(suffix + "}", "stop")) + done)
+          : new Response(envelope(start + suffix + "}"))
+      },
+    }), { message: "Reviewer response format invalid after configured attempts" })
+    assert.equal(calls, 1)
+    assert.equal(progress.at(-1)?.preview, undefined)
+    assert.equal(progress.some(p => p.preview?.safe === false), stream)
+    assert.ok(progress.every(p => !p.preview?.chain))
+  }
 })

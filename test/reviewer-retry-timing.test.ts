@@ -6,10 +6,55 @@ import { review } from "../src/reviewer.js"
 import { withDeadline } from "../src/deadline.js"
 import { shellEvidence } from "./review-fixtures.js"
 import { reviewerClock as clock } from "./reviewer-clock.js"
+import type { VerdictProgress } from "../src/types.js"
 
 const evidence = shellEvidence()
 const config = parseConfig({ baseURL: "http://fixture.invalid/v1", model: "fixture", timeoutMs: 5000, formatRetries: 0 })
 const success = () => Response.json({ choices: [{ message: { content: '{"safe":true,"reason":"Decisive reason.","desc":"Recovered."}' } }] })
+
+test("a chain format correction shares the two transport backoffs and never reuses an earlier selection", async t => {
+  const time = clock(t), bodies: string[] = [], progress: VerdictProgress[] = []
+  const stream = (content: string, finish_reason: string) => {
+    const frame = { choices: [{ index: 0, delta: { content }, finish_reason: null }] }
+    const finish = { choices: [{ index: 0, delta: {}, finish_reason }] }
+    return new Response(`data: ${JSON.stringify(frame)}\n\ndata: ${JSON.stringify(finish)}\n\ndata: [DONE]\n\n`,
+      { headers: { "Content-Type": "text/event-stream" } })
+  }
+  const prior = '{"safe":false,"chain":"retry:R-7BF014","reason":"r","steering":"s"'
+  const malformed = '{"safe":false,"chain":"new","reason":"r","steering":"s","desc":""}'
+  const pending = review(evidence, { ...config, stream: true, autoRejectSteering: true, formatRetries: 1 }, new AbortController().signal, {
+    steeringContext: { issues: [{ ref: "R-7BF014", recent: [], original: {
+      operation: { category: "shell", tool: "shell", input: { command: "pwd" } },
+    } }], claim: { status: "missing" }, recentOutput: [] },
+    onProgress: value => { progress.push(value) },
+    fetcher: async (_, init) => {
+      bodies.push(String(init?.body))
+      if (bodies.length === 1) return stream(prior, "length")
+      if (bodies.length === 2) return stream(malformed, "stop")
+      if (bodies.length === 3) return new Response(null, { status: 503 })
+      return stream('{"safe":true,"chain":"none","reason":"r","steering":null,"desc":"d"}', "stop")
+    },
+  })
+  await settle()
+  for (const [attempt, delay] of [[1, 250], [3, 500]] as const) {
+    assert.deepEqual(progress.at(-1), { phase: "retrying", attempt })
+    time.advance(delay - 1)
+    await settle()
+    assert.equal(bodies.length, attempt)
+    time.advance(1)
+    await settle()
+  }
+  assert.deepEqual((await pending).chain, { kind: "none" })
+  assert.equal(bodies.length, 4)
+  assert.equal(time.sleep.mock.callCount(), 2)
+  assert.equal(bodies[0], bodies[1])
+  assert.equal(bodies[2], bodies[3])
+  assert.equal(JSON.parse(bodies[2]!).messages[2].content, malformed)
+  assert.deepEqual(progress.filter(p => p.preview?.chain).map(p => [p.attempt, p.preview?.chain?.kind]),
+    [[0, "retry"], [1, "new"], [3, "none"], [3, "none"]])
+  for (const attempt of [0, 1])
+    assert.deepEqual(progress.filter(p => p.attempt === attempt).at(-1), { attempt, phase: "streaming" })
+})
 
 for (const kind of ["seconds", "date"]) test(`review POST waits for the exact Retry-After ${kind} boundary`, async t => {
   const time = clock(t), requests: RequestInit[] = []

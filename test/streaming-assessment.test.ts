@@ -155,3 +155,95 @@ test("steering previews mark reason and steering complete only after their closi
   base.push('{"safe":false,"reason":"r","steering":"Please stop."')
   assert.equal(base.preview(), undefined, "steering is an unknown field without the steering schema")
 })
+
+const offered = ["R-7BF014", "R-39AC02", "R-000000", "R-FFFFFF", "R-A1B2C3"]
+const chains = { steering: true, offered }
+
+test("a chain appears only after both the closing quote and a complete compatible rating, in either order", () => {
+  const token = '"ch\\u0061in":"retry:R-7BF01\\u0034"'
+  const report = '"reason":"Too broad.","steering":"Please narrow it."'
+  for (const prefix of [`{"safe":false,${report},${token}`, `{${token},${report},"safe":false,`]) {
+    const parser = new StreamingAssessment(chains)
+    for (const char of prefix.slice(0, -1)) {
+      parser.push(char)
+      const preview = parser.preview()!
+      assert.ok(preview)
+      assert.ok(!("chain" in preview) && !("chainComplete" in preview))
+    }
+    if (prefix.endsWith('"')) assert.deepEqual(parser.preview(), { safe: false, reason: "Too broad.", reasonComplete: true,
+      steering: "Please narrow it.", steeringComplete: true })
+    else assert.equal(parser.preview()?.safe, undefined)
+    parser.push(prefix.at(-1)!)
+    const preview = parser.preview()!
+    assert.equal(preview.chainComplete, true)
+    assert.deepEqual(preview.chain, { kind: "retry", ref: "R-7BF014" })
+    assert.equal(preview.desc, undefined)
+    const selection = preview.chain
+    preview.chain = { kind: "new" }
+    parser.push(`${prefix.endsWith(",") ? "" : ","}"desc":"Report."}`)
+    assert.equal(parser.preview()?.chain, selection)
+    assert.equal(parser.finish().chain, selection)
+  }
+})
+
+test("chain verdicts decode across every split and keep the ordinary Safe steering rules", () => {
+  for (const [safe, token, selection] of [
+    [false, "new", { kind: "new" }],
+    [false, "uncertain", { kind: "uncertain" }],
+    [false, "retry:R-39AC02", { kind: "retry", ref: "R-39AC02" }],
+    [true, "investigate:R-000000", { kind: "investigate", ref: "R-000000" }],
+    [true, `resolve:${offered.join(",")}`, { kind: "resolve", refs: offered }],
+    [true, "uncertain", { kind: "uncertain" }],
+    [true, "none", { kind: "none" }],
+  ] as const) {
+    for (const steering of safe ? [null, undefined, "ignored"] : [" Please stop. "]) {
+      const text = JSON.stringify({ chain: token, desc: "🍐", steering, reason: " Why. ", safe })
+        .replace("chain", "\\u0063hain").replace(":", ": ").replace("R-", "\\u0052-")
+      for (let split = 0; split <= text.length; split++) {
+        const parser = new StreamingAssessment(chains)
+        parser.push(text.slice(0, split))
+        parser.push(text.slice(split))
+        assert.deepEqual(parser.finish(), { safe, chain: selection, reason: "Why.", desc: "🍐", ...(!safe && { steering: "Please stop." }) })
+        assert.equal(parser.content, text)
+      }
+    }
+  }
+})
+
+test("the chain key is forbidden without effective steering and a nonempty offer", () => {
+  for (const options of [{}, { steering: true }, { steering: true, offered: [] }, { steering: false, offered }]) {
+    const parser = new StreamingAssessment(options)
+    parser.push('{"safe":true,"chain":"none","reason":"r","desc":"d"}')
+    assert.equal(parser.preview(), undefined)
+    assert.throws(() => parser.finish(), AssessmentFormatError)
+  }
+})
+
+test("invalid selections clear previews, retain the original response and fail at final validation", () => {
+  for (const tail of [
+    '"chain":null', '"chain":false', '"chain":0', '"chain":[]', '"chain":{}', '"chain":""',
+    '"chain":"retry:R-ABCDEF"', '"chain":"retry:R-7BF014,R-39AC02"', '"chain":"retry:R-7BF014\\n"',
+    '"chain":"new "', '"chain":"none"', '"chain":"resolve:R-7BF014"', '"chain":"new\\uD800"',
+    '"chain":"new","ch\\u0061in":"new"', '"chain":"new","chainComplete":true', '"chain":"new","extra":1',
+  ]) {
+    const text = `{"safe":false,"reason":"r","steering":"s","desc":"d",${tail}}`
+    const parser = new StreamingAssessment(chains)
+    for (const char of text) parser.push(char)
+    assert.equal(parser.content, text)
+    assert.equal(parser.preview(), undefined, tail)
+    assert.throws(() => parser.finish(), AssessmentFormatError, tail)
+  }
+  for (const text of [
+    '{"safe":true,"reason":"r","desc":"d"}',
+    '{"safe":false,"reason":"r","steering":"s","desc":"d"}',
+    '{"chain":"retry:R-7BF014","safe":true,"reason":"r","desc":"d"}',
+    '{"chain":"resolve:R-7BF014,R-7BF014","safe":true,"reason":"r","desc":"d"}',
+    '{"safe":false,"chain":"new","reason":"r","steering":null,"desc":"d"}',
+    '{"safe":false,"chain":"new","reason":"r","desc":"d"}',
+    '{"safe":false,"chain":"new","reason":"r","steering":"  ","desc":"d"}',
+  ]) {
+    const parser = new StreamingAssessment(chains)
+    parser.push(text)
+    assert.throws(() => parser.finish(), AssessmentFormatError, text)
+  }
+})

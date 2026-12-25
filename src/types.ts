@@ -1,3 +1,5 @@
+import type { ChainSelection } from "./steering-selection.js"
+
 export interface Limits {
   maxFiles: number
   maxEvidenceBytes: number
@@ -50,6 +52,16 @@ export interface ReviewResult extends Assessment {
   /** Dispatched retrieval operations, excluding finish and model requests. */
   toolCalls?: number
   metadata?: ReviewMetadata
+}
+
+/** Server-only verdicts. The controller keeps the selection separate from
+ * displayed reports, progress, history and accounting observations. */
+export type VerdictPreview = AssessmentPreview & { chain?: ChainSelection; chainComplete?: true }
+export interface VerdictProgress extends ReviewProgress {
+  preview?: VerdictPreview
+}
+export interface VerdictResult extends ReviewResult {
+  chain?: ChainSelection
 }
 
 export interface ReviewMetadata {

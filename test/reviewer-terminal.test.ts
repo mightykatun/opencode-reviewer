@@ -28,6 +28,10 @@ const refusals = [
   ["function delta", frame({ function_call: { name: "fixture", arguments: "" } })],
 ] as const
 
+const steeringContext = { issues: [{ ref: "R-7BF014", original: {
+  operation: { category: "shell", tool: "shell", input: { command: "pwd" } },
+}, recent: [] }], claim: { status: "missing" }, recentOutput: [] } as const
+
 function fixture(parts: readonly Uint8Array[], options: { stall?: boolean; disconnect?: boolean } = {}) {
   let index = 0, pulls = 0, cancels = 0, calls = 0, retries = 0
   const progress: ReviewProgress[] = [], observed: Usage[] = [], attempts: ReviewAttemptEvent[] = []
@@ -62,6 +66,49 @@ function finalized(f: ReturnType<typeof fixture>, value?: Usage) {
   assert.deepEqual(f.attempts[1]!.type === "finalized" ? f.attempts[1]!.usage : undefined, value)
   assert.ok(f.progress.every(value => value.attempt === 0 && value.phase !== "retrying"))
 }
+
+test("terminal rejection clears a completed chain selection before draining usage and suppresses late content", async () => {
+  const prefix = frame({ content: '{"safe":false,"reason":"r","steering":"s","chain":"retry:R-7BF014"' })
+  const tail = frame({ content: ',"desc":"Late."}' }, "stop")
+  for (const [, rejection] of refusals) {
+    const f = fixture([Buffer.from(prefix + rejection), Buffer.from((rejection.includes('"finish_reason":null') ? tail : "") + usage + done)])
+    await assert.rejects(review(evidence, { ...config, autoRejectSteering: true }, new AbortController().signal,
+      { ...f.dependencies, steeringContext }), /text assessment stream/)
+    finalized(f, expected)
+    assert.deepEqual(f.progress, [{ attempt: 0, phase: "evaluating" },
+      { attempt: 0, phase: "streaming", preview: { safe: false, reason: "r", reasonComplete: true, steering: "s",
+        steeringComplete: true, chain: { kind: "retry", ref: "R-7BF014" }, chainComplete: true } },
+      { attempt: 0, phase: "streaming" }])
+    assert.doesNotMatch(JSON.stringify(f.attempts), /R-7BF014|chain|Late\./)
+  }
+})
+
+test("a duplicate chain field revokes the preview immediately and defers format failure until usage and EOF", async () => {
+  let writer!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(value) { writer = value } })
+  const progress: ReviewProgress[] = [], observed: Usage[] = []
+  let calls = 0, settled = false
+  const pending = review(evidence, { ...config, autoRejectSteering: true, formatRetries: 0 }, new AbortController().signal, {
+    steeringContext, onProgress: value => { progress.push(value) }, onUsage: value => { observed.push(value) },
+    fetcher: async () => { calls++; return new Response(body, { headers: { "Content-Type": "text/event-stream" } }) },
+  })
+  const rejected = assert.rejects(pending, /format invalid/).then(() => { settled = true })
+  writer.enqueue(Buffer.from(frame({ content: '{"safe":false,"chain":"new","reason":"r","steering":"s"' })
+    + frame({ content: ',"ch\\u0061in":"uncertain","desc":"d"}' }, "stop")))
+  await settle()
+  assert.deepEqual(progress[1]?.preview, { safe: false, reason: "r", reasonComplete: true, steering: "s",
+    steeringComplete: true, chain: { kind: "new" }, chainComplete: true })
+  assert.deepEqual(progress.at(-1), { attempt: 0, phase: "streaming" })
+  writer.enqueue(Buffer.from(usage + done))
+  await settle()
+  assert.equal(settled, false)
+  assert.deepEqual(observed, [])
+  writer.close()
+  await rejected
+  assert.equal(calls, 1)
+  assert.deepEqual(observed, [expected])
+  assert.equal(body.locked, false)
+})
 
 for (const [name, rejection] of refusals) test(`terminal ${name} clears previews and drains usage at every byte split`, async () => {
   // Cumulative usage replaces values. Before a finish, subsequent assessment JSON

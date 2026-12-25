@@ -1,4 +1,5 @@
-import type { Assessment, AssessmentPreview } from "./types.js"
+import { parseSelection, type ChainSelection } from "./steering-selection.js"
+import type { Assessment, AssessmentPreview, VerdictPreview } from "./types.js"
 
 export const MAX_ASSESSMENT_BYTES = 65536
 export class AssessmentFormatError extends Error {}
@@ -8,14 +9,18 @@ type TextField = "reason" | "desc" | "steering"
 const whitespace = (char: string) => char === " " || char === "\t" || char === "\r" || char === "\n"
 const escapes: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" }
 
-/** Single-pass lexer for the fixed verdict contract: safe, reason and desc, plus an
- * steering when enabled and Unsafe. Safe may omit steering or return null. Syntax failures are retained
- * until finish(), so transport can still consume terminal usage. Resource limits fail
- * immediately. Previews contain decoded Unicode scalar prefixes, never unfinished
- * escapes/surrogates, and mark reason/steering complete only after their closing token.
+/** Single-pass lexer for the verdict contracts. Syntax failures are retained until
+ * finish() so transport can still consume terminal usage. Resource limits fail
+ * immediately. Previews contain decoded Unicode scalar prefixes for report text.
+ * A chain selection needs both a closed string and a compatible complete rating.
  */
 export class StreamingAssessment {
-  constructor(private options: { steering?: boolean } = {}) {}
+  private readonly steering: boolean
+  private readonly offered?: readonly string[]
+  constructor({ steering = false, offered }: { steering?: boolean; offered?: readonly string[] } = {}) {
+    this.steering = steering
+    if (steering && offered?.length) this.offered = [...offered]
+  }
   private state: State = "start"
   private error?: AssessmentFormatError
   private parts: string[] = []
@@ -30,12 +35,15 @@ export class StreamingAssessment {
   private literal = ""
   private literalIndex = 0
   private value: Omit<AssessmentPreview, "steering"> & { steering?: string | null } = {}
+  private chainToken?: string
+  private chain?: ChainSelection
 
   get content(): string { return this.parts.join("") }
-  preview(): AssessmentPreview | undefined {
+  preview(): VerdictPreview | undefined {
     if (this.error) return undefined
     const { steering, ...rest } = this.value
-    return { ...rest, ...(typeof steering === "string" ? { steering } : {}) }
+    return { ...rest, ...(typeof steering === "string" ? { steering } : {}),
+      ...(this.chain && { chain: this.chain, chainComplete: true }) }
   }
 
   push(chunk: string): void {
@@ -55,7 +63,7 @@ export class StreamingAssessment {
     if (chunk) this.parts.push(chunk)
   }
 
-  finish(): Assessment {
+  finish(): Assessment & { chain?: ChainSelection } {
     if (this.error) throw this.error
     if (this.state !== "done") throw new AssessmentFormatError("Invalid JSON")
     if (!this.fields.has("safe") || !this.fields.has("reason") || !this.fields.has("desc")
@@ -64,13 +72,21 @@ export class StreamingAssessment {
     }
     // Unsafe steering-mode verdicts need actionable text. Safe ignores steering.
     const steering = !this.value.safe && typeof this.value.steering === "string" ? this.value.steering.trim() : ""
-    if (this.options.steering && !this.value.safe && !steering)
+    if (this.steering && !this.value.safe && !steering)
       throw new AssessmentFormatError("Unsafe assessments require nonempty steering when steering is enabled")
-    return { safe: this.value.safe, reason: this.value.reason.trim(), desc: this.value.desc.trim(), ...(steering ? { steering } : {}) }
+    if (this.offered && !this.chain) throw new AssessmentFormatError("Missing chain selection")
+    return { safe: this.value.safe, reason: this.value.reason.trim(), desc: this.value.desc.trim(),
+      ...(steering ? { steering } : {}), ...(this.chain && { chain: this.chain }) }
   }
 
   private invalid(): never { throw new AssessmentFormatError("Invalid JSON") }
   private schema(): never { throw new AssessmentFormatError("Invalid assessment fields or types") }
+
+  private select() {
+    if (!this.offered || this.chainToken === undefined || this.value.safe === undefined) return
+    this.chain = parseSelection(this.chainToken, this.value.safe, this.offered)
+    if (!this.chain) throw new AssessmentFormatError("Invalid chain selection for the rating or offered references")
+  }
 
   private decoded(char: string): void {
     const code = char.charCodeAt(0)
@@ -85,7 +101,7 @@ export class StreamingAssessment {
       if (code >= 0xdc00 && code <= 0xdfff) this.invalid()
       this.text += char
     }
-    if (this.state === "value-string") this.value[this.key as TextField] = this.text
+    if (this.state === "value-string" && this.key !== "chain") this.value[this.key as TextField] = this.text
   }
 
   private string(char: string): void {
@@ -106,13 +122,15 @@ export class StreamingAssessment {
       if (this.high) this.invalid()
       if (this.state === "key-string") {
         if (this.fields.has(this.text)) throw new AssessmentFormatError("Duplicate assessment field")
-        if (!["safe", "reason", "desc", ...(this.options.steering ? ["steering"] : [])].includes(this.text)) this.schema()
+        if (!["safe", "reason", "desc"].includes(this.text) && !(this.steering && this.text === "steering")
+          && !(this.offered && this.text === "chain")) this.schema()
         this.key = this.text
         this.fields.add(this.key)
         this.state = "colon"
       } else {
         if (this.key === "reason") this.value.reasonComplete = true
         if (this.key === "steering") this.value.steeringComplete = true
+        if (this.key === "chain") { this.chainToken = this.text; this.select() }
         this.state = "after-value"
       }
     } else {
@@ -131,7 +149,7 @@ export class StreamingAssessment {
       // A complete spelling alone is not a token boundary (truex must never preview Safe).
       if (!whitespace(char) && char !== "," && char !== "}") this.invalid()
       if (this.literal === "null") { this.value.steering = null; this.value.steeringComplete = true }
-      else this.value.safe = this.literal === "true"
+      else { this.value.safe = this.literal === "true"; this.select() }
       this.state = "after-value"
     }
     if (whitespace(char)) return
@@ -161,7 +179,7 @@ export class StreamingAssessment {
         } else {
           if (char !== '"') this.schema()
           this.text = ""
-          this.value[this.key as TextField] = ""
+          if (this.key !== "chain") this.value[this.key as TextField] = ""
           this.state = "value-string"
         }
         return
