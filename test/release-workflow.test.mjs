@@ -47,7 +47,7 @@ test("workflow separates read-only validation from artifact-only privileged publ
 })
 
 test("workflow pins every action to the remotely verified release commit", () => {
-  const verified = { checkout: "3d3c42e5aac5ba805825da76410c181273ba90b1", "setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1",
+  const verified = { checkout: "3d3c42e5aac5ba805825da76410c181273ba90b1", "setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
     "upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9", "download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333" }
   const actions = [...workflow.matchAll(/uses: actions\/([\w-]+)@(\S+)/g)]
   assert.equal(actions.length, 7)

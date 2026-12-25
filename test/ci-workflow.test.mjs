@@ -19,7 +19,7 @@ test("extended host checks are explicitly manual, read-only, and use the Node fl
   assert.match(workflow, /persist-credentials: false/)
   assert.match(workflow, /node: \["26\.4\.0", "26"\]/)
   assert.match(workflow, /node-version: \$\{\{ matrix\.node \}\}/)
-  const pins = { checkout: "3d3c42e5aac5ba805825da76410c181273ba90b1", "setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1",
+  const pins = { checkout: "3d3c42e5aac5ba805825da76410c181273ba90b1", "setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
     "upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9" }
   const actions = [...workflow.matchAll(/uses: actions\/([\w-]+)@(\S+)/g)]
   assert.equal(actions.length, 6)
