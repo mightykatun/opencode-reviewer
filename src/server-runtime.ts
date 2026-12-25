@@ -99,7 +99,7 @@ export interface ServerEngine {
 type EngineEvent =
   | { type: "refresh" | "stream.lost" | "stream.resumed" }
   | { type: "session.deleted"; sessionID: string }
-  | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject" }
+  | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject"; resetCap?: boolean }
 
 const soundKinds = notificationKinds
 const MAX_SOUND_BYTES = 4 * 1024 * 1024
@@ -444,9 +444,11 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     return true
   }) === true
   const resolveBirth = (key: string, birth: DecisionBirth) => {
-    if (withLedger(store => store.resolve(key, Date.now(), birth)) !== undefined) {
+    const resolved = withLedger(store => store.resolve(key, Date.now(), birth))
+    if (resolved !== undefined) {
       resolutionReceipts.delete(key)
       pendingResolutions.delete(key)
+      return resolved
     } else {
       withLedger(store => compact(store, pendingResolutions))
       if (pendingResolutions.size < MAX_TRACKED_IDS || pendingResolutions.has(key)) pendingResolutions.set(key, birth)
@@ -694,8 +696,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             try { accounting.reply?.({ sessionID, requestID, reply }) } catch {}
             followUps.replied(sessionID, requestID, reply)
             controller.permissionReplied(resolution)
-          }
-          eventOwners.delete(requestID)
+            eventOwners.delete(requestID)
+          } else if (event.resetCap) controller.resetSteeringCap(sessionID)
         } else if (event.type === "session.deleted") {
           const id = event.sessionID
           followUps.deleted(id)
@@ -841,7 +843,12 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               // match the exact incarnation witnessed by this reply.
               const row = event.location ? withLedger(store => store.read(key)) : undefined
               const birth = row ?? local
-              if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) resolveBirth(key, birth)
+              if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) {
+                // Carry only the first witnessed approval across an inventory or
+                // policy gap. This cannot confirm a write or release a tombstone.
+                const witnessed = local && local.owner === birth.owner && local.at === birth.at && !pendingResolutions.has(key)
+                if (resolveBirth(key, birth) && witnessed && data.reply !== "reject") fact.resetCap = true
+              }
             }
           } else if (event.type === "session.deleted") fact = { type: event.type, sessionID: event.data.sessionID }
           if (engine) engine.event(fact)

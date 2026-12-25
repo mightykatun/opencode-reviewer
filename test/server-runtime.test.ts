@@ -1149,6 +1149,56 @@ for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibl
   })
 }
 
+for (const race of ["once", "always", "drain", "foreign", "session", "id", "unwitnessed", "reject", "replay"]) {
+  test(`steering cap with a reply before inventory: ${race}`, async t => {
+    const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
+    const server = { ...serverPolicy, baseURL: await safeJudge(t, [], false), retrieval: false,
+      autoRejectSteering: true, autoApproveDelaySeconds: 60 }
+    const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, policy: { server } })
+    const ask = (id: string) => {
+      const request = shellRequest(id)
+      captureShell(f, request)
+      f.pending.push(request)
+      f.push(birth(id))
+    }
+    const old = f.runtime.engine()!
+    if (race === "replay") {
+      f.push(birth("manual"))
+      f.push(answer("manual"))
+      await until("first resolution", () => ledger.read(key("manual"))?.state === "resolved")
+    }
+    ask("first")
+    await until("first steerable", () => old.controller.expeditable("first"))
+    await old.controller.approveNow("first")
+    assert.equal(old.controller.checkpoint().steered?.get("ses_root"), 1)
+    const held = holdNextInventory(f)
+    void old.refresh.refresh()
+    await held.started
+    try {
+      if (race === "drain") {
+        await writeFile(f.policy, JSON.stringify({ server: { ...server, model: "replacement" } }))
+        await until("engine draining", () => !f.runtime.engine())
+      }
+      if (race !== "unwitnessed" && race !== "replay") f.push(birth("manual"))
+      const reply = answer(race === "id" ? "unknown" : "manual", race === "always" || race === "reject" ? race : "once")
+      if (race === "session") reply.data.sessionID = "another"
+      f.push({ ...reply, location: race === "foreign" ? { directory: "/other" }
+        : race === "once" || race === "unwitnessed" ? undefined : location })
+      f.push(birth("processed"))
+      await until("reply consumed", () => !!ledger.read(key("processed")))
+    } finally { held.release() }
+    await until("active engine", () => !!f.runtime.engine())
+    const current = f.runtime.engine()!
+    const reset = ["once", "always", "drain"].includes(race)
+    assert.equal(current.controller.checkpoint().steered?.has("ses_root"), !reset)
+    ask("next")
+    await until("next Unsafe", () => current.controller.views.some(v => v.request.id === "next" && v.status === "complete"))
+    assert.equal(current.controller.expeditable("next"), reset)
+    assert.deepEqual(f.replies.map(reply => reply.requestID), ["first"])
+    assert.deepEqual(f.runtime.snapshot().recent, [])
+  })
+}
+
 test("a new required sibling defers in-flight steering only for its own assistant step", async t => {
   const baseURL = await safeJudge(t, [], false), ledger = new DecisionLedger(new DatabaseSync(":memory:"))
   const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, policy: { server: { ...serverPolicy, baseURL,

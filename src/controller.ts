@@ -954,21 +954,24 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }
   }
 
+  /** A witnessed approval can precede inventory. It only resets the session cap. */
+  resetSteeringCap(sessionID: string) {
+    if (this.stopped || !this.steered.delete(sessionID)) return
+    let changed = false
+    for (const pending of this.entries.values()) {
+      if (pending.view.request.sessionID !== sessionID || pending.view.status !== "complete"
+        || pending.view.steerable || this.automatic(pending) !== "reject") continue
+      pending.view = { ...pending.view, steerable: true }
+      changed = true
+    }
+    if (changed) this.publish()
+  }
+
   /** Feed only events admitted by the connected host's location/epoch boundary.
    * Session and request ownership must both match; events carry no client ID. */
   permissionReplied(event: NativePermissionReply) {
     if (this.stopped || !this.nativeApproval) return
-    // Any approval in the session ends its run of consecutive steering rejections.
-    if ((event.decision === "once" || event.decision === "always") && this.steered.delete(event.sessionID)) {
-      let changed = false
-      for (const pending of this.entries.values()) {
-        if (pending.view.request.sessionID !== event.sessionID || pending.view.status !== "complete"
-          || pending.view.steerable || this.automatic(pending) !== "reject") continue
-        pending.view = { ...pending.view, steerable: true }
-        changed = true
-      }
-      if (changed) this.publish()
-    }
+    if (event.decision === "once" || event.decision === "always") this.resetSteeringCap(event.sessionID)
     const confirmation = [...this.approvalTransactions].find(transaction => transaction.dispatched && transaction.request.id === event.requestID)
     const entry = this.entries.get(event.requestID)
     if ((confirmation && confirmation.request.sessionID !== event.sessionID)
