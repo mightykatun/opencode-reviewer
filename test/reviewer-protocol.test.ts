@@ -29,6 +29,30 @@ test("the native default importer compiles every method, error and event schema"
   assert.equal(readIdentity(invalid), undefined)
 })
 
+test("control, instruction, history and sound RPCs retain their closed shapes and limits", () => {
+  const { control, instructions, history, sound } = reviewerRpc.methods
+  const command = { sessionID: "s", permissionID: "p", attempt: "a", action: "expedite" }
+  for (const [schema, valid, invalid] of [
+    [control.input, command, { ...command, action: "always" }],
+    [control.output, { result: "late" }, { result: "ignored" }],
+    [instructions.input, { sessionID: "s", set: "" }, { sessionID: "" }],
+    [instructions.output, { root: "s", text: "", limit: 0 }, { root: "s", text: "", limit: -1 }],
+    [history.input, { sessionID: "s", permission: { session: "child", permission: "p" } },
+      { sessionID: "s", permission: { session: "child" } }],
+    [sound.input, { kind: "steered" }, { kind: "steered", format: "ogg" }],
+    [sound.output, { data: "YQ==", format: "wav" }, { format: "wav" }],
+    [reviewerRpc.events.changed.schema, { revision: 0 }, { revision: 1.5 }],
+  ] as const) {
+    const decode = decoder(schema)
+    assert.deepEqual(decode(valid), valid)
+    assert.throws(() => decode(invalid))
+  }
+  assert.equal(decoder(sound.output)(null), null)
+  assert.equal(control.input.additionalProperties, false)
+  assert.deepEqual(control.input.required, Object.keys(command))
+  assert.deepEqual(instructions.input.properties.set, { type: "string", maxLength: 16 * 1024 * 1024 })
+})
+
 test("snapshot RPC validates identity, statuses, report progress and recent decisions", () => {
   const valid = accepts("snapshot")
   const request = { id: "p", sessionID: "s" }

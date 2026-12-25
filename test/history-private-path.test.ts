@@ -10,8 +10,8 @@ import { privateDatabase } from "../src/history-private-path.js"
 
 function fixture(t: TestContext) {
   const directory = fs.mkdtempSync(path.join(tmpdir(), "history-path-race-"))
-  const file = path.join(directory, "history-v1.sqlite")
-  privateDatabase(file)
+  const file = path.join(directory, "history-v2.sqlite")
+  privateDatabase(file, true, ["history-v2.sqlite"])
   const db = new DatabaseSync(file)
   t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }) })
   return { file, db }
@@ -40,7 +40,7 @@ test("a real SQLite rollback journal can disappear during path validation", t =>
   })
   syncBuiltinESMExports()
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
-  assert.equal(privateDatabase(file), true)
+  assert.equal(privateDatabase(file, true, ["history-v2.sqlite"]), true)
   assert.equal(committed, true)
   assert.equal(db.prepare("SELECT count(*) n FROM probe").get()!.n, 1)
 })
@@ -61,7 +61,7 @@ for (const journal of ["DELETE", "WAL"]) {
     const busy = { code: "ERR_SQLITE_ERROR", errcode: 5 }
     assert.deepEqual(probe(), busy)
     for (const create of [false, true]) {
-      assert.equal(privateDatabase(file, create), true)
+      assert.equal(privateDatabase(file, create, ["history-v2.sqlite"]), true)
       assert.deepEqual(probe(), busy, "validation must leave the existing transaction's OS locks intact")
     }
     db.exec("ROLLBACK")

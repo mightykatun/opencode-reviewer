@@ -8,12 +8,6 @@ const nonceSchema = { type: "string", minLength: 36, maxLength: 36 } as const
 const nonceRegex = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
 export const validNonce = (value: unknown): value is string => typeof value === "string" && nonceRegex.test(value)
 
-/** Proof that an HTTP endpoint dispatches to this exact plugin instance. */
-const identitySchema = {
-  type: "object",
-  properties: { nonce: nonceSchema, pid: { type: "integer", minimum: 1 } },
-  required: ["nonce", "pid"], additionalProperties: false,
-} as const
 const empty = { type: "object", properties: {}, additionalProperties: false } as const
 const text = { type: "string", minLength: 1, maxLength: 16384 } as const
 const errors = { scope: empty, unavailable: empty } as const
@@ -75,15 +69,8 @@ const totals = object({ requests: count, tokenRequests: count, input: count, out
 const statistics = object({ revision: count, totals }, { conversation: object({ totals, partialHistory: flag }) })
 
 /** Viewer controls name the exact permission and the attempt they saw. */
-const controlInput = {
-  type: "object",
-  properties: { sessionID: text, permissionID: text, attempt: text, action: { enum: ["cancel", "expedite"] } },
-  required: ["sessionID", "permissionID", "attempt", "action"], additionalProperties: false,
-} as const
-const controlOutput = {
-  type: "object", properties: { result: { enum: ["accepted", "late", "unavailable", "resolved"] } },
-  required: ["result"], additionalProperties: false,
-} as const
+const controlInput = object({ sessionID: text, permissionID: text, attempt: text, action: { enum: ["cancel", "expedite"] } })
+const controlOutput = object({ result: { enum: ["accepted", "late", "unavailable", "resolved"] } })
 
 /** The server reviewer's public RPC. The viewer and the server's own self-binding
  * share this contract. Reports may quote private content. Location identity and
@@ -93,14 +80,13 @@ const controlOutput = {
 export const reviewerRpc = Rpc.define({
   id: "opencode-reviewer",
   methods: {
-    identity: { input: empty, output: identitySchema },
+    identity: { input: empty, output: object({ nonce: nonceSchema, pid: { type: "integer", minimum: 1 } }) },
     /** Current revision, hosting status, review availability, viewer settings and pending views. */
     snapshot: { input: empty, output: snapshot, errors },
     /** One indexed saved report of the named session's conversation. */
     history: {
-      input: { type: "object", properties: { sessionID: text, entry: text, direction: { enum: ["older", "newer"] },
-        order, permission: { type: "object", properties: { session: text, permission: text }, required: ["session", "permission"], additionalProperties: false } },
-        required: ["sessionID"], additionalProperties: false },
+      input: object({ sessionID: text }, { entry: text, direction: { enum: ["older", "newer"] },
+        order, permission: object({ session: text, permission: text }) }),
       output: history, errors,
     },
     /** Lifetime totals, with the named session's conversation totals when given. */
@@ -117,22 +103,21 @@ export const reviewerRpc = Rpc.define({
     /** Read or replace the reviewer instructions of the named session's root conversation.
      * `limit` is the effective byte limit. A larger `set` is rejected with `invalid` before any write. */
     instructions: {
-      input: { type: "object", properties: { sessionID: text, set: { type: "string", maxLength: 16 * 1024 * 1024 } }, required: ["sessionID"], additionalProperties: false },
-      output: { type: "object", properties: { root: text, text: { type: "string" }, limit: { type: "integer", minimum: 0 } }, required: ["root", "text", "limit"], additionalProperties: false },
+      input: object({ sessionID: text }, { set: { type: "string", maxLength: 16 * 1024 * 1024 } }),
+      output: object({ root: text, text: string, limit: { type: "integer", minimum: 0 } }),
       errors: { ...errors, invalid: empty },
     },
     control: { input: controlInput, output: controlOutput, errors },
-    /** Bundled or configured sound bytes selected by kind, never by path. */
+    /** Configured sound bytes selected by kind, never by path. */
     sound: {
-      input: { type: "object", properties: { kind: { enum: notificationKinds }, format: { enum: ["wav", "mp3"] } },
-        required: ["kind"], additionalProperties: false },
-      output: { anyOf: [{ type: "null" }, { type: "object", properties: { format: { enum: ["mp3", "wav"] }, data: { type: "string" } }, required: ["format", "data"], additionalProperties: false }] },
+      input: object({ kind: { enum: notificationKinds } }, { format: { enum: ["wav", "mp3"] } }),
+      output: nullable(object({ format: { enum: ["mp3", "wav"] }, data: string })),
       errors,
     },
   },
   events: {
     /** Small invalidation. Subscribers fetch a fresh snapshot by revision. */
-    changed: { schema: { type: "object", properties: { revision: { type: "integer", minimum: 0 } }, required: ["revision"], additionalProperties: false } },
+    changed: { schema: object({ revision: { type: "integer", minimum: 0 } }) },
   },
 })
 
