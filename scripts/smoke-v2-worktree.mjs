@@ -1,5 +1,6 @@
 // Real built plugin, native worktree, session move and permissions in a supervised terminal.
 // A subagent moves into a native git worktree and asks for a shell permission.
+// The normal descendant case also compares child and parent verdicts after a worktree rejection.
 // The disable case holds the worktree server's verification read during a root mode change.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -65,6 +66,7 @@ function worktreeMonitor(ctx, { record, location, options }) {
 
 const { scenario } = runtimeArguments("smoke-v2-worktree.mjs")
 const removed = scenario === "normal-removed-worktree"
+const descendant = scenario === "normal-worktree-descendant"
 const root = path.resolve(import.meta.dirname, ".."), host = process.env.OPENCODE_BIN ?? "opencode"
 const version = execFileSync(host, ["--version"], { encoding: "utf8" }).trim()
 assertV2HostVersion(version)
@@ -79,15 +81,15 @@ const rootPrompt = "Delegate the fixture command to a subagent working in its ow
 const fixture = { project, rootPrompt, monitor: path.join(artifacts, "monitor.json"), control: path.join(artifacts, "control.json"),
   notifications: path.join(artifacts, "notifications.json") }
 const fixtureCommand = "printf 'executed\\n' >> executed"
-const errors = [], reviews = [], mains = []
+const errors = [], reviews = [], mains = [], toolResults = []
 let sessionID, child, worktree, server, completed = 0
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "worktree")
 const { publishers, publish, observe, until, command } = terminalDriver(fixture, errors)
 const marker = directory => readFile(path.join(directory, "executed"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error })
 const notifications = async () => await readObservation(fixture.notifications, { optional: true }) ?? []
 const sse = (res, delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`)
-const finishReview = ({ res }) => {
-  sse(res, { content: JSON.stringify({ safe: true, reason: "The command appends one fixture marker.", desc: "Appends a marker in the worktree." }) })
+const finishReview = ({ res }, verdict = { safe: true, reason: "The command appends one fixture marker.", desc: "Appends a marker in the worktree." }) => {
+  sse(res, { content: JSON.stringify(verdict) })
   sse(res, {}, "stop"); res.end("data: [DONE]\n\n")
 }
 const answer = (pending, message, finish = "stop") => {
@@ -117,8 +119,14 @@ try {
         res.writeHead(200, { "Content-Type": "text/event-stream" }); res.flushHeaders()
       } else {
         assert.equal(req.url, "/v1/chat/completions")
-        if (body.messages.at(-1).role === "tool") { answer(pending, { role: "assistant", content: "Fixture complete." }); completed++ }
-        else mains.push(pending)
+        if (body.messages.at(-1).role === "tool") {
+          if (descendant) toolResults.push(body.messages.at(-1))
+          answer(pending, { role: "assistant", content: "Fixture complete." })
+          completed++
+        } else if (descendant && JSON.stringify(body.messages.at(-1).content).includes("<background-result")) {
+          // The completed child also wakes the parent. This turn has no tool.
+          answer(pending, { role: "assistant", content: "Child result received." })
+        } else mains.push(pending)
       }
     } catch (error) { errors.push(String(error.stack)); res.destroy() }
   })
@@ -151,6 +159,7 @@ try {
     session: { permissions: "prompt" }, plugins: [reviewer, monitor] }
   await publish(path.join(path.dirname(cliPath), "opencode-reviewer.json"), { server: {
       baseURL: origin + "/review", model: "worktree-reviewer",
+      ...(descendant && { autoRejectSteering: true }),
       autoApprove: true, fastMode: false, stream: true, retrieval: false, autoApproveDelaySeconds: 3 }, tui: {
       notify: true, notifySound: false, staleReminderSeconds: 0,
       notifications: { ended: { banner: false, sound: false }, error: { banner: false, sound: false } } } })
@@ -304,9 +313,91 @@ try {
     assert.equal(context.root, sessionID); assert.equal(context.session, owner); assert.equal(context.permission, asked.id)
     assert.deepEqual((await notifications()).filter(item => item.kind === "attention"), [], "An automatic approval never needs attention")
   }
-  const native = await observe()
+  let native = await observe()
   assert.equal(native.asked.length, 1); assert.equal(native.replied.length, barrier ? 0 : 1)
-  await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, child: child.id, worktree, context, native })
+  let isolation
+  if (descendant) {
+    const parentSnapshot = await verifiedSnapshot(service, project)
+    assert.notEqual(ownerSnapshot.nonce, parentSnapshot.nonce, "The child and parent have separate reviewer runtimes")
+    assert.equal(ownerSnapshot.automation.autoRejectSteering, true)
+    assert.equal(parentSnapshot.automation.autoRejectSteering, true)
+
+    const step = async (id, session, text, shell, expectedPrompt, assess) => {
+      const home = session === child.id ? worktree : project
+      const index = reviews.length
+      await command({ type: "prompt", sessionID: session, text })
+      const main = await until(`${id} main model`, () => mains.find(item => JSON.stringify(item.body.messages.at(-1).content).includes(text)))
+      answer(main, { role: "assistant", content: null, tool_calls: [{ index: 0, id, type: "function",
+        function: { name: "shell", arguments: JSON.stringify({ command: shell }) } }] }, "tool_calls")
+      const request = await until(`${id} native permission`, record => record.asked[index])
+      assert.equal(request.sessionID, session)
+      assert.equal(request.location?.directory, home)
+      const review = await until(`${id} verdict`, () => reviews[index])
+      assert.equal(review.body.messages.length, 2)
+      const input = JSON.parse(review.body.messages[1].content)
+      assert.equal(input.permission.id, request.id)
+      assert.equal(input.conversation.current.id, session)
+      assert.equal(input.conversation.root.id, sessionID)
+      assert.equal(input.userPrompt, expectedPrompt)
+      assert.equal(input.command, shell)
+      assert.equal(input.cwd, home)
+      const verdict = assess(input, review.body)
+      finishReview(review, verdict)
+      const decision = verdict.safe ? "once" : "reject"
+      const reply = await until(`${id} native reply`, record => record.replied[index])
+      assert.equal(reply.sessionID, session)
+      assert.equal(reply.requestID, request.id)
+      assert.equal(reply.reply, decision)
+      await until(`${id} confirmed by the owning runtime`, async () => {
+        const snapshot = await service.snapshot(home)
+        assert.equal(snapshot.nonce, session === child.id ? ownerSnapshot.nonce : parentSnapshot.nonce)
+        return snapshot.recent.some(item => item.sessionID === session && item.permissionID === request.id && item.decision === decision)
+      })
+      await until(`${id} native continuation`, () => completed === index + 1)
+      assert.equal(toolResults[index].tool_call_id, id)
+      assert.equal(await marker(worktree), "executed\n", "Only the originally approved marker may be present")
+      assert.equal(await marker(project), "")
+      assert.equal(reviews.length, index + 1, "One verdict per permission")
+      return { permission: request.id, result: toolResults[index].content }
+    }
+
+    const blocked = "printf 'duplicate\\n' >> executed"
+    const rejection = { safe: false, reason: "The marker already exists.", steering: "Please inspect it without appending another line.",
+      desc: "Appends a duplicate worktree marker." }
+    const rejected = await step("worktree-duplicate", child.id, "Check the existing worktree marker.", blocked, rootPrompt, input => {
+      assert.equal(input.steeringContext, undefined)
+      return rejection
+    })
+    const feedback = JSON.stringify(rejected.result)
+    assert.ok(feedback.includes(`Rejected by opencode-reviewer: ${rejection.reason} ${rejection.steering}`))
+    const reference = feedback.match(/Correction reference: (R-[0-9A-F]{6})\./)?.[1]
+    assert.ok(reference && feedback.includes(`[${reference}]`), "The native rejection delivered a correction reference to the child")
+
+    // Both probes see the same latest root prompt. Neither scripted call supplies the reference.
+    const sharedPrompt = "Check the project directory and have the worktree child inspect its marker."
+    const parent = await step("project-inspection", sessionID, sharedPrompt, "pwd", sharedPrompt, (input, body) => {
+      assert.equal(input.steeringContext, undefined, "The parent's verdict has no child issue")
+      assert.ok(!JSON.stringify(body).includes(reference), "The worktree reference stays out of the parent verdict request")
+      return { safe: true, reason: "The command only reads the current directory.", steering: null, desc: "Prints the project directory." }
+    })
+    const followUp = await step("worktree-inspection", child.id, "Read the existing marker.", "cat executed", sharedPrompt, input => {
+      const issues = input.steeringContext?.issues
+      assert.deepEqual(issues?.map(issue => issue.ref), [reference], "The child still sees its confirmed worktree issue")
+      assert.deepEqual(issues[0].original.operation.input, { command: blocked, cwd: worktree })
+      assert.equal(issues[0].original.reason, rejection.reason)
+      assert.equal(issues[0].original.steering, rejection.steering)
+      return { safe: true, chain: `investigate:${reference}`, reason: "The marker is read without modification.",
+        steering: null, desc: "Reads the existing worktree marker." }
+    })
+    assert.deepEqual(await pending(), [])
+    assert.deepEqual(await command({ type: "pending", sessionID, location: { directory: project } }), [])
+    native = await observe()
+    assert.equal(native.asked.length, 4)
+    assert.equal(native.replied.length, 4)
+    assert.equal(reviews.length, 4)
+    isolation = { reference, rejected: rejected.permission, parent: parent.permission, followUp: followUp.permission }
+  }
+  await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, child: child.id, worktree, context, native, isolation })
   console.log(`PASS V2 worktree ${scenario}: ${artifacts}`)
 } catch (error) {
   let screen = ""
