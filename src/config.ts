@@ -24,7 +24,7 @@ export interface Config extends ModelConnection, Limits {
   reviewSkills: boolean
   reviewTools: boolean
   reviewExternalDirectories: boolean
-  /** Master switch; retrievalKinds selects categories. */
+  /** Master switch. retrievalKinds selects categories. */
   retrieval: boolean
   retrievalKinds: Record<RetrievalKind, boolean>
   /** Lets the retriever ask the root conversation's own model once per review. */
@@ -32,10 +32,12 @@ export interface Config extends ModelConnection, Limits {
   maxRetrievalRounds: number
   retrievalTimeoutMs: number
   autoApprove: boolean
-  /** Unsafe reports with steering are rejected natively with that steering. Independent of autoApprove. */
+  /** Reject eligible Unsafe requests with corrective guidance. Independent of autoApprove. */
   autoRejectSteering: boolean
-  /** Consecutive steering rejections per session before Unsafe waits for the user again. */
+  /** Follow-up rejections per issue after the first. Each requesting session can send
+   * 5 × (1 + maxSteeringRejections) rejections per delivered root prompt. Approvals never reset counts. */
   maxSteeringRejections: number
+  /** Skip countdowns. Streamed rejections need complete text and any required issue selection. */
   fastMode: boolean
   extraCareful: boolean
   autoApproveDelaySeconds: number

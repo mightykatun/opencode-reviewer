@@ -18,7 +18,8 @@ permission auto-approval, auto model steering, and Linux desktop status notifica
   </tr>
 </table>
 
-This plugin is meant to enable you to run sessions with less frequent input in a safer way. Also giving the reviewer context of specific files the agent might want to run/see/... The review prompts are freely configurable, so you can determine the reviewers behavior very accurately.
+You can customize the review guidance, choose which permissions to review and decide
+when Reviewer may answer on your behalf. The evidence checks and response formats are fixed.
 
 ![](./assets/recording.gif)
 
@@ -120,7 +121,7 @@ booleans and integers without quotes. Ranges are inclusive. The maximum safe int
 | `model` | string | Required | Nonempty model identifier for the verdict and, by default, retrieval. |
 | `apiKey` | string | Unset | Nonempty Bearer token. Takes precedence over `apiKeyEnv`. |
 | `apiKeyEnv` | string | Unset | Environment-variable name matching `[A-Za-z_][A-Za-z_0-9]*`. Without an inline key, its value must be set and nonblank when a review runs. Omit both key options for no Authorization header. |
-| `instructions` | string | Unset (built-ins) | Absolute, NUL-free directory path containing category, extra-careful, retrieval (`RETRIEVAL-PROMPT.md`) and clarification (`CLARIFICATION-PROMPT.md`) [prompt template](https://github.com/mightykatun/opencode-reviewer/tree/main/prompts) overrides, not inline instructions. Missing named files use built-ins. Supplied files must be readable, regular, non-symlink, nonempty UTF-8 text up to 64 KiB. Fixed contracts and the session-instructions precedence wrapper cannot be overridden. |
+| `instructions` | string | Unset (built-ins) | Absolute, NUL-free directory path for [prompt template](https://github.com/mightykatun/opencode-reviewer/tree/main/prompts) overrides: category, extra-careful, retrieval (`RETRIEVAL-PROMPT.md`), clarification (`CLARIFICATION-PROMPT.md`) and steering (`STEERING-PROMPT.md`). Missing named files use built-ins. Supplied files must be readable, regular, non-symlink, nonempty UTF-8 text up to 64 KiB. Fixed contracts and the session-instructions precedence wrapper cannot be overridden. |
 | `stream` | boolean | `false` | Request SSE for the verdict and show provisional rating/text updates. Retrieval is always non-streaming. Normal automatic approval waits for a completed, validated report. Fast mode can approve on an early Safe rating. Approval rules are described below. |
 | `formatRetries` | integer | `1` | `0`–`100` additional verdict-format correction attempts. Does not control retrieval turns. `0` disables format corrections, not independent transport recovery. |
 | `maxOutputTokens` | integer | `4096` | `1` through the maximum safe integer. Sent as `max_tokens` on every retrieval and verdict POST, including retries/corrections. Your provider/model enforces its supported output limit. |
@@ -159,12 +160,20 @@ inherits the verdict provider's credentials.
 
 ### Automatic replies (`server`)
 
+> **Breaking change for steering users:** `maxSteeringRejections` counts follow-ups
+> per issue. At `1`, Reviewer can reject the same issue twice, and independent issues
+> get separate allowances. There is no setting for exactly one rejection in total.
+> Set `autoRejectSteering` to `false` to prevent all automatic rejections.
+>
+> **Privacy:** Changing `baseURL` or `model` can send retained summaries of previous
+> operations to the new verdict provider, even on an unrelated review in the same session.
+
 | Option | Type | Default | Accepted values and behavior |
 | --- | --- | --- | --- |
 | `autoApprove` | boolean | `false` | Allow Safe reviews once automatically. Normally waits for completion, validation and the countdown. Decisions are made on the server for the request at the front of its session's native queue, whether or not a terminal is attached or looking at that conversation. |
-| `autoRejectSteering` | boolean | `false` | Independent of `autoApprove`. Requires steering text with every Unsafe rating. Missing, null or blank steering triggers format-correction retries. Valid Unsafe reports start the same countdown, then answer the native prompt with Reject and a message the agent reads: the reason, the steering and a fixed closing sentence. See Automatic steering rejection. |
-| `maxSteeringRejections` | integer | `1` | `1`–`100`. Consecutive automatic rejections per session. After that, Unsafe requests in that session wait for you until any permission in it is approved. |
-| `fastMode` | boolean | `false` | Requires `autoApprove: true` for approvals. Approve an eligible request at the front of its session's queue as soon as a Safe rating is parsed, bypassing the countdown. With `autoRejectSteering: true`, also reject as soon as an Unsafe rating, its reason and its steering are parsed. Respects `stream`. With `stream: false`, waits for the complete validated response. Finish the report and save it in the background after the reply. |
+| `autoRejectSteering` | boolean | `false` | Independent of `autoApprove`. Reject eligible Unsafe requests with a reason, corrective guidance and a reference for the agent. Uses the same checks, countdown and Cancel control as approval. |
+| `maxSteeringRejections` | integer | `1` | `1`–`100` additional rejections per issue after the first. Each requesting session also has a limit of `5 × (1 + maxSteeringRejections)` rejections per main conversation prompt. Approvals never reset either count. |
+| `fastMode` | boolean | `false` | Skip the countdown. With `stream: true`, `autoApprove` can act on a parsed Safe rating. `autoRejectSteering` needs an Unsafe rating, complete reason and steering strings and, when issues are open, a complete valid issue selection. With `stream: false`, both wait for the full validated response. |
 | `extraCareful` | boolean | `true` | Include extra-careful guidance when `autoApprove` is enabled. Setting `false` omits that guidance without disabling automatic approval. |
 | `autoApproveDelaySeconds` | integer | `15` | `0`–`3600` seconds. Positive values include an extra 200 ms initial grace. `0` skips the wait but keeps the other approval checks. Ignored in fast mode. |
 
@@ -288,25 +297,64 @@ A later failure can't undo that reply.
 <details>
 <summary>Automatic steering rejection</summary>
 
-After `maxSteeringRejections` consecutive automatic rejections in a session (one by
-default), you decide subsequent Unsafe requests until a permission in that session is
-approved. The server keeps the count in memory across policy edits.
+**How correction works.** An automatic Reject message begins with
+`Rejected by opencode-reviewer:` and gives the agent a reason, a suggestion and a
+server-issued correction reference such as `R-7BF014`. The panel shows the suggestion
+in red italics under `Steering:` while the rejection is armed or after it's sent.
+OpenCode may mute the native message if it contains a phrase like `rejected permission`.
+
+The agent can investigate first without a reference, switch tools or ask you for
+permission. Immediately before one corrected call, it should start a line with the
+reference and explain the change or new evidence in one or two sentences:
+
+> `[R-7BF014] I checked the build directory and limited cleanup to build/cache.`
+
+Later attempts reuse that reference. One fix can name up to five issues together,
+for example `[R-7BF014,R-39AC02]`. The model checks the actual operation against your
+latest instructions and all open issues. It can recognize a retry or a fix even if the
+agent omits or misuses a reference. A reference never grants permission.
+
+**Limits.** The first confirmed rejection opens an issue. Each session, including
+each subagent, tracks up to five open issues. A sixth replaces the oldest. A retry
+keeps the issue's original place and reference.
+
+| `maxSteeringRejections` | First rejection + follow-ups per issue | Total per session and main conversation prompt |
+| --- | --- | --- |
+| `1` (default) | 1 + 1 = 2 | 10 |
+| `2` | 1 + 2 = 3 | 15 |
+| `100` | 1 + 100 = 101 | 505 |
+
+By default, a third Unsafe attempt at the same issue waits for you. So does an Unsafe
+request if the match is uncertain or stale. A Safe fix can still qualify for `autoApprove`.
+The overall limit applies even if the model mistakenly treats every retry as a new issue.
+
+Every sent rejection counts, including one you expedite or whose delivery is uncertain.
+Cancel before sending uses no allowance. A new message from you in the main conversation
+starts a fresh overall allowance on delivery, leaving existing issues and their counts
+intact. Question answers, approvals (including YOLO), closing or replacing an issue and
+policy edits never reset counts. Changing the limit applies it to existing counts.
 
 OpenCode may also reject other pending requests from the same session and assistant
 message. Reviewer waits if it can't verify the group or if another request in it
 requires your decision. A new request can still arrive between the check and the reply.
 Only the targeted permission counts as an automatic rejection.
 
-Customize the suggestion in `STEERING-PROMPT.md`. The panel shows `Steering:` and the
-suggestion in red italics while a rejection is armed or after it's sent. For example:
+**Closing an issue.** Reviewer needs a complete matching review, approval of every
+observed permission for that call and evidence that the call succeeded. An approved
+Safe fix can close several issues. If you approve a fully reviewed Unsafe retry, success
+can close its one issue. Investigation, Cancel or approval alone leaves it open. Shell
+commands must finish in the foreground with exit code 0. Code Mode success confirms
+only the outer call.
 
-> "Please don't delete the whole build directory. Please remove only build/cache instead."
+In fast mode a Safe preview alone can't close an issue. The same review attempt must
+finish successfully. A confirmed rejection still counts and keeps its feedback if the
+rest of the report fails. A failed report adds no history entry.
 
-The agent receives `Rejected by opencode-reviewer: <reason>. <steering>` followed by
-instructions from `contracts/STEERING-REJECTION-CONTRACT.md` to correct its next tool
-call of the same type. OpenCode usually displays the error in red, but phrases like
-`rejected permission` can appear muted. If steering is missing, null or blank after
-`formatRetries`, the panel shows `Analysis unavailable` and you decide.
+**Custom prompts.** Use `STEERING-PROMPT.md` for actionable suggestions. Remove
+hard-coded four-field response instructions from overrides. The fixed format adds a
+fifth field, `chain`, when issues are open. The server supplies the reference and
+directions. Missing or blank Unsafe steering and invalid selections use `formatRetries`.
+If correction fails, the panel shows `Analysis unavailable`.
 
 </details>
 
@@ -351,7 +399,7 @@ or history entry.
 
 Both providers can receive the pending operation and your main conversation prompts and
 answers, even if you later reject the request. Only the verdict model receives session
-instructions and steering follow-up context. The viewer gets reports, which may contain
+instructions and steering context. The viewer gets reports, which may contain
 private text. Reviewer doesn't send it raw evidence or provider credentials.
 
 Reviewer puts delivered prompts, answers to questions and typed dismissals in
@@ -395,18 +443,20 @@ doesn't run tool code or contact MCP servers to gather evidence.
 </details>
 
 <details>
-<summary>Follow-up context after a steering rejection</summary>
+<summary>Steering context and retention</summary>
 
-After a confirmed steering rejection, Reviewer can link the first request of the same
-type in a later step of that session to the rejection. The verdict model gets the
-rejection message, a short summary of the operation and up to 16 KiB of intervening
-agent text, reasoning and tool calls with inputs. The newest items take priority. Tool
-results are excluded.
+With steering enabled, later verdicts can receive up to 16 KiB of `steeringContext`
+for the requesting session, including issues that have reached their limit. It covers
+the original concern and up to three recent attempts per issue, the agent's current
+explanation and up to 4 KiB of recent visible text and tool names with bounded inputs.
+Commands, paths and arguments can be sensitive. The excerpt excludes reasoning, tool
+results and edit bodies. Retrieval and `ask_context` never receive this context.
 
-Reviewer skips this context if it can't establish the link. The link exists only in
-memory. It ends on review engine replacement, service restart or a gap in native events.
-A new user message also ends it for main-session requests. A `tui`-only edit preserves
-it.
+The server keeps confirmed issues and counts in memory for each OpenCode location.
+They survive changes to settings or providers, turning Reviewer off and on, interruptions
+and gaps in native events. A gap invalidates incomplete evidence of delivery or success.
+Reconnecting a terminal has no effect. Moving or deleting the requesting session clears
+its local state. Forks, service restarts and server plugin reloads start with empty state.
 
 </details>
 
