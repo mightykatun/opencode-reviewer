@@ -50,3 +50,19 @@ test("mandatory item accessors are not executed", () => {
   assert.equal(bindHostInvocation(snapshotRequest(raw, scope)!, "session", { ...message(), content: [item] }, capture()), undefined)
   assert.equal(read, false)
 })
+
+test("only a unique, bound running item exposes its position for optional text", () => {
+  const seen: number[] = [], captured = capture(), snapshot = snapshotRequest(raw, scope)!
+  const bind = (content: unknown[], session = "session", invocation = captured) =>
+    bindHostInvocation(snapshot, session, { ...message(), content }, invocation, (parts, index) => {
+      assert.equal(parts, content)
+      seen.push(index)
+    })
+  const parts = [{ type: "text", text: "[R-001122] Check scope." }, tool(), { ...tool(), id: "later" }]
+  assert.equal(bind(parts), captured)
+  assert.equal(bind([...parts, tool()]), undefined)
+  assert.equal(bind(parts, "child"), undefined)
+  assert.equal(bind(parts, "session", { ...captured, epoch: "different" }), undefined)
+  assert.equal(bind(parts, "session", { ...captured, input: { command: "other" } }), undefined)
+  assert.deepEqual(seen, [1])
+})

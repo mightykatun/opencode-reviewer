@@ -1,6 +1,7 @@
 import type { OpenCodeClient } from "@opencode/client"
 import { sameHostJSON, sameRequest, snapshotRequest } from "./host-request.js"
 import { bindHostInvocation } from "./host-invocation.js"
+import { parseSteeringClaim, type SteeringClaim } from "./steering-claim.js"
 import { loadHostConversationContext, type HostContextReader, type HostConversationContext } from "./host-context.js"
 import { transportOwnership } from "./transport-ownership.js"
 import type { CompanionAccess } from "./companion-access.js"
@@ -13,6 +14,7 @@ export interface HostInvocationRead {
   snapshot: HostRequestSnapshot
   invocation: HostInvocation
   conversation: HostConversationContext
+  claim?: SteeringClaim
   /** Current registered attribution, never a replacement captured identity. */
   registeredProject?: HostInvocation["project"]
 }
@@ -27,7 +29,8 @@ export type HostReaderClient = PreparationReader & FinalizationReader
  * No conversation history is read.
  */
 export async function bindPendingInvocation(client: InvocationReader, snapshot: HostRequestSnapshot,
-  signal: AbortSignal, access: CompanionAccess): Promise<{ snapshot: HostRequestSnapshot; invocation: HostInvocation } | undefined> {
+  signal: AbortSignal, access: CompanionAccess, bound?: (content: readonly unknown[], index: number) => void):
+  Promise<{ snapshot: HostRequestSnapshot; invocation: HostInvocation } | undefined> {
   if (!snapshot?.request.source) return
   const { scope, request } = snapshot
   signal.throwIfAborted()
@@ -38,7 +41,7 @@ export async function bindPendingInvocation(client: InvocationReader, snapshot: 
   const options = { location: scope.location, signal }
   const message = await owned(client.session.message.get({ sessionID: request.sessionID, messageID: request.source!.assistantID }, options))
   signal.throwIfAborted()
-  const invocation = bindHostInvocation(snapshot, request.sessionID, message, capture.invocation)
+  const invocation = bindHostInvocation(snapshot, request.sessionID, message, capture.invocation, bound)
   return invocation && { snapshot, invocation }
 }
 
@@ -77,8 +80,11 @@ export async function verifyInvocationAttribution(client: AttributionReader, inv
  * any server filesystem collection. The caller owns the enclosing transaction deadline.
  */
 export async function preparePendingInvocation(client: PreparationReader, snapshot: HostRequestSnapshot,
-  signal: AbortSignal, access: CompanionAccess): Promise<HostInvocationRead | undefined> {
-  const bound = await bindPendingInvocation(client, snapshot, signal, access)
+  signal: AbortSignal, access: CompanionAccess, withClaim = false): Promise<HostInvocationRead | undefined> {
+  let claim: SteeringClaim | undefined
+  const bound = await bindPendingInvocation(client, snapshot, signal, access, withClaim ? (content, index) => {
+    try { claim = parseSteeringClaim(content, index) } catch { claim = { status: "unavailable" } }
+  } : undefined)
   if (!bound) return
   const { invocation } = bound, { scope, request } = snapshot
   const conversation = await loadHostConversationContext({ sessionID: request.sessionID, location: scope.location }, client, signal)
@@ -86,7 +92,7 @@ export async function preparePendingInvocation(client: PreparationReader, snapsh
   const registeredProject = conversation.current.projectID === invocation.project.id ? undefined
     : await registeredInvocationProject(client, invocation, conversation.current.projectID, signal)
   signal.throwIfAborted()
-  return { snapshot, invocation, conversation, ...(registeredProject ? { registeredProject } : {}) }
+  return { snapshot, invocation, conversation, ...(claim && { claim }), ...(registeredProject ? { registeredProject } : {}) }
 }
 
 /** Recheck native identity and the connected companion epoch once all reads and

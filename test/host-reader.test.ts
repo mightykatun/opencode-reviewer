@@ -36,7 +36,8 @@ function fixture() {
     session: {
       message: { get: async (input: unknown) => {
         assert.deepEqual(input, { sessionID: state.messageSession, messageID: "assistant" }); calls.push("message")
-        return { id: "assistant", type: "assistant", content: [{ id: "call", type: "tool", name: "shell", state: { status: "running", input: state.input } }] }
+        return { id: "assistant", type: "assistant", content: [{ type: "text", text: "[R-123ABC] Narrowed scope." },
+          { id: "call", type: "tool", name: "shell", state: { status: "running", input: state.input } }] }
       } },
       get: async () => { calls.push("session"); return { id: "session", projectID: "project", location: scope.location } },
     },
@@ -94,6 +95,16 @@ test("invocation rebinding reads only capture and source message, never conversa
   f.state.response.request.resources = ["different"]
   assert.equal(await bindPendingInvocation(f.client, snapshot, abort.signal, f.access), undefined)
   assert.deepEqual(f.calls, ["capture", "message", "capture"])
+})
+
+test("claim preparation reuses the scoped read without changing capture, conversation or dispatch binding", async () => {
+  const f = fixture(), snapshot = snapshotRequest(request(), scope)!, signal = new AbortController().signal
+  const read = await preparePendingInvocation(f.client, snapshot, signal, f.access, true)
+  assert.deepEqual(read?.claim, { status: "present", refs: ["R-123ABC"], explanation: "Narrowed scope." })
+  assert.deepEqual(f.calls, ["capture", "message", "session", "user", "questions"])
+  const bound = await bindPendingInvocation(f.client, snapshot, signal, f.access)
+  assert.deepEqual(bound?.invocation, read?.invocation)
+  assert.doesNotMatch(JSON.stringify([bound, read?.conversation]), /123ABC|Narrowed|claim/)
 })
 
 test("dispatch ancestry keeps the physical session read until it settles after cancellation", async () => {

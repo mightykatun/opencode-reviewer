@@ -15,7 +15,8 @@ function field(value: unknown, name: string): unknown {
  * No nested JavaScript parsing, name-prefix inference or event ordering is used.
  */
 export function bindHostInvocation(snapshot: HostRequestSnapshot, messageSessionID: string,
-  message: unknown, captured: HostInvocation | undefined): HostInvocation | undefined {
+  message: unknown, captured: HostInvocation | undefined,
+  bound?: (content: readonly unknown[], index: number) => void): HostInvocation | undefined {
   const { request, scope } = snapshot, source = request.source
   if (!source || !captured || request.sessionID !== messageSessionID
     || captured.sessionID !== request.sessionID || captured.assistantID !== source.assistantID || captured.callID !== source.id
@@ -24,15 +25,18 @@ export function bindHostInvocation(snapshot: HostRequestSnapshot, messageSession
   const content = field(message, "content")
   if (!Array.isArray(content) || types.isProxy(content) || content.length > 16384) return
   let found: unknown
+  let position = -1
   for (let index = 0; index < content.length; index++) {
     const entry = field(content, String(index))
     if (field(entry, "type") !== "tool" || field(entry, "id") !== source.id) continue
     if (found) return
     found = entry
+    position = index
   }
   const state = field(found, "state")
   if (!found || field(found, "name") !== captured.tool
     || (captured.tool === "execute" && (!codeModeToolAction(request.action) || typeof captured.input.code !== "string"))
     || field(state, "status") !== "running" || !sameHostJSON(field(state, "input"), captured.input)) return
+  bound?.(content, position)
   return captured
 }

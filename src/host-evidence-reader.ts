@@ -12,11 +12,11 @@ export interface HostEvidenceRead extends HostInvocationRead { result: HostEvide
  * path, tool input or fabricated operation. One budget covers both reads and context.
  */
 export async function readHostEvidence(client: HostReaderClient, snapshot: HostRequestSnapshot,
-  options: HostEvidenceOptions, parent: AbortSignal, access: CompanionAccess): Promise<HostEvidenceRead | undefined> {
+  options: HostEvidenceOptions, parent: AbortSignal, access: CompanionAccess, withClaim = false): Promise<HostEvidenceRead | undefined> {
   const { reviewBash, reviewEdits, reviewExternalDirectories, reviewSkills, reviewTools, maxFiles, maxEvidenceBytes } = options
   const collection = Object.freeze({ reviewBash, reviewEdits, reviewExternalDirectories, reviewSkills, reviewTools, maxFiles, maxEvidenceBytes })
   return withDeadline(parent, 5000, async signal => {
-    const current = await preparePendingInvocation(client, snapshot, signal, access)
+    const current = await preparePendingInvocation(client, snapshot, signal, access, withClaim)
     if (!current) return
     const { request } = snapshot
     const collected = await access.read({ sessionID: request.sessionID, requestID: request.id }, signal,
