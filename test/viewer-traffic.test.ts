@@ -9,6 +9,44 @@ import { viewerFixture } from "./viewer-fixture.js"
 import { monotonicTimers } from "./reviewer-clock.js"
 import { empty } from "../src/lifetime.js"
 
+test("empty family verification reads only that family even at a shared location", async t => {
+  for (const size of [1, 8, 64]) for (const locations of size === 1 ? [1] : [1, 4]) {
+    const f = viewerFixture()
+    await tick()
+    const family = Array.from({ length: size }, (_, i) => i ? `child-${i}` : "root")
+    const directories = Array.from({ length: locations }, (_, i) => i ? `/project-${i}` : f.home.feed.location.directory)
+    family.slice(1).forEach((id, i) => f.sessions.set(id, { id, parentID: "root", location: { directory: directories[(i + 1) % locations]! } }))
+    const unrelated = { id: "private", sessionID: "outside", action: "edit", resources: ["outside"], metadata: { patch: "x".repeat(65536) } }
+    const reads: string[] = []
+    let directBytes = 0, inventoryBytes = 0, inventories = 0
+    t.mock.method(f.ctx.data.session, "family", () => family.slice(1))
+    t.mock.method(f.ctx.client.permission, "list", async ({ sessionID }: { sessionID: string }) => {
+      reads.push(sessionID)
+      const result = sessionID === unrelated.sessionID ? [unrelated] : []
+      directBytes += Buffer.byteLength(JSON.stringify(result))
+      return result
+    })
+    // Measure the public location envelope before any client-side filtering.
+    const request = { list: async ({ location }: { location: { directory: string } }) => {
+      inventories++
+      const value = { location, data: location.directory === directories[0] ? [unrelated] : [] }
+      inventoryBytes += Buffer.byteLength(JSON.stringify(value))
+      return value
+    } }
+    Object.assign(f.ctx.client.permission, { request })
+    try {
+      await f.refresh()
+      assert.deepEqual(reads, family)
+      assert.equal(inventories, 0)
+      const proposed = await Promise.all(directories.map(directory => request.list({ location: { directory } })))
+      assert.equal(inventories, locations)
+      assert.equal(proposed.flatMap(v => v.data).some(item => family.includes(item.sessionID)), false)
+      assert.ok(inventoryBytes > directBytes + 65536, "the location response includes unrelated operation data")
+      t.diagnostic(JSON.stringify({ size, locations, directBytes, inventoryBytes }))
+    } finally { await f.life.stop() }
+  }
+})
+
 test("eight independent locations bound publication work and recover missed changes on the next poll", async t => {
   const clock = monotonicTimers(t, true), f = viewerFixture(), life = new PluginLifecycle()
   t.after(() => Promise.all([life.stop(), f.life.stop()]))

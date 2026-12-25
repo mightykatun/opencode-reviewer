@@ -80,6 +80,41 @@ test("the sidebar verifies the pinned identity even behind another request in th
   assert.equal(f.runtime.selected(), parent)
 })
 
+for (const change of ["arrival", "deletion", "move", "gap"]) {
+  test(`a stalled empty family read cannot publish stale controls across ${change}`, async t => {
+    const f = viewerFixture()
+    await tick()
+    const value = row("new", "child")
+    f.snapshot.views = [value]
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    t.after(async () => { release(); await f.life.stop() })
+    const list = f.ctx.client.permission.list
+    let waiting = false
+    t.mock.method(f.ctx.client.permission, "list", async (...args: Parameters<typeof list>) => {
+      const result = await list(...args)
+      if (!waiting && args[0].sessionID === "child") { waiting = true; await held }
+      return result
+    })
+    // A missing native cache entry also needs the direct empty-list proof.
+    const native = f.ctx.data.session.permission.list
+    t.mock.method(f.ctx.data.session.permission, "list", (id: string) => id === "root" ? undefined : native(id))
+    await f.refresh()
+    assert.equal(waiting, true)
+    for (const queues of [f.native, f.pending]) queues.set("child", [value.view.request])
+    if (change === "deletion") f.sessions.delete("child")
+    if (change === "move") f.sessions.set("child", { id: "child", parentID: "other", location: { directory: "/other" } })
+    if (change === "gap") Object.assign(f.ctx, { client: { ...f.ctx.client } })
+    await f.refresh()
+    assert.equal(f.runtime.selected(), undefined)
+    release()
+    await tick()
+    assert.equal(f.runtime.selected(), change === "arrival" ? value : undefined)
+    f.runtime.control("new", value.attempt, "cancel")
+    assert.equal(f.calls.filter(call => call.method === "control").length, Number(change === "arrival"))
+  })
+}
+
 test("a disproven report and its controls are withdrawn before corrective sync finishes", async t => {
   const f = viewerFixture()
   let release!: () => void

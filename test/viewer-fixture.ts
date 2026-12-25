@@ -6,6 +6,8 @@ import { empty } from "../src/lifetime.js"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
 import type { ViewerFeed, ViewerSnapshot } from "../src/viewer-feed.js"
 import { setupHostRuntime } from "../src/host-runtime.js"
+import { viewerCache } from "../src/viewer-cache.js"
+import { setupViewerPrompt } from "../src/viewer-front.js"
 import type { PluginDependencies } from "../src/plugin-dependencies.js"
 import type { HostRequest } from "../src/host-types.js"
 import type { HistorySelection } from "../src/history-schema.js"
@@ -66,7 +68,8 @@ export function viewerFixture(dependencies: PluginDependencies = {}) {
       slot: (value: Parameters<typeof slots.add>[0]) => { slots.add(value)
         return () => { slots.delete(value) } } },
   } as unknown as Plugin.Context
-  const runtime = setupHostRuntime(ctx, life, dependencies, home, () => home)
+  const cache = viewerCache(ctx)
+  const runtime = setupHostRuntime(ctx, life, dependencies, home, () => home, setupViewerPrompt(ctx, life, () => cache), undefined, cache)
   runtime.registerCommands()
   const command = (id: string) => layers.flatMap(layer => layer.commands ?? []).find(command => command.id === id)!
   const refresh = async () => {
