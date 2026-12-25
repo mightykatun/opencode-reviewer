@@ -16,7 +16,8 @@ export function sourceTestPlan(names) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const root = fileURLToPath(new URL("../", import.meta.url))
   for (const files of sourceTestPlan(readdirSync(new URL("../test/", import.meta.url)))) {
-    if (files.length) execFileSync(process.execPath, ["--import", "tsx", "--test", "--test-concurrency=2", ...files],
+    // The OpenTUI theme fixture uses the native renderer. Node 26.4.0 requires explicit FFI.
+    if (files.length) execFileSync(process.execPath, ["--experimental-ffi", "--import", "tsx", "--test", "--test-concurrency=2", ...files],
       { cwd: root, stdio: "inherit" })
   }
 }

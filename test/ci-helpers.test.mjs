@@ -21,6 +21,7 @@ test("source checks discover every test exactly once and isolate the real watchd
   const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(manifest.scripts.test, "node scripts/test-source.mjs")
   const runner = await readFile(new URL("../scripts/test-source.mjs", import.meta.url), "utf8")
+  assert.match(runner, /"--experimental-ffi"/, "the native renderer needs FFI on minimum Node 26")
   assert.match(runner, /"--test-concurrency=2"/)
   assert.doesNotMatch(runner, /--test-skip-pattern|--test-name-pattern|catch\s*\(/)
 })
