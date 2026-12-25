@@ -723,6 +723,22 @@ test("Unsafe attention follows the requesting session's steering policy independ
   assert.deepEqual(f.messages.map(message => message.kind), ["unsafe"])
 })
 
+test("a queued stale selection hands off manual attention exactly once at the native front", async t => {
+  const f = fixture(() => ({ autoApprove: true, autoRejectSteering: true, fastMode: false }))
+  t.after(() => f.policy.dispose())
+  const next = view("later", "complete", false)
+  f.policy.pending(new Map([[target.root, { kind: "permission", id: "first" }]]))
+  f.policy.snapshot([{ ...next, steerable: true }])
+  f.policy.permission(next.request, target, true)
+  f.policy.snapshot([next])
+  await settle()
+  assert.equal(f.messages.length, 0)
+  f.policy.pending(new Map([[target.root, { kind: "permission", id: "later" }]]))
+  f.policy.snapshot([next])
+  await settle()
+  assert.deepEqual(f.messages.map(message => message.kind), ["unsafe"])
+})
+
 test("a steerable Unsafe report stays silent until it falls back to manual, and a confirmed rejection notifies once", async () => {
   const f = fixture()
   const steerable = (state?: "countdown" | "cancelled" | "failed"): View => ({ ...view("a", "complete", false), steerable: true,

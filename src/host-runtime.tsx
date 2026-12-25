@@ -185,7 +185,12 @@ export function setupHostRuntime(ctx: Plugin.Context, life: PluginLifecycle, dep
     }
     const decisions: View<RequestIdentity>[] = []
     for (const row of current?.views ?? []) {
-      if (row.view.resolved && shouldDeliver(row.view.request.sessionID, row.view.request.id, row.attempt)) decisions.push(row.view)
+      if (!row.view.resolved) continue
+      const { sessionID, id } = row.view.request
+      // During a fast reply the native event may precede the local ACK. Keep
+      // baseline suppression, but let a fresh confirmation arrive later.
+      if (row.view.autoApproval?.status !== "approved" && !baseline && !prior.has(JSON.stringify([sessionID, id, row.attempt]))) continue
+      if (shouldDeliver(sessionID, id, row.attempt)) decisions.push(row.view)
     }
     // A confirmed decision can leave the pending views before this viewer fetched the
     // snapshot. The server keeps recent confirmations, each delivered here once.

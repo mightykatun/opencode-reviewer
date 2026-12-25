@@ -233,6 +233,24 @@ for (const childAutomatic of [false, true]) test(`a Safe worktree permission use
   }
 })
 
+test("a fast rejection resolved before acknowledgement delivers only its later confirmation", t => {
+  const f = viewerFixture({ notifications })
+  t.after(() => f.life.stop())
+  const handed = t.mock.method(HostNotifications.prototype, "confirmed")
+  f.snapshot.tui = tui
+  f.runtime.changed(f.home, "baseline")
+  const retained = row("early", "root")
+  Object.assign(retained.view, { resolved: true, retained: true, autoDecision: "reject", autoApproval: { status: "allowing" } })
+  f.snapshot.views = [retained]
+  f.runtime.changed(f.home, "live")
+  assert.equal(handed.mock.callCount(), 0)
+  f.snapshot.views = []
+  f.snapshot.recent = [{ ...confirmed("root", "early"), decision: "reject" }]
+  f.runtime.changed(f.home, "live")
+  f.runtime.changed(f.home, "live")
+  assert.deepEqual(handed.mock.calls.map(call => call.arguments[0].autoDecision), ["reject"])
+})
+
 test("baseline views and recent decisions stay silent when their session first becomes known", t => {
   const f = viewerFixture({ notifications })
   t.after(() => f.life.stop())
