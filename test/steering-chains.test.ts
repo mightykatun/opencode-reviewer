@@ -752,6 +752,47 @@ test("inventory sweeps expire unreviewed omissions without renewing them or losi
   assert.ok(f.chains.begin(f.input()))
 })
 
+test("losing an earlier sibling cannot turn a later approval into complete proof", () => {
+  for (const reason of ["rejection", "unreviewed", "expired", "oversized", "reused", "conflict"]) {
+    const f = fixture(), ref = f.open(), first = f.input()
+    const later = () => f.begin({ assistantID: first.assistantID, callID: first.callID, digest: first.digest })
+    if (reason === "oversized") f.chains.observe(first, "x".repeat(513))
+    else if (reason === "reused") {
+      const other = f.begin()
+      f.chains.observe(first, other.input.permissionID)
+    } else if (reason !== "conflict") {
+      f.chains.observe(first, first.permissionID)
+      if (reason !== "unreviewed") f.chains.replied(first.sessionID, first.permissionID, "reject")
+      if (reason === "expired") { f.advance(chainLimits.lifetime); f.chains.sweep() }
+      else f.chains.invalidate()
+    }
+    const fix = later()
+    f.grant(fix, resolve(ref))
+    if (reason === "conflict") f.reply(fix, "reject")
+    f.terminal(fix).finish(true, completed)
+    assert.deepEqual(f.refs(), [ref], reason)
+  }
+})
+
+test("abandoning an unsent draft releases its reservation immediately", async () => {
+  const f = fixture({}, () => "012345"), draft = f.begin()
+  const ticket = f.prepare(draft)
+  f.chains.abandon(draft.handle)
+  assert.equal(ticket.valid(), false)
+  assert.equal(f.chains.eligible(draft.handle, undefined, 1), false)
+  assert.equal(f.open(), ticket.ref)
+  await ticket.settled
+})
+
+test("a stale target in a combined resolution leaves a still-current target independently closable", () => {
+  const f = fixture(), a = f.open(), b = f.open(), fix = f.begin(), check = f.begin()
+  f.grant(fix, resolve(a, b))
+  f.grant(check, investigate(a))
+  f.terminal(check).finish(true, completed)
+  f.terminal(fix).finish(true, completed)
+  assert.deepEqual(f.refs(), [a])
+})
+
 test("serialized entry bytes include escaping, preserve complete input or mark omission and never split code points", () => {
   assert.equal(chainLimits.entryBytes, 4096)
   const size = chainLimits.entryBytes

@@ -71,7 +71,7 @@ interface Session {
   retired: Set<string>
   prompts: Map<string, number>
   steps: Set<string>
-  reservations: Set<SteeringTicket>
+  reservations: Map<SteeringTicket, ChainHandle>
   pending?: SteeringTicket
   calls: Set<Call>
 }
@@ -169,21 +169,26 @@ export class SteeringChains {
   /** Register even disabled or unreadable permissions when their call is known.
    * A missing verdict for any such permission prevents completion of the call. */
   observe(identity: CallIdentity, permissionID: string) { this.permission(identity, permissionID) }
+  private incompleteCall(tuple: string, sessionID: string) {
+    const call = this.calls.get(tuple)
+    if (call) call.veto = true
+    if (this.incomplete.size < chainLimits.permissions) this.incomplete.set(tuple, sessionID)
+    else if (!this.incomplete.has(tuple)) this.lostOwnership = true
+  }
   private permission(identity: CallIdentity, permissionID: string) {
     const { sessionID, assistantID, callID } = identity
-    if (this.stopped || ![sessionID, assistantID, callID, permissionID].every(usable)) return
+    if (this.stopped || ![sessionID, assistantID, callID].every(usable)) return
+    if (!usable(permissionID)) { this.incompleteCall(callKey(identity), sessionID); return }
     const key = JSON.stringify([sessionID, permissionID]), tuple = callKey(identity)
     const previous = this.permissions.get(key)
     if (previous) {
       if (previous.call.key === tuple) return previous
       previous.call.veto = true
+      this.incompleteCall(tuple, sessionID)
       return
     }
     if (this.permissions.size >= this.limits.permissions) {
-      const existing = this.calls.get(tuple)
-      if (existing) existing.veto = true
-      else if (this.incomplete.size < chainLimits.permissions) this.incomplete.set(tuple, sessionID)
-      else this.lostOwnership = true
+      this.incompleteCall(tuple, sessionID)
       return
     }
     const call: Call = this.calls.get(tuple) ?? { key: tuple, sessionID, assistantID, callID, permissions: new Set() }
@@ -204,7 +209,7 @@ export class SteeringChains {
     if (!owner || owner.decision || owner.review) return
     const call = owner.call
     const session: Session = this.sessions.get(sessionID) ?? {
-      root, issues: [], revision: 0, retired: new Set(), prompts: new Map(), steps: new Set(), reservations: new Set(), calls: new Set(),
+      root, issues: [], revision: 0, retired: new Set(), prompts: new Map(), steps: new Set(), reservations: new Map(), calls: new Set(),
     }
     if (session.root !== root || session.pending || call.outcome !== undefined) return
     if (call.digest && (call.digest !== input.digest || call.tool !== input.tool)) { call.veto = true; return }
@@ -254,7 +259,7 @@ export class SteeringChains {
       let ref: string
       try { ref = `R-${this.draw()}` } catch { return }
       if (/^R-[A-F0-9]{6}$/.test(ref) && !session.retired.has(ref) && !session.issues.some(issue => issue.ref === ref)
-        && ![...session.reservations].some(ticket => ticket.ref === ref)) return ref
+        && ![...session.reservations.keys()].some(ticket => ticket.ref === ref)) return ref
     }
   }
   private retire(session: Session, ref: string) {
@@ -332,7 +337,7 @@ export class SteeringChains {
         release()
       },
     }
-    session.reservations.add(ticket)
+    session.reservations.set(ticket, handle)
     this.bytes += bytes + stepBytes
     return Object.freeze(ticket)
   }
@@ -356,7 +361,11 @@ export class SteeringChains {
   }
   replied(sessionID: string, permissionID: string, decision: string) {
     const permission = this.permissions.get(JSON.stringify([sessionID, permissionID]))
-    if (!permission || permission.decision) return
+    if (!permission) return
+    if (permission.decision) {
+      if (permission.decision !== decision) permission.call.veto = true
+      return
+    }
     const { call, review } = permission
     permission.decision = decision
     call.expires ??= this.now() + chainLimits.lifetime
@@ -366,6 +375,9 @@ export class SteeringChains {
   abandon(handle: ChainHandle) {
     const review = this.reviews.get(handle)
     if (!review) return
+    this.reviews.delete(handle)
+    for (const [ticket, owner] of review.session.reservations)
+      if (owner === handle && review.session.pending !== ticket) ticket.settle(false)
     review.owner.call.veto = true
     review.owner.call.expires ??= this.now() + chainLimits.lifetime
     this.complete(review.owner.call)
@@ -392,6 +404,7 @@ export class SteeringChains {
     if (call.veto || !session || session.steps.has(call.assistantID)) return this.drop(call)
     let targets: string[] | undefined, unsafe = false
     const investigated = new Set<string>()
+    const stale = new Set<string>()
     const evidence = new Map<Issue, Review>()
     for (const { decision, review } of call.permissions) {
       if (!decision || !review?.accepted) return
@@ -414,12 +427,13 @@ export class SteeringChains {
       unsafe = !accepted.safe
       for (const ref of refs) {
         const issue = this.current(review, ref)
-        if (!issue) return this.drop(call)
-        evidence.set(issue, review)
+        if (!issue) stale.add(ref)
+        else evidence.set(issue, review)
       }
     }
     if (targets?.some(ref => investigated.has(ref))) return this.drop(call)
     for (const [issue, review] of evidence) {
+      if (stale.has(issue.ref)) continue
       if (call.outcome === "completed" && targets?.includes(issue.ref)) this.remove(session, issue)
       else {
         const record = compactAttempt({ operation: review.operation, outcome: call.outcome === "completed" ? "investigated" : call.outcome,
@@ -427,11 +441,15 @@ export class SteeringChains {
         const bytes = serializedBytes(record)
         if (this.bytes + bytes <= this.limits.payload) { this.bytes += bytes; this.append(issue, Object.freeze(record)) }
         else issue.omitted++
+        issue.revision++
+        session.revision++
       }
     }
     this.drop(call)
   }
   private drop(call: Call) {
+    if (call.outcome === undefined && (call.veto || call.expires !== undefined || call.permissions.size > 1
+      || [...call.permissions].some(item => !item.review || item.decision))) this.incompleteCall(call.key, call.sessionID)
     this.calls.delete(call.key)
     for (const owner of call.permissions) {
       this.permissions.delete(owner.key)
@@ -456,7 +474,7 @@ export class SteeringChains {
   /** Discard proofs on a continuity break, preserving confirmed issues and spend. */
   invalidate(id?: string) {
     for (const [key, session] of this.sessions) if (!id || key === id || session.root === id)
-      for (const ticket of session.reservations) ticket.settle(false)
+      for (const ticket of session.reservations.keys()) ticket.settle(false)
     for (const call of this.calls.values()) if (!id || call.sessionID === id || call.session?.root === id) this.drop(call)
   }
   forget(id: string, moved = false) {
