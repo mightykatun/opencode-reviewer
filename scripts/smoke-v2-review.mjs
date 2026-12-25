@@ -2247,10 +2247,17 @@ createInterface({input:process.stdin}).on('line',line=>{
        assert.equal((await observations()).mouse, false)
        await saveCapture("mouse-off-approved")
     } else {
-      const proof = await until("painted normal countdown", async () => {
+      const proof = await until("painted normal countdown", async record => {
         const value = await presentation()
+        // The first countdown frame can precede the metadata box's size callback.
+        // Require the measured rows in the same observation window as the buttons.
+        const screen = capture()
+        if (historyCase) {
+          const text = record?.metadata?.["reviewer.review.metadata"]?.text
+          if (!text?.trim() || !text.split("\n").every(line => screen.includes(line))) return false
+        }
         return value?.stage === "frame" && value.auto === "countdown" && value.physical && value.final
-          && value.root === sessionID && /Allowed in \d+s/.test(capture()) && value
+          && value.root === sessionID && /Allowed in \d+s/.test(screen) && value
       }, 15000)
        assert.equal(proof.mouse, true)
         if (visibilityLoss) {
