@@ -390,6 +390,27 @@ test("physical ACK followed by confirmation timeout retains uncertainty after a 
   assert.equal(f.state.calls.length, 1)
 })
 
+for (const outcome of ["failure", "conflict-before", "conflict-after", "dispose"]) {
+  test(`spent identities retain no abort listener after ${outcome}`, async t => {
+    const f = fixture(), parent = new AbortController()
+    const add = t.mock.method(parent.signal, "addEventListener")
+    const remove = t.mock.method(parent.signal, "removeEventListener")
+    f.state.reject = outcome === "failure"
+    if (outcome === "conflict-before") f.state.onReply = () => f.transport.resolved(resolution(raw(), "reject"))
+    const result = await f.transport.once(snapshotRequest(raw(), scope)!, parent.signal, () => true)
+    assert.equal(result.status, f.state.reject ? "uncertain" : "submitted")
+    assert.equal(add.mock.callCount(), 1)
+    if (outcome === "conflict-after") f.transport.resolved(resolution(raw(), "always"))
+    if (outcome === "dispose") parent.abort(Error("disposed"))
+    assert.equal(remove.mock.callCount(), 1)
+    assert.equal(getEventListeners(parent.signal, "abort").length, 0)
+    f.transport.resolved(resolution())
+    assert.equal(f.transport.retainedReservations, 1)
+    assert.equal((await f.transport.once(f.add(raw()), signal(), () => assert.fail("second dispatch"))).status, "unavailable")
+    assert.equal(f.state.calls.length, 1)
+  })
+}
+
 test("successful confirmation and unsent preparation release reservation abort listeners", async () => {
   for (const dispatch of [false, true]) {
     const f = fixture(), snapshot = snapshotRequest(raw(), scope)!, abort = new AbortController()

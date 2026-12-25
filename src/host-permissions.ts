@@ -91,17 +91,19 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
   transportOptions: HostPermissionTransportOptions = {}): HostPermissionTransport {
   const scope = readHostScope(at)
   if (!scope) throw Error("Permission connection scope unavailable")
-  type Reservation = { decision: NativeDecision; dispatched: boolean; acknowledged: boolean; uncertain?: boolean; resolution?: string; cleanup?: () => void }
-  const reservations = new Map<string, Reservation>()
+  type Reservation = { decision: NativeDecision; dispatched: boolean; acknowledged: boolean; resolved: boolean; cleanup(): void }
+  // A null value permanently fences the identity without retaining its signal.
+  const reservations = new Map<string, Reservation | null>()
   // Keep original snapshots spent without strongly retaining successful IDs.
   // Other snapshots still need a fresh native get, which fails after resolution.
   const dispatchedSnapshots = new WeakSet<HostRequestSnapshot>()
   const identity = (sessionID: string, requestID: string) => JSON.stringify([sessionID, requestID])
-  const prune = (key: string, reservation: Reservation) => {
-    if (reservation.acknowledged && !reservation.uncertain && reservation.resolution === reservation.decision) {
-      reservation.cleanup?.()
-      reservations.delete(key)
-    }
+  const settle = (key: string, reservation: Reservation, uncertain = false) => {
+    if (reservations.get(key) !== reservation) return
+    if (!uncertain && !(reservation.acknowledged && reservation.resolved)) return
+    if (uncertain) reservations.set(key, null)
+    else reservations.delete(key)
+    reservation.cleanup()
   }
   const owned = <T>(signal: AbortSignal, work: Promise<T>): Promise<T> => transportOwnership(signal)?.track(work) ?? work
   const options = (signal: AbortSignal) => ({ location: scope.location, signal })
@@ -128,13 +130,13 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
     if (reservations.has(key) || dispatchedSnapshots.has(snapshot)) return { status: "unavailable" }
     // Reserve before awaited reads so concurrent contenders cannot race past
     // the fresh identity check. No retries after dispatch, even on rejection.
-    const reservation: Reservation = { decision, dispatched: false, acknowledged: false }
+    const reservation: Reservation = { decision, dispatched: false, acknowledged: false, resolved: false,
+      cleanup: () => signal.removeEventListener("abort", aborted) }
     reservations.set(key, reservation)
     // Confirmation may outlive the physical ACK. Keep the same signal owner
     // until exact native resolution, so a timeout cannot later prune uncertainty.
-    const aborted = () => { if (reservation.dispatched) reservation.uncertain = true }
+    const aborted = () => { if (reservation.dispatched) settle(key, reservation, true) }
     signal.addEventListener("abort", aborted, { once: true })
-    reservation.cleanup = () => signal.removeEventListener("abort", aborted)
     try {
       signal.throwIfAborted()
       const proof = transportOptions.verify ? await owned(signal, transportOptions.verify(snapshot, signal)) : true
@@ -156,9 +158,10 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
       // An ignored abort followed by a late physical ACK is still uncertain.
       signal.throwIfAborted()
       reservation.acknowledged = true
-      prune(key, reservation)
+      settle(key, reservation)
       return { status: "submitted" }
     } catch {
+      if (reservation.dispatched) settle(key, reservation, true)
       return { status: reservation.dispatched ? "uncertain" : "unavailable" }
     } finally {
       if (!reservation.dispatched) { reservation.cleanup(); reservations.delete(key); dispatchedSnapshots.delete(snapshot) }
@@ -172,8 +175,8 @@ export function hostPermissionTransport(client: PermissionClient, at: HostScope,
       // Preparation and unrelated events cannot confirm our physical write.
       if (!reservation?.dispatched) return
       // A different outcome stays protected, even if another event follows it.
-      if (reservation.resolution === undefined || event.decision !== reservation.decision) reservation.resolution = event.decision
-      prune(key, reservation)
+      reservation.resolved = true
+      settle(key, reservation, event.decision !== reservation.decision)
     },
     async pendingScope(signal) {
       if (!currentEpoch(signal)) throw Error("Pending permission scope unavailable")
