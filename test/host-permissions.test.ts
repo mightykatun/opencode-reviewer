@@ -524,7 +524,10 @@ test("controller + native transport: exact resolution after disappearance confir
 
 test("steering reject sends one native reject with its message and confirms only on a reject resolution", async () => {
   const f = fixture(), snapshot = snapshotRequest(raw(), scope)!, parent = signal()
-  const message = "Rejected by opencode-reviewer: Too broad. Please narrow it."
+  const message = "Rejected by opencode-reviewer: Too broad. Please narrow it. Correction reference: R-1F1A09."
+    + " You may investigate first without the reference. Immediately before one corrected tool call, start a line with [R-1F1A09]"
+    + " and explain in one or two sentences what changed or what evidence addresses the concern. Reuse the reference for later attempts."
+    + " Ask the user if permission is missing. Do not repeat the same call without new evidence or authorization."
   assert.equal((await f.transport.reject(snapshot, parent, () => true, message)).status, "submitted")
   assert.deepEqual(f.state.calls, [{ input: { sessionID: "session", requestID: "request", decision: "reject", message },
     options: { location, signal: parent } }])

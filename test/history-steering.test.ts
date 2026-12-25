@@ -91,7 +91,8 @@ test("the coordinator saves the reason and records a confirmed steering rejectio
     metadata: { review: context.review, kind: "shell" as const, configuredModel: context.configuredModel, provider: context.provider } }
   coordinator.lifecycle({ type: "accepted", request, root: context.root, review: context.review, result, completedAt: 100, timing: { fullReportMs: 1, ratingMs: 1 } })
   assert.equal(f.db.prepare("SELECT count(*) n FROM reviews WHERE reason IS NOT NULL").get()!.n, 0, "unresolved reasons remain memory-only")
-  const fact = { request, automatic: true, approval: "steer-1", review: context.review, decision: "reject" as const, steering: "Please narrow it." }
+  const fact = { request, automatic: true, approval: "steer-1", review: context.review, decision: "reject" as const, steering: "Please narrow it.",
+    message: "Rejected by opencode-reviewer: Deletes too much. Please narrow it. Correction reference: R-ABC123." }
   coordinator.approval({ ...fact, type: "dispatched" })
   coordinator.reply({ requestID: request.id, sessionID: request.sessionID, reply: "reject" })
   coordinator.approval({ ...fact, type: "confirmed" })
@@ -104,6 +105,16 @@ test("the coordinator saves the reason and records a confirmed steering rejectio
   assert.equal(value.totals.activity.rejected, 1)
   const record = selection(f.sql).record!
   assert.equal(historyOutcome(record.outcome, record.steering), "Auto rejected")
+  assert.doesNotMatch(JSON.stringify([record, events, value]), /R-ABC123|Correction reference|steeringContext/)
+  const sibling = { ...request, id: "sibling" }
+  coordinator.observation(sibling, "shell", config, { review: "other", root: context.root })
+  coordinator.lifecycle({ type: "accepted", request: sibling, root: context.root, review: "other",
+    result: { ...result, metadata: { ...result.metadata, review: "other" } }, completedAt: 110, timing: { fullReportMs: 1, ratingMs: 1 } })
+  coordinator.reply({ requestID: sibling.id, sessionID: sibling.sessionID, reply: "reject" })
+  const fanout = totals(f.sql).totals.activity
+  assert.deepEqual([fanout.rejected, fanout.autoRejected], [2, 1])
+  assert.equal(selection(f.sql).record?.context.permission, "sibling")
+  assert.equal(selection(f.sql).record?.steering, undefined)
 })
 
 test("another coordinator recovers a confirmed fast rejection whose remaining report failed", async t => {
