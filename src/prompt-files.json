@@ -12,6 +12,8 @@
   "contract": "contracts/PERMISSION-REVIEW-CONTRACT.md",
   "response": "contracts/RESPONSE-CONTRACT.md",
   "steeringResponse": "contracts/STEERING-RESPONSE-CONTRACT.md",
+  "chainResponse": "contracts/STEERING-CHAIN-RESPONSE-CONTRACT.md",
+  "chainCorrection": "contracts/STEERING-CHAIN-REVIEW-CORRECTION.md",
   "retrievalContract": "contracts/RETRIEVAL-CONTRACT.md",
   "correction": "contracts/PERMISSION-REVIEW-CORRECTION.md",
   "steeringCorrection": "contracts/STEERING-REVIEW-CORRECTION.md",

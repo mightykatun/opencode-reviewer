@@ -38,7 +38,7 @@ test("prompt overrides reject valid final-component symlinks including a swap af
   })
 })
 
-test("all review kinds use named assessment files and one fixed correction contract", async () => {
+test("all review kinds use named assessment files and fixed response and correction contracts", async () => {
   for (const kind of ["shell", "edit", "external-directory", "skill", "tool"] as const) {
     const assessment = (await readFile(new URL(`../${inventory[kind]}`, import.meta.url), "utf8")).trim()
     assert.equal(BUILTIN_PROMPTS[kind].instructions, assessment)
@@ -57,6 +57,15 @@ test("all review kinds use named assessment files and one fixed correction contr
   assert.equal(contract.split("{{responseFormat}}").length, 2)
   assert.equal(reviewContract(false), contract.replace("{{responseFormat}}", response))
   assert.equal(reviewContract(true), contract.replace("{{responseFormat}}", steeringResponse))
+  assert.equal(reviewContract(false, true), reviewContract(false))
+  assert.equal(correctionPrompt("x", false, true), correctionPrompt("x"))
+  const chainResponse = (await readFile(new URL(`../${inventory.chainResponse}`, import.meta.url), "utf8")).trim()
+  assert.equal(reviewContract(true, true), contract.replace("{{responseFormat}}", chainResponse))
+  for (const value of [reviewContract(true, true), correctionPrompt("$&", true, true)]) {
+    assert.match(value, /exactly five fields in this order: "safe" \(boolean\), "chain"/)
+    assert.doesNotMatch(value, /optional|{{validationError}}/i)
+  }
+  assert.match(correctionPrompt("$&", true, true), /failed: \$&\./)
   assert.match(reviewContract(false), /proposed diffs/)
   assert.match(reviewContract(false), /exactly three fields in this order: "safe" \(boolean\), "reason"/)
   assert.doesNotMatch(reviewContract(false), /"steering"/)
@@ -83,6 +92,20 @@ test("all review kinds use named assessment files and one fixed correction contr
   for (const kind of ["shell", "edit", "external-directory", "skill", "tool"] as const)
     assert.doesNotMatch(BUILTIN_PROMPTS[kind].instructions, /literal argument|cat\/head|L-prefixed|excerpt|No directory enumeration|were not inspected/)
   assert.doesNotMatch(BUILTIN_PROMPTS.extraCareful, /auto|countdown|will (?:run|execute)/i)
+})
+
+test("a custom steering prompt cannot replace the chain response, correction or association rules", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "chain-prompts-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(path.join(dir, "STEERING-PROMPT.md"), "Give concise guidance.")
+  const load = () => loadPrompts(dir, new AbortController().signal)
+  assert.equal((await load()).steering, "Give concise guidance.")
+  for (const file of [inventory.chainResponse, inventory.chainCorrection, inventory.steeringFollowUp]) {
+    const target = path.join(dir, path.basename(file))
+    await writeFile(target, "Override")
+    await assert.rejects(load(), /fixed/)
+    await rm(target)
+  }
 })
 
 test("every prompt and contract file avoids semicolons, middle dots and em dashes", async () => {

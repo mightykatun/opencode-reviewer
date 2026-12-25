@@ -34,6 +34,15 @@ export interface ChainSnapshot {
   boundaries: readonly { assistantID: string; callID: string }[]
   claim: SteeringClaim
 }
+/** The only projection permitted in a verdict. The native boundaries and
+ * internal issue versions stay on the server. */
+export interface SteeringContext {
+  issues: readonly OfferedIssue[]
+  claim: SteeringClaim & { liveRefs?: readonly string[] }
+  recentOutput: readonly unknown[]
+  limitations?: readonly string[]
+  omittedOlderItems?: number
+}
 export interface CallIdentity { sessionID: string; assistantID: string; callID: string }
 export interface ChainInput extends CallIdentity {
   permissionID: string

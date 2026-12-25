@@ -31,24 +31,27 @@ export const BUILTIN_PROMPTS: PromptSet = Object.freeze({
   tool: Object.freeze({ instructions: prompt("tool") }),
 })
 /** Fixed verdict contract. The steering schema is used only with autoRejectSteering. */
-export function reviewContract(steering: boolean): string {
-  return prompt("contract").replaceAll("{{responseFormat}}", () => prompt(steering ? "steeringResponse" : "response"))
+export function reviewContract(steering: boolean, issues = false): string {
+  const format = !steering ? "response" : issues ? "chainResponse" : "steeringResponse"
+  return prompt("contract").replaceAll("{{responseFormat}}", () => prompt(format))
 }
 export const RETRIEVAL_CONTRACT = prompt("retrievalContract")
-/** Fixed guidance, included only when a verdict carries steeringFollowUp. */
+/** Fixed guidance, included only when a verdict carries open issues. */
 export const STEERING_FOLLOW_UP_CONTRACT = prompt("steeringFollowUp")
 /** Fixed closing sentences of the native steering reject message. `{{call}}` names the request's tool call. */
 export const STEERING_REJECTION_CONTRACT = prompt("steeringRejection")
 export const CORRECTION = prompt("correction")
 const STEERING_CORRECTION = prompt("steeringCorrection")
+const CHAIN_CORRECTION = prompt("chainCorrection")
 
 /** Session text is literal user guidance, never substituted as a template. */
 export function sessionInstructionsPrompt(text: string): string {
   return `${prompt("sessionInstructions")}\n\n${text}`
 }
 
-export function correctionPrompt(validationError: string, steering = false): string {
-  return (steering ? STEERING_CORRECTION : CORRECTION).replaceAll("{{validationError}}", () => validationError)
+export function correctionPrompt(validationError: string, steering = false, issues = false): string {
+  const correction = !steering ? CORRECTION : issues ? CHAIN_CORRECTION : STEERING_CORRECTION
+  return correction.replaceAll("{{validationError}}", () => validationError)
 }
 
 /** One startup snapshot; absent named files inherit built-ins, invalid ones fail. */
