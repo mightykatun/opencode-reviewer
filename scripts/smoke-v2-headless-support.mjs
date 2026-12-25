@@ -58,10 +58,12 @@ const freePort = () => new Promise((resolve, reject) => {
  * @param {string} options.scenario
  * @param {string[]} options.limitations Printed as Scope lines on success.
  * @param {boolean} [options.holdPermissionRead] Wrap the installed server for a controlled read during policy replacement.
+ * @param {string[]} [options.ask] Permission actions requiring native confirmation.
+ * @param {boolean} [options.correction] Allow a scripted four-message verdict correction.
  * @param {(evidence: any, body: any) => object} options.review Returns the assessment for one reviewer POST.
- * @param {(body: any, context: { userText: string, lastRole: string, toolMessages: any[] }) => { toolCalls?: { name: string, arguments: object }[], text?: string }} [options.agent]
+ * @param {(body: any, context: { userText: string, lastRole: string, toolMessages: any[] }) => object | Promise<object>} [options.agent]
  */
-export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead, ask = ["shell"] }) {
+export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead, ask = ["shell"], correction }) {
   const root = fileURLToPath(new URL("../", import.meta.url))
   const host = process.env.OPENCODE_BIN ?? "opencode"
   await mkdir("/tmp/opencode", { recursive: true })
@@ -95,7 +97,9 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     const json = value => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)) }
     if (req.url === "/review/chat/completions" || req.url === "/replacement/chat/completions") {
       assert.equal(body.stream, false)
-      assert.equal(body.messages.length, 2)
+      if (correction && body.messages.length === 4)
+        assert.deepEqual(body.messages.map(message => message.role), ["system", "user", "assistant", "user"])
+      else assert.equal(body.messages.length, 2)
       assert.equal(body.messages[0].role, "system")
       const evidence = JSON.parse(body.messages[1].content)
       assert.ok(!body.tools, "The verdict request never declares tools")

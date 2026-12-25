@@ -16,16 +16,32 @@ const resolve = (...ids) => safe(`resolve:${ids.join(",")}`)
 
 export async function runChains(scenario) {
   const turns = [], evidence = [], replies = []
+  const completion = scenario === "normal-steering-completion"
+  let correction, corrected = 0
   const fixture = await headlessFixture({
-    fixture: "v2-steering", scenario, ask: ["shell", "edit", "external_directory"],
+    fixture: "v2-steering", scenario, ask: ["shell", "edit", "external_directory"], correction: completion,
     limitations: ["Installed archive on one isolated managed service. Local models script the association. No viewer or live model judgment."],
     agent: (body, { toolMessages }) => new Promise(resume => {
       const properties = body.tools.find(tool => tool.function.name === "shell")?.function.parameters.properties
       turns.push({ resume, result: toolMessages.at(-1), shell: properties })
     }),
-    review: data => {
+    review: (data, body) => {
+      if (body.messages.length === 4) {
+        assert.ok(correction)
+        assert.deepEqual(body.messages.slice(0, 2), correction.messages)
+        assert.deepEqual(JSON.parse(body.messages[2].content), correction.invalid)
+        assert.match(body.messages[3].content, /Invalid chain selection.*five fields/s)
+        correction = undefined
+        corrected++
+        return replies.shift()
+      }
       evidence.push(data)
       assert.ok(replies.length, "Unexpected extra verdict request")
+      if (completion && data.command === "echo UNCERTAIN") {
+        const unknown = refs(data).includes("R-000000") ? "R-FFFFFF" : "R-000000"
+        correction = { messages: body.messages, invalid: retry(unknown) }
+        return correction.invalid
+      }
       return replies.shift()
     },
   })
@@ -193,9 +209,11 @@ export async function runChains(scenario) {
         assert.deepEqual(refs(step.data), [a])
         assert.ok(step.terminal.type === "session.tool.failed" || step.terminal.data.status !== "completed" || step.terminal.data.exit !== 0)
       }
-      const hold = await shell("echo UNCERTAIN", unsafe("uncertain"), { text: "[R-000000] A different concern.", manual: "reject" })
+      const fabricated = a === "R-000000" ? "R-FFFFFF" : "R-000000"
+      const hold = await shell("echo UNCERTAIN", unsafe("uncertain"), { text: `[${fabricated}] A different concern.`, manual: "reject" })
       assert.deepEqual(refs(hold.data), [a])
-      assert.deepEqual(hold.data.steeringContext.claim.liveRefs, a === "R-000000" ? [a] : [])
+      assert.deepEqual(hold.data.steeringContext.claim.liveRefs, [])
+      assert.equal(corrected, 1)
       const override = await shell(command, retry(a), { manual: "once" })
       assert.deepEqual(refs(override.data), [a])
       assert.equal(override.terminal.data.exit, 0)
@@ -225,7 +243,7 @@ export async function runChains(scenario) {
       await checkClosed()
     } else throw Error("Unknown chain fixture")
     await end()
-    assert.equal(result.reviewPOSTs.length, fixture.asked(sessionID).length)
+    assert.equal(result.reviewPOSTs.length, fixture.asked(sessionID).length + corrected)
     assert.deepEqual(await client.permission.list({ sessionID }), [])
     assert.doesNotMatch(JSON.stringify(await fixture.snapshot()), /"chain"|"chainComplete"|steeringContext|Correction reference/)
     await fixture.finish()
