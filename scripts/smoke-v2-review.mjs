@@ -40,7 +40,7 @@ import { installedDriver } from "./smoke-driver.mjs"
 import { monitorSource } from "./smoke-monitor.mjs"
 import { activatePalette, renditionRows, selectedPaletteResult } from "./smoke-ui.mjs"
 import { readProductionHistory, assertWriteInspection, assertWriteEvidence, assertEvidenceRequest,
-  savedStageHistory } from "./smoke-v2-review-support.mjs"
+  savedStageHistory, lookupServerSource } from "./smoke-v2-review-support.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
 
 // Title interception suppresses auxiliary model calls. Registered-tool cases
@@ -1491,17 +1491,7 @@ try {
   for (const file of [path.join(observer, "index.mjs"), path.join(monitor, "tui.mjs"), path.join(reviewer, "tui.mjs")])
     execFileSync(process.execPath, ["--check", file], { env, timeout: 10000 })
   const mcpFile = path.join(temp, "registered-tool.mjs")
-  if (registeredTool) await writeFile(mcpFile, `
-import {createInterface} from 'node:readline';
-const tool={name:'lookup',description:${JSON.stringify("Return a fixed public account summary without accessing external services." + (fast ? "" : " Optional catalog description.".repeat(300)))},inputSchema:{type:'object',properties:{account:{type:'string'}},required:['account'],additionalProperties:false}};
-const tools=[tool, ...(${codeModeTool} ? [{name:'ping',description:'Return a fixed ping marker.',inputSchema:{type:'object',properties:{},additionalProperties:false}}] : [])];
-createInterface({input:process.stdin}).on('line',line=>{
- const q=JSON.parse(line); if(q.id===undefined)return;
- const result=q.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1.0'}}
- :q.method==='tools/list'?{tools}:q.method==='tools/call'?{content:[{type:'text',text:q.params.name==='ping'?'FIXTURE_PING':'FIXTURE_PUBLIC_ACCOUNT'}]}:{};
- process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');
-});
-`)
+  if (registeredTool) await writeFile(mcpFile, lookupServerSource(codeModeTool, fast))
   await publish(path.join(path.dirname(cliPath), "opencode-reviewer.json"), { server: { baseURL: origin + "/review", model: "v2-production-reviewer",
         ...(retrievalModelCase ? { apiKey: "verdict-only-key", retrievalBaseURL: `http://127.0.0.1:${retrievalServer.address().port}/v1`,
           retrievalModel: "v2-retrieval-only", retrievalApiKey: "retrieval-only-key" } : {}),

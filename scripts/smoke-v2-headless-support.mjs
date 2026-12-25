@@ -59,11 +59,12 @@ const freePort = () => new Promise((resolve, reject) => {
  * @param {string[]} options.limitations Printed as Scope lines on success.
  * @param {boolean} [options.holdPermissionRead] Wrap the installed server for a controlled read during policy replacement.
  * @param {string[]} [options.ask] Permission actions requiring native confirmation.
+ * @param {string} [options.lookupSource] Local MCP lookup server used by Code Mode.
  * @param {boolean} [options.correction] Allow a scripted four-message verdict correction.
  * @param {(evidence: any, body: any) => object} options.review Returns the assessment for one reviewer POST.
  * @param {(body: any, context: { userText: string, lastRole: string, toolMessages: any[] }) => object | Promise<object>} [options.agent]
  */
-export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead, ask = ["shell"], correction }) {
+export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead, ask = ["shell"], correction, lookupSource }) {
   const root = fileURLToPath(new URL("../", import.meta.url))
   const host = process.env.OPENCODE_BIN ?? "opencode"
   await mkdir("/tmp/opencode", { recursive: true })
@@ -160,7 +161,10 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     await writeFile(path.join(plugin, "index.mjs"), barrier.serverSource(path.join(installed, "dist/server.js")))
   }
   // The server entry only. No cli.json and no terminal exist in this fixture.
+  const mcpFile = path.join(temp, "registered-tool.mjs")
+  if (lookupSource) await writeFile(mcpFile, lookupSource)
   await writeFile(path.join(project, "opencode.json"), JSON.stringify({ $schema: "https://opencode.ai/config.json", model: "fixture/fixture", update: "disable",
+    ...(lookupSource && { mcp: { servers: { fixture: { type: "local", command: [process.execPath, mcpFile] } } } }),
     plugins: [plugin], permissions: [{ action: "*", resource: "*", effect: "allow" }, ...ask.map(action => ({ action, resource: "*", effect: "ask" }))],
     providers: { fixture: { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: origin + "/v1", apiKey: "synthetic-only" },
       models: { fixture: { name: "Fixture", capabilities: { tools: true }, limit: { context: 64000, output: 2000 } } } } } }, null, 2))

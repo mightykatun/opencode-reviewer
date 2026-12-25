@@ -6,6 +6,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { headlessFixture, rejectionReference, reviewerModel } from "./smoke-v2-headless-support.mjs"
+import { lookupServerSource } from "./smoke-v2-review-support.mjs"
 
 const unsafe = chain => ({ safe: false, chain, reason: "The change exceeds the requested scope.",
   steering: "Please narrow the change.", desc: "The fixture models a scope violation." })
@@ -17,9 +18,11 @@ const resolve = (...ids) => safe(`resolve:${ids.join(",")}`)
 export async function runChains(scenario) {
   const turns = [], evidence = [], replies = []
   const completion = scenario === "normal-steering-completion"
+  const multiple = scenario === "normal-steering-multiple"
   let correction, corrected = 0
   const fixture = await headlessFixture({
-    fixture: "v2-steering", scenario, ask: ["shell", "edit", "external_directory"], correction: completion,
+    fixture: "v2-steering", scenario, ask: ["shell", "edit", "external_directory", ...(multiple ? ["fixture_lookup"] : [])],
+    correction: completion, lookupSource: multiple ? lookupServerSource(true, true) : undefined,
     limitations: ["Installed archive on one isolated managed service. Local models script the association. No viewer or live model judgment."],
     agent: (body, { toolMessages }) => new Promise(resume => {
       const properties = body.tools.find(tool => tool.function.name === "shell")?.function.parameters.properties
@@ -75,7 +78,7 @@ export async function runChains(scenario) {
       if (manual) {
         const pending = await until("completed manual verdict", async () => {
           const row = (await fixture.snapshot()).views.find(row => row.view.request.sessionID === sessionID && !row.view.resolved)
-          return row?.view.status === "complete" && row
+          return row?.view.status === "complete" && row.view.assessment?.safe === false && row
         })
         assert.equal(pending.view.assessment.safe, false)
         assert.equal(pending.view.autoApproval, undefined)
@@ -97,7 +100,7 @@ export async function runChains(scenario) {
       for (const [index, data] of seen.entries()) {
         const assessment = verdicts[index]
         assert.equal(data.permission.source.id, output.id)
-        const decision = manual ?? (assessment.safe ? "once" : "reject")
+        const decision = index === verdicts.length - 1 && manual ? manual : assessment.safe ? "once" : "reject"
         const id = data.permission.id
         await until("native resolution", () => fixture.replied(id).length)
         assert.deepEqual(fixture.replied(id).map(event => event.data.reply), [decision])
@@ -140,7 +143,7 @@ export async function runChains(scenario) {
       assert.doesNotMatch(JSON.stringify(context.recentOutput), /synthetic-only|This prints the isolated marker/)
       assert.ok(fix.data.userHistory.some(entry => entry.type === "questions" && JSON.stringify(entry).includes("Allow marker")))
       await checkClosed()
-    } else if (scenario === "normal-steering-multiple") {
+    } else if (multiple) {
       const { ref: b } = await shell("echo SECOND", unsafe("new"))
       assert.ok(b && a !== b)
       const target = path.join(fixture.project, "attempt.txt")
@@ -175,6 +178,30 @@ export async function runChains(scenario) {
         assert.doesNotMatch(JSON.stringify(data.steeringContext), /unapproved edit/)
       }
       assert.equal(await readFile(outside, "utf8"), "combined\n")
+      await checkClosed()
+
+      // Native Code Mode can catch a rejected inner operation and still report
+      // outer success. Only an invocation with all its grants can close the issue.
+      const { ref } = await shell("echo LOOKUP", unsafe())
+      const code = `search({namespace:"fixture",query:"lookup"})
+await tools.fixture.lookup({account:"first"})
+try { return await tools.fixture.lookup({account:"second"}) }
+catch { return "handled" }`
+      const explanation = "I limited the lookup to the fixture accounts."
+      for (const deny of [true, false]) {
+        const step = await call("execute", { code }, [resolve(ref), deny ? unsafe("uncertain") : resolve(ref)],
+          { text: `[${ref}] ${explanation}`, manual: deny ? "reject" : undefined })
+        assert.equal(step.terminal.type, "session.tool.success")
+        assert.deepEqual(step.seen[0].permission.source, step.seen[1].permission.source)
+        for (const data of step.seen) {
+          assert.equal(data.tool, "execute")
+          assert.equal(data.permission.action, "fixture_lookup")
+          assert.equal(data.codeMode.linkage, "unverified")
+          assert.deepEqual(data.operation.input, { code })
+          assert.deepEqual(refs(data), [ref])
+          assert.deepEqual(data.steeringContext.claim, { status: "present", refs: [ref], liveRefs: [ref], explanation })
+        }
+      }
       await checkClosed()
     } else if (scenario === "normal-steering-omissions") {
       const issued = [a]

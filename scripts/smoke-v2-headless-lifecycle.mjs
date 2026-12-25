@@ -20,7 +20,7 @@ const limitations = [
   {
     "human-reply-race": "The human reply lands during an armed countdown, before dispatch. The exact dispatch-instant race is proved by the host's first-reply-wins behavior (Phase 1) and the controller's no-retry rule in source tests.",
     "managed-required": "OpenCode applies an isolated global tool policy to a Safe head and a pending sibling of an Unsafe head. Siblings arriving after verification are outside this check.",
-    "same-step-steering": "Two shell calls in one assistant step. The sibling rejection is the host's own effect of the one steering write.",
+    "same-step-steering": "Native sibling rejection, one reference shared across directory and shell permissions, and a marked call followed by an unmarked sibling.",
     "root-blocker-child-progress": "Parent and child sessions share one location. Cross-location descendants are covered by the worktree fixtures.",
     "policy-edit-pending": "Policy edits replace the file atomically. Prompt directory changes and invalid JSON are source-tested.",
     "overlapping-edit": "The installed server's final evidence read is held across two observed policy edits. Source tests count intermediate inventory reads.",
@@ -29,6 +29,8 @@ const limitations = [
     "server-state-upgrade": "Synthetic 2.8 files stand in for a real v1 database. Their bytes and metadata are compared, never their contents.",
   }[scenario],
 ]
+let correctionRef
+const explanation = "I narrowed this check to the fixture."
 const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenario, limitations,
   ask: scenario === "same-step-steering" ? ["shell", "external_directory"] : undefined,
   holdPermissionRead: scenario === "overlapping-edit",
@@ -49,6 +51,8 @@ const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenar
       return { toolCalls: commands.map(command => ({ name: "shell", arguments: { command } })) }
     }
     if (scenario === "same-step-steering") {
+      if (userText.includes("parallel correction")) return { text: `[${correctionRef}] ${explanation}`, separateCalls: true,
+        toolCalls: ["echo MARKED", "echo UNMARKED"].map(command => ({ name: "shell", arguments: { command } })) }
       if (userText.includes("outside")) return { toolCalls: [{ name: "shell", arguments: { command: "echo OUTSIDE", workdir: fixture.temp } }] }
       return { text: "I will run two commands.", separateCalls: true,
         toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo HEADLESS_SIBLING" } }] }
@@ -195,6 +199,7 @@ try {
     assert.equal(result.reviewPOSTs.filter(post => post.assessment.safe === false).length, 1, "Exactly one Unsafe steering verdict")
     const blockerResult = await until("blocker tool result", () => toolResult(blocker.data.source.id))
     const ref = rejectionReference(blockerResult.content, unsafe(true).reason, unsafe(true).steering)
+    correctionRef = ref
     assert.equal((await until("sibling tool result", () => toolResult(sibling.data.source.id))).content, blockerResult.content)
     // Both native rejections count once. Only the dispatched steering is an automatic rejection.
     const statistics = await until("recorded statistics", async () => { const value = await totals(session.id); return value.conversation?.totals.activity.autoRejected === 1 && value })
@@ -231,6 +236,26 @@ try {
     assert.equal(completed.status, "completed")
     assert.equal(completed.exit, 0)
     assert.ok(!completed.signal && !completed.timeout && !completed.killed && !completed.background)
+    await until("outside command idle", async () => (await client.session.get({ sessionID: session.id })).time.idle)
+    await client.session.prompt({ sessionID: session.id, text: "Run the parallel correction." })
+    const pair = await until("two parallel reviews", () => {
+      const requests = fixture.asked(session.id).slice(4).map(event => event.data)
+      return requests.length === 2 && requests.every(request => result.reviewPOSTs.some(post => post.evidence.permission.id === request.id)) && requests
+    })
+    const marked = pair.find(request => request.resources[0] === "echo MARKED")
+    const unmarked = pair.find(request => request.resources[0] === "echo UNMARKED")
+    assert.equal(marked.source.messageID, unmarked.source.messageID)
+    const step = await client.session.message.get({ sessionID: session.id, messageID: marked.source.messageID }, { location })
+    assert.deepEqual(step.content.map(part => part.type === "text" ? part.text : part.id),
+      [`[${ref}] ${explanation}`, marked.source.id, unmarked.source.id])
+    const claim = request => result.reviewPOSTs.find(post => post.evidence.permission.id === request.id).evidence.steeringContext.claim
+    assert.deepEqual(claim(marked), { status: "present", refs: [ref], liveRefs: [ref], explanation })
+    assert.deepEqual(claim(unmarked), { status: "missing" })
+    for (const request of pair) {
+      assert.deepEqual(replied(request.id), [])
+      await client.permission.reply({ sessionID: session.id, requestID: request.id, decision: "once" })
+      await terminal(request, "session.tool.success")
+    }
   } else if (scenario === "root-blocker-child-progress") {
     await fixture.writePolicy(policy())
     await fixture.startService()

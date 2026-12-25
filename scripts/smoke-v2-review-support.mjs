@@ -4,6 +4,22 @@ import { createHash } from "node:crypto"
 import { lstat } from "node:fs/promises"
 import { DatabaseSync } from "node:sqlite"
 
+/** A loopback fixture's local MCP process. Both review and steering use the
+ * same genuine registered tool and native Code Mode discovery. */
+export function lookupServerSource(codeModeTool, fast) {
+  return `
+import {createInterface} from 'node:readline';
+const tool={name:'lookup',description:${JSON.stringify("Return a fixed public account summary without accessing external services." + (fast ? "" : " Optional catalog description.".repeat(300)))},inputSchema:{type:'object',properties:{account:{type:'string'}},required:['account'],additionalProperties:false}};
+const tools=[tool, ...(${codeModeTool} ? [{name:'ping',description:'Return a fixed ping marker.',inputSchema:{type:'object',properties:{},additionalProperties:false}}] : [])];
+createInterface({input:process.stdin}).on('line',line=>{
+ const q=JSON.parse(line); if(q.id===undefined)return;
+ const result=q.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1.0'}}
+ :q.method==='tools/list'?{tools}:q.method==='tools/call'?{content:[{type:'text',text:q.params.name==='ping'?'FIXTURE_PING':'FIXTURE_PUBLIC_ACCOUNT'}]}:{};
+ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');
+});
+`
+}
+
 export async function readProductionHistory(file) {
   const stat = await lstat(file).catch(error => { if (error.code === "ENOENT") return undefined; throw error })
   if (!stat) return undefined
