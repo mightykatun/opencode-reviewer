@@ -10,6 +10,24 @@ function field(value: unknown, name: string): unknown {
   return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined
 }
 
+/** Only one item in this exact assistant message may own the call ID. */
+export function uniqueTool(message: unknown, assistantID: string, callID: string) {
+  if (field(message, "id") !== assistantID || field(message, "type") !== "assistant") return
+  const content = field(message, "content")
+  if (!Array.isArray(content) || types.isProxy(content) || content.length > 16384) return
+  let found: unknown, position = -1
+  for (let index = 0; index < content.length; index++) {
+    const entry = field(content, String(index))
+    if (field(entry, "type") !== "tool" || field(entry, "id") !== callID) continue
+    if (found) return
+    found = entry
+    position = index
+  }
+  if (!found) return
+  const state = field(found, "state")
+  return { content, position, name: field(found, "name"), status: field(state, "status"), input: field(state, "input") }
+}
+
 /** Join a direct durable tool item or the outer Code Mode invocation to its capture.
  * messageSessionID is the actual session used by the scoped public message.get.
  * No nested JavaScript parsing, name-prefix inference or event ordering is used.
@@ -20,23 +38,11 @@ export function bindHostInvocation(snapshot: HostRequestSnapshot, messageSession
   const { request, scope } = snapshot, source = request.source
   if (!source || !captured || request.sessionID !== messageSessionID
     || captured.sessionID !== request.sessionID || captured.assistantID !== source.assistantID || captured.callID !== source.id
-    || captured.epoch !== scope.epoch || !sameLocation(captured.location, scope.location)
-    || field(message, "id") !== source.assistantID || field(message, "type") !== "assistant") return
-  const content = field(message, "content")
-  if (!Array.isArray(content) || types.isProxy(content) || content.length > 16384) return
-  let found: unknown
-  let position = -1
-  for (let index = 0; index < content.length; index++) {
-    const entry = field(content, String(index))
-    if (field(entry, "type") !== "tool" || field(entry, "id") !== source.id) continue
-    if (found) return
-    found = entry
-    position = index
-  }
-  const state = field(found, "state")
-  if (!found || field(found, "name") !== captured.tool
+    || captured.epoch !== scope.epoch || !sameLocation(captured.location, scope.location)) return
+  const tool = uniqueTool(message, source.assistantID, source.id)
+  if (!tool || tool.name !== captured.tool
     || (captured.tool === "execute" && (!codeModeToolAction(request.action) || typeof captured.input.code !== "string"))
-    || field(state, "status") !== "running" || !sameHostJSON(field(state, "input"), captured.input)) return
-  bound?.(content, position)
+    || tool.status !== "running" || !sameHostJSON(tool.input, captured.input)) return
+  bound?.(tool.content, tool.position)
   return captured
 }

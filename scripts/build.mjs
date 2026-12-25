@@ -125,7 +125,7 @@ verifyThemeSyntaxBuild(terminal.metafile)
 const serverOnly = new Set(["host-evaluate", "reviewer", "retrieval", "retrieval-tools", "policy", "decision-ledger", "hosting",
   "history-store", "history-storage-worker", "local-state", "session-mode", "session-yolo", "session-instructions", "host-permissions",
   "controller", "prompts", "steering", "steering-chains", "steering-selection", "steering-claim", "steering-follow-up",
-  "server-runtime", "sound-file", "companion-reads", "companion-access", "approval-transaction"])
+  "steering-terminal", "server-runtime", "sound-file", "companion-reads", "companion-access", "approval-transaction"])
 for (const [file, input] of Object.entries(terminal.metafile.outputs["dist/tui.js"].inputs)) {
   if (input.bytesInOutput && serverOnly.has(file.replace(/^src\//, "").replace(/\.ts$/, "")))
     throw new Error(`Server implementation in terminal bundle: ${file}`)
