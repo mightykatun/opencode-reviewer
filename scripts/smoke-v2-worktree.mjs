@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { DatabaseSync } from "node:sqlite"
@@ -54,8 +54,10 @@ function worktreeMonitor(ctx, { record, location, options }) {
         await ctx.client.debug.location.evict({ location: { directory: command.directory } }, options())
       } else if (command.type === "child-queue") {
         ctx.data.session.permission.invalidate(command.sessionID)
-        try { await ctx.data.session.permission.sync(command.sessionID); return "readable" }
-        catch { return "unreadable" }
+        await ctx.data.session.permission.sync(command.sessionID)
+        // Sync can leave a never-populated key absent. Verify emptiness on the server too.
+        return { cached: ctx.data.session.permission.list(command.sessionID),
+          pending: await ctx.client.permission.list({ sessionID: command.sessionID }, options()) }
       } else throw Error("Unknown worktree control")
     },
   }
@@ -189,7 +191,12 @@ try {
     await command({ type: "evict-worktree", directory: worktree })
     git(["worktree", "remove", worktree])
     assert.ok((await command({ type: "family", sessionID })).family.includes(child.id))
-    assert.equal(await command({ type: "child-queue", sessionID: child.id }), "unreadable")
+    await assert.rejects(lstat(worktree), { code: "ENOENT" })
+    // OpenCode lists in-memory permissions without starting an evicted location.
+    const queue = await command({ type: "child-queue", sessionID: child.id })
+    assert.deepEqual(queue.pending, [])
+    if (queue.cached !== undefined) assert.deepEqual(queue.cached, [])
+    await assert.rejects(lstat(worktree), { code: "ENOENT" })
     await enableReviewer()
   }
   const ownerSnapshot = await verifiedSnapshot(service, directory)
@@ -288,6 +295,7 @@ try {
     await until("native continuation", () => completed === 1)
     assert.equal(await marker(directory), "executed\n")
     if (!removed) assert.equal(await marker(project), "", "The command ran in the worktree only")
+    else await assert.rejects(lstat(worktree), { code: "ENOENT" })
     assert.deepEqual(await pending(), [])
     const db = await until("saved report", async () => (await database())?.rows.length === 1 && database())
     assert.equal(db.reviews.length, 1, "Exactly one composition reviewed the request")
