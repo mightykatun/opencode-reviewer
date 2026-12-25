@@ -49,7 +49,7 @@ const freePort = () => new Promise((resolve, reject) => {
  * @param {(evidence: any, body: any) => object} options.review Returns the assessment for one reviewer POST.
  * @param {(body: any, context: { userText: string, lastRole: string, toolMessages: any[] }) => { toolCalls?: { name: string, arguments: object }[], text?: string }} [options.agent]
  */
-export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead }) {
+export async function headlessFixture({ fixture, scenario, limitations, review, agent, holdPermissionRead, ask = ["shell"] }) {
   const root = fileURLToPath(new URL("../", import.meta.url))
   const host = process.env.OPENCODE_BIN ?? "opencode"
   await mkdir("/tmp/opencode", { recursive: true })
@@ -101,12 +101,20 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     const userText = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content ?? "")
     result.modelCalls.push({ at: Date.now(), roles: body.messages.map(message => message.role), toolMessages, userText })
     const plan = agent ? agent(body, { userText, lastRole: last.role, toolMessages }) : (last.role === "tool" ? { text: "done" } : { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_MARKER" } }] })
-    const message = plan.toolCalls?.length ? { role: "assistant", content: null, tool_calls: plan.toolCalls.map((call, index) => ({ index, id: `headless-call-${++callCounter}`, type: "function",
+    const message = plan.toolCalls?.length ? { role: "assistant", content: plan.text ?? null, tool_calls: plan.toolCalls.map((call, index) => ({ index, id: `headless-call-${++callCounter}`, type: "function",
       function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) } : { role: "assistant", content: plan.text ?? "done" }
     const finish = message.tool_calls ? "tool_calls" : "stop"
     if (body.stream) {
       res.writeHead(200, { "Content-Type": "text/event-stream" })
-      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: message, finish_reason: null }] })}\n\n`)
+      const delta = value => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: value, finish_reason: null }] })}\n\n`)
+      if (plan.separateCalls) {
+        delta({ role: "assistant", content: plan.text })
+        for (const call of message.tool_calls) {
+          delta({ tool_calls: [call] })
+          await sleep(100)
+        }
+        result.separateCalls = true
+      } else delta(message)
       res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n`)
       res.end("data: [DONE]\n\n")
     } else json({ choices: [{ message, finish_reason: finish }] })
@@ -136,7 +144,7 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
   }
   // The server entry only. No cli.json and no terminal exist in this fixture.
   await writeFile(path.join(project, "opencode.json"), JSON.stringify({ $schema: "https://opencode.ai/config.json", model: "fixture/fixture", update: "disable",
-    plugins: [plugin], permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "shell", resource: "*", effect: "ask" }],
+    plugins: [plugin], permissions: [{ action: "*", resource: "*", effect: "allow" }, ...ask.map(action => ({ action, resource: "*", effect: "ask" }))],
     providers: { fixture: { package: "@opencode/ai/providers/openai-compatible", settings: { baseURL: origin + "/v1", apiKey: "synthetic-only" },
       models: { fixture: { name: "Fixture", capabilities: { tools: true }, limit: { context: 64000, output: 2000 } } } } } }, null, 2))
 
@@ -166,6 +174,12 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     const subscription = new AbortController()
     void (async () => { try { for await (const event of client.event.subscribe({ signal: subscription.signal })) {
       if (event.type === "permission.asked" || event.type === "permission.replied") result.events.push({ at: Date.now(), type: event.type, service: name, location: event.location?.directory, data: event.data })
+      if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
+        const { sessionID, assistantMessageID, id, metadata } = event.data
+        const { status, exit, signal, timeout, killed, background } = metadata ?? {}
+        result.events.push({ at: Date.now(), type: event.type, service: name, location: event.location?.directory,
+          data: { sessionID, assistantMessageID, id, status, exit, signal, timeout, killed, background } })
+      }
     } } catch {} })()
     service = { name, port, client, pid: info.pid, subscription }
     result.services.push({ name, port, pid: info.pid, startedAt: Date.now() })

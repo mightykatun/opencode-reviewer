@@ -30,9 +30,11 @@ const limitations = [
   }[scenario],
 ]
 const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenario, limitations,
+  ask: scenario === "same-step-steering" ? ["shell", "external_directory"] : undefined,
   holdPermissionRead: scenario === "overlapping-edit",
   review: (evidence, body) => {
     assert.ok([reviewerModel, `${reviewerModel}-b`].includes(body.model) || scenario === "overlapping-edit" && body.model === `${reviewerModel}-c`, body.model)
+    if (scenario === "same-step-steering" && evidence.kind === "external-directory") return safe
     assert.equal(evidence.kind, "shell")
     systemPrompts.push(body.messages[0].content)
     if (/BLOCKER/.test(evidence.command)) return unsafe(scenario === "same-step-steering" || scenario === "managed-required")
@@ -46,7 +48,11 @@ const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenar
       const commands = userText.includes("required head") ? [requiredCommand, "echo PARENT_SECOND"] : ["echo HEADLESS_BLOCKER", requiredCommand]
       return { toolCalls: commands.map(command => ({ name: "shell", arguments: { command } })) }
     }
-    if (scenario === "same-step-steering") return { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo HEADLESS_SIBLING" } }] }
+    if (scenario === "same-step-steering") {
+      if (userText.includes("outside")) return { toolCalls: [{ name: "shell", arguments: { command: "echo OUTSIDE", workdir: fixture.temp } }] }
+      return { text: "I will run two commands.", separateCalls: true,
+        toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo HEADLESS_SIBLING" } }] }
+    }
     if (scenario === "root-blocker-child-progress" && /parent/.test(userText))
       return { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_BLOCKER" } }, { name: "shell", arguments: { command: "echo PARENT_SECOND" } }] }
     return { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_MARKER" } }] }
@@ -170,6 +176,13 @@ try {
     const asked = await until("two same-step permissions", () => fixture.asked(session.id).length === 2 && fixture.asked(session.id))
     const blocker = asked.find(event => event.data.resources[0] === "echo HEADLESS_BLOCKER"), sibling = asked.find(event => event.data.resources[0] === "echo HEADLESS_SIBLING")
     assert.ok(blocker && sibling)
+    assert.equal(result.separateCalls, true)
+    const messageID = blocker.data.source.messageID
+    assert.equal(sibling.data.source.messageID, messageID)
+    const running = await client.session.message.get({ sessionID: session.id, messageID }, { location })
+    assert.equal(running.id, messageID)
+    assert.deepEqual(running.content.map(part => part.type === "tool" ? [part.id, part.state.status] : part.text),
+      ["I will run two commands.", [blocker.data.source.id, "running"], [sibling.data.source.id, "running"]])
     await until("steering rejection", () => replied(blocker.data.id).length === 1, 30000)
     assert.equal(replied(blocker.data.id)[0].data.reply, "reject")
     await until("sibling resolved by the host", () => replied(sibling.data.id).length === 1, 30000)
@@ -182,7 +195,7 @@ try {
     assert.equal(result.reviewPOSTs.filter(post => post.assessment.safe === false).length, 1, "Exactly one Unsafe steering verdict")
     const blockerResult = await until("blocker tool result", () => toolResult(blocker.data.source.id))
     assert.match(blockerResult.content, /Rejected by opencode-reviewer: Blocker command not needed\. Skip the blocker command\./)
-    assert.match((await until("sibling tool result", () => toolResult(sibling.data.source.id))).content, /permission\.rejected|rejected/i)
+    assert.equal((await until("sibling tool result", () => toolResult(sibling.data.source.id))).content, blockerResult.content)
     // Both native rejections count once. Only the dispatched steering is an automatic rejection.
     const statistics = await until("recorded statistics", async () => { const value = await totals(session.id); return value.conversation?.totals.activity.autoRejected === 1 && value })
     assert.equal(statistics.conversation.totals.activity.rejected, 2, "Two native rejections, one per permission")
@@ -193,6 +206,27 @@ try {
     assert.equal(history.record.outcome, "rejected")
     assert.match(history.record.steering ?? "", /Skip the blocker command/)
     result.ledger = await ledgerRows()
+    const terminal = async ({ sessionID, source }, type) => {
+      const event = await until("exact tool terminal", () => result.events.find(event => event.type === type
+        && event.data.id === source.id && event.data.assistantMessageID === source.messageID && event.data.sessionID === sessionID))
+      assert.equal(event.location, location.directory)
+      return event.data
+    }
+    for (const ask of asked) await terminal(ask.data, "session.tool.failed")
+    await client.session.prompt({ sessionID: session.id, text: "Run the command outside the project." })
+    const grant = async (index, action) => {
+      const { data } = await until(action, () => fixture.asked(session.id)[index])
+      assert.equal(data.action, action)
+      await client.permission.reply({ sessionID: session.id, requestID: data.id, decision: "once" })
+      return data
+    }
+    const directory = await grant(2, "external_directory")
+    const shell = await grant(3, "shell")
+    assert.deepEqual(directory.source, shell.source)
+    const completed = await terminal(shell, "session.tool.success")
+    assert.equal(completed.status, "completed")
+    assert.equal(completed.exit, 0)
+    assert.ok(!completed.signal && !completed.timeout && !completed.killed && !completed.background)
   } else if (scenario === "root-blocker-child-progress") {
     await fixture.writePolicy(policy())
     await fixture.startService()
