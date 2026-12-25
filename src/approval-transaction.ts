@@ -22,11 +22,10 @@ interface SubmissionPolicy {
  * requires both our local acknowledgement and the first exact native event of the
  * same decision: once for approval, reject for steering. */
 export class ApprovalTransaction<R extends RequestIdentity> {
-  readonly approval = randomUUID()
   private current: ApprovalTransactionState = "preparing"
   private sent = false
   private writing = false
-  private settled = false
+  private finished = false
   private acknowledgement = new AbortController()
   private reply?: string
   private resolveEvent!: (decision: string) => void
@@ -34,7 +33,8 @@ export class ApprovalTransaction<R extends RequestIdentity> {
 
   constructor(readonly request: R, readonly root: string | undefined, private review: string, private automatic: boolean,
     private permissionResolved: unknown, private observe: (fact: ApprovalFact<R>) => unknown,
-    readonly decision: NativeDecision = "once", private steering?: { message: string; text: string }) {}
+    readonly decision: NativeDecision = "once", private steering?: { message: string; text: string },
+    private settlement?: (confirmed: boolean) => void, readonly approval: string = randomUUID()) {}
 
   get state() { return this.current }
   get dispatched() { return this.sent }
@@ -48,9 +48,25 @@ export class ApprovalTransaction<R extends RequestIdentity> {
     return true
   }
 
-  abort(reason?: unknown) { this.acknowledgement.abort(reason) }
+  abort(reason?: unknown) {
+    this.settle(false)
+    this.acknowledgement.abort(reason)
+  }
 
   private terminal() { return this.current === "confirmed" || this.current === "uncertain" || this.current === "not-sent" }
+
+  /** Seal the outcome before running private bookkeeping. A callback failure or
+   * late transport continuation cannot reopen the transaction. */
+  private settle(confirmed: boolean) {
+    if (this.terminal()) return
+    this.current = confirmed ? "confirmed" : this.sent ? "uncertain" : "not-sent"
+    const settlement = this.settlement
+    this.settlement = undefined
+    if (settlement) {
+      try { void Promise.resolve(settlement(confirmed)).catch(() => {}) } catch {}
+    }
+  }
+
   private fact(type: ApprovalFact<R>["type"]) {
     const fact: ApprovalFact<R> = { type, request: this.request, automatic: this.automatic, approval: this.approval, review: this.review,
       ...(this.decision === "reject" ? { decision: "reject" as const, steering: this.steering?.text,
@@ -73,7 +89,7 @@ export class ApprovalTransaction<R extends RequestIdentity> {
       await withDeadline(this.acknowledgement.signal, remaining, async bounded => {
         // Allocate and connect confirmation ownership before the final guard.
         const abortEvent = () => {
-          if (!this.terminal()) this.current = this.sent ? "uncertain" : "not-sent"
+          this.settle(false)
           this.resolveEvent("unavailable")
         }
         bounded.addEventListener("abort", abortEvent, { once: true })
@@ -98,15 +114,15 @@ export class ApprovalTransaction<R extends RequestIdentity> {
           reviewStage(signal, "Approval verification")
           reviewStage(bounded, "Approval acknowledgement")
           if (!policy.guard()) return
-          if (this.decision === "reject" && (!writer.reject || !this.steering)) { this.current = "not-sent"; return }
+          if (this.decision === "reject" && (!writer.reject || !this.steering)) { this.settle(false); return }
           const result = this.decision === "reject" ? await writer.reject!(this.request, bounded, dispatch, this.steering!.message)
             : await writer.once(this.request, bounded, dispatch)
-          if (!this.sent) { this.current = "not-sent"; return }
+          if (!this.sent) { this.settle(false); return }
           if (result.status !== "submitted" || this.terminal()) throw Error("Native approval acknowledgement uncertain")
           this.current = "acknowledged"
           if (await this.event !== this.decision) throw Error("Native reply did not match the dispatched decision")
           if (!bounded.aborted && this.current === "acknowledged") {
-            this.current = "confirmed"
+            this.settle(true)
             policy.confirming()
             this.fact("confirmed")
             policy.confirmed()
@@ -114,7 +130,7 @@ export class ApprovalTransaction<R extends RequestIdentity> {
         } finally { bounded.removeEventListener("abort", abortEvent) }
       }, "Approval acknowledgement", signal)
     } catch (error) {
-      if (!this.terminal()) this.current = this.sent ? "uncertain" : "not-sent"
+      this.settle(false)
       throw error
     } finally {
       this.writing = false
@@ -125,9 +141,11 @@ export class ApprovalTransaction<R extends RequestIdentity> {
 
   /** Includes approvals stopped during verification, before submit was entered. */
   finish() {
-    if (this.settled) return
-    this.settled = true
-    if (!this.terminal()) this.current = this.sent ? "uncertain" : "not-sent"
+    // A dispatched submit owns its final publication. Reentrant cleanup during
+    // private settlement must leave the confirmed fact ahead of the settled fact.
+    if (this.finished || (this.writing && this.sent && this.terminal())) return
+    this.finished = true
+    this.settle(false)
     this.fact("settled")
   }
 }
