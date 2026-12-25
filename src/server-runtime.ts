@@ -20,6 +20,7 @@ import { SessionInstructionsStore } from "./session-instructions.js"
 import { SessionAncestry } from "./session-ancestry.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { localStateRoot, historyStateRoot } from "./local-state.js"
+import { readPrivateRecord } from "./private-record.js"
 import { createCompanionServer, type CompanionServer } from "./companion-reads.js"
 import { directCompanionAccess } from "./companion-access.js"
 import { HostingBinder, type HostingDependencies, type HostingState } from "./hosting.js"
@@ -997,15 +998,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             try {
               const stat = await handle.stat()
               if (!stat.isFile() || stat.size === 0 || stat.size > MAX_SOUND_BYTES) continue
-              const buffer = Buffer.alloc(stat.size)
-              let size = 0
-              while (size < buffer.length) {
-                call.signal.throwIfAborted()
-                const result = await handle.read(buffer, size, buffer.length - size, size)
-                if (!result.bytesRead) break
-                size += result.bytesRead
-              }
-              if (size !== stat.size) continue
+              const buffer = await readPrivateRecord(handle, stat.size, call.signal)
+              if (buffer.length !== stat.size) continue
               return { format: candidate, data: buffer.toString("base64") }
             } finally { await handle.close() }
           } catch (error) {

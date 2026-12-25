@@ -428,7 +428,7 @@ export async function collectHostOperation(owned: OperationRead, options: HostEv
   }
   const command = requiredText(invocation.input, "command")
   const { cwd, ...execution } = shellLocation(invocation)
-  const canonical = await files.scope(signal).canonical(cwd)
+  const canonical = await files.canonical(cwd, signal)
   if (!canonical.path) base.limitations.push(`Canonical invocation working directory unavailable (${canonical.reason}); the declared working directory is retained.`)
   else if (canonical.path !== cwd) base.limitations.push("Declared invocation directory differs from its canonical path. Inherited shell PWD is unavailable; neither path alone establishes the logical directory after cd.")
   reviewStage(signal, "Evidence collection")

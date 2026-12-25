@@ -27,7 +27,19 @@ export class FileAccess {
   private active = 0
   constructor(readonly io: FileIO = { open, realpath: (name) => realpath(name) }, readonly timing: FileTiming = defaults) {}
   get outstanding() { return this.active }
-  scope(signal: AbortSignal) { return new FileScope(this, signal) }
+  async canonical(filename: string, signal: AbortSignal): Promise<CanonicalPath> {
+    const budget = Math.min(this.timing.pathMs, this.timing.totalMs, remainingTime(signal) / 3)
+    try {
+      return await this.run(signal, budget, "File path lookup", async bounded => {
+        const path = await physicalPath(filename, this.io, bounded)
+        bounded.throwIfAborted()
+        return { path }
+      })
+    } catch (error) {
+      signal.throwIfAborted()
+      return { path: null, reason: fileFailure(error) }
+    }
+  }
 
   async run<T>(parent: AbortSignal, ms: number, stage: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
     parent.throwIfAborted()
@@ -70,43 +82,5 @@ export async function physicalPath(filename: string, io: FileIO, signal: AbortSi
       signal.throwIfAborted()
       pending = `${path.dirname(opened)}/${pending.slice(parent.index + parent[0].length).replace(/^\//, "")}`
     } finally { await handle.close() }
-  }
-}
-
-/** One shared optional-filesystem budget and path snapshot per permission. */
-class FileScope {
-  private end: number | undefined
-  private paths = new Map<string, Promise<CanonicalPath>>()
-  constructor(readonly access: FileAccess, readonly signal: AbortSignal) {}
-  private remaining() {
-    const remaining = remainingTime(this.signal)
-    this.end ??= performance.now() + Math.min(this.access.timing.totalMs, remaining / 3)
-    return Math.max(0, Math.min(this.end - performance.now(), remaining))
-  }
-  private async probe<T>(ms: number, stage: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const remaining = this.remaining()
-    try { return await this.access.run(this.signal, Math.min(remaining, ms), stage, operation) }
-    catch (error) {
-      // Timer delivery can differ slightly from the monotonic clock. Once the
-      // stage's final allowance expired, never start another fractional probe.
-      if (remaining <= ms && error instanceof DeadlineError) this.end = 0
-      throw error
-    }
-  }
-  canonical(filename: string): Promise<CanonicalPath> {
-    this.signal.throwIfAborted()
-    let value = this.paths.get(filename)
-    if (!value) {
-      value = this.probe(this.access.timing.pathMs, "File path lookup", async (signal) => {
-        const resolved = await physicalPath(filename, this.access.io, signal)
-        signal.throwIfAborted()
-        return { path: resolved }
-      }).catch((error): CanonicalPath => {
-        this.signal.throwIfAborted()
-        return { path: null, reason: fileFailure(error) }
-      })
-      this.paths.set(filename, value)
-    }
-    return value
   }
 }

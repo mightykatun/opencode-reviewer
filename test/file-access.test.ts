@@ -76,8 +76,8 @@ test("physical parent probes own late directory descriptors and cleanup after ti
       if (name === "/proc/self/fd/42" && stage === "descriptor") { entered.resolve(); return held.promise }
       return "/outside/deep"
     } }, { ...timing, concurrency: 1 })
-    const abort = new AbortController(), scope = files.scope(abort.signal)
-    const pending = scope.canonical("/virtual/link/../target")
+    const abort = new AbortController()
+    const pending = files.canonical("/virtual/link/../target", abort.signal)
     try {
       await entered.promise
       if (cancel) abort.abort(Error("stop parent traversal"))
@@ -87,7 +87,7 @@ test("physical parent probes own late directory descriptors and cleanup after ti
         const result = await pending
         assert.equal(result.path, null)
         assert.match(result.reason!, /timed out/)
-        assert.match((await scope.canonical("/other")).reason!, /probes busy/)
+        assert.match((await files.canonical("/other", abort.signal)).reason!, /probes busy/)
       }
       assert.equal(files.outstanding, 1)
       assert.equal(opens, 1)
@@ -106,7 +106,7 @@ test("physical parent traversal has a fixed probe-work bound", async t => {
   let opens = 0, closes = 0
   const files = new FileAccess({ realpath: async () => "/",
     open: (async () => { opens++; return { fd: 42, close: async () => { closes++ } } as FileHandle }) as typeof open })
-  const result = await files.scope(signal()).canonical("/" + "../".repeat(300) + "target")
+  const result = await files.canonical("/" + "../".repeat(300) + "target", signal())
   assert.equal(result.path, null)
   assert.match(result.reason!, /256-component limit/)
   assert.ok(opens <= 256)

@@ -571,6 +571,38 @@ test("a pathological expression is stopped at the soft deadline without blocking
   } finally { clearInterval(timer) }
 })
 
+test("grep joins short reads, rejects file growth and owns close after abort at EOF", async () => {
+  for (const mode of ["partial", "grow", "abort"]) {
+    const abort = new AbortController(), closing = deferred(), release = deferred()
+    const bytes = Buffer.from(mode === "grow" ? "hit!" : "hit")
+    const io: FileIO = {
+      realpath: async path => path,
+      lstat: async () => ({ isFile: () => true }) as never,
+      open: async () => ({
+        stat: async () => ({ isFile: () => true, size: 3 }),
+        read: async (buffer: Buffer, offset: number, length: number, position: number) => {
+          const bytesRead = bytes.copy(buffer, offset, position, position + Math.min(length, 1))
+          if (!bytesRead && mode === "abort") abort.abort(Error("cancel at EOF"))
+          return { bytesRead, buffer }
+        },
+        close: async () => { closing.resolve(); await release.promise },
+      }) as never,
+    }
+    let settled = false
+    const operation = runRetrievalTool({ tool: "grep", arguments: { pattern: "hit", path: "input" } },
+      { ...context("/fixture"), io, signal: abort.signal }).finally(() => { settled = true })
+    await closing.promise
+    release.resolve()
+    assert.equal(settled, false)
+    if (mode === "abort") await assert.rejects(operation, /cancel at EOF/)
+    else {
+      const result = await operation
+      assert.equal((result.matches as unknown[]).length, mode === "grow" ? 0 : 1)
+      assert.equal((result.skipped as { large: number }).large, Number(mode === "grow"))
+    }
+  }
+})
+
 test("aborting pathological grep waits for worker exit and propagates cancellation promptly", async t => {
   const controller = new AbortController(), reason = new Error("review canceled")
   const bytes = Buffer.from(`${"a".repeat(40)}!\n`)

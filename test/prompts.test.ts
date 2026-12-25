@@ -223,6 +223,26 @@ test("prompt reads close handles on read failure and mid-read cancellation", asy
   })
 })
 
+test("prompt overrides join partial UTF-8 reads and detect growth beyond the last byte", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "review-prompts-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = path.join(dir, "EDIT-REVIEW-PROMPT.md")
+  const text = "é".repeat(32768)
+  await writeFile(file, text)
+  const probe = await open(file, "r")
+  const prototype = Object.getPrototypeOf(probe), read = prototype.read
+  await probe.close()
+  let grow = false
+  t.mock.method(prototype, "read", async function(this: FileHandle, bytes: Buffer, offset: number, length: number, position: number) {
+    if (grow && position === 65536) await fs.appendFile(file, "x")
+    return read.call(this, bytes, offset, Math.min(length, position === 0 ? 1 : 65535), position)
+  })
+  const signal = new AbortController().signal
+  assert.equal((await loadPrompts(dir, signal)).edit.instructions, text)
+  grow = true
+  await assert.rejects(loadPrompts(dir, signal), /Invalid prompt file/)
+})
+
 test("cancellation at prompt EOF does not start a late stat and closes the descriptor", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "review-prompts-"))
   t.after(() => rm(dir, { recursive: true, force: true }))

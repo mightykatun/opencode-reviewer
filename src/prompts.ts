@@ -2,6 +2,7 @@ import { constants, readFileSync } from "node:fs"
 import { lstat, open, readdir } from "node:fs/promises"
 import path from "node:path"
 import inventory from "./prompt-files.json" with { type: "json" }
+import { readPrivateRecord } from "./private-record.js"
 import type { ReviewKind } from "./types.js"
 
 type PromptName = keyof typeof inventory
@@ -93,20 +94,12 @@ async function override(directory: string, name: string, signal: AbortSignal): P
       const before = await handle.stat()
       signal.throwIfAborted()
       if (!before.isFile() || before.size > 65536) throw new Error("invalid prompt file")
-      const bytes = Buffer.alloc(65537)
-      let size = 0
-      while (size < bytes.length) {
-        signal.throwIfAborted()
-        const read = await handle.read(bytes, size, bytes.length - size, size)
-        signal.throwIfAborted()
-        if (!read.bytesRead) break
-        size += read.bytesRead
-      }
-      if (size > 65536) throw new Error("prompt too large")
+      const bytes = await readPrivateRecord(handle, 65537, signal)
+      if (bytes.length > 65536) throw new Error("prompt too large")
       const after = await handle.stat()
       signal.throwIfAborted()
       if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw new Error("prompt changed during read")
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)).trim()
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim()
       if (!text || text.includes("\u0000")) throw new Error("empty or binary prompt")
       return text
     } finally { await handle.close() }

@@ -3,6 +3,7 @@ import { lstat, opendir } from "node:fs/promises"
 import path from "node:path"
 import { Worker } from "node:worker_threads"
 import { fileFailure, physicalPath, type FileIO } from "./file-access.js"
+import { readPrivateRecord } from "./private-record.js"
 import type { JSONObject, JSONValue } from "./host-types.js"
 import { globMatcher } from "./retrieval-glob.js"
 import { maxRetrievalEntries as maxEntries, retrievalArguments, type RetrievalToolName } from "./retrieval-arguments.js"
@@ -338,15 +339,9 @@ async function grepTool(args: JSONObject, context: RetrievalContext): Promise<Re
       const info = await handle.stat()
       if (!info.isFile()) return true
       if (info.size > maxGrepFileBytes) { skipped.large++; return true }
-      const bytes = Buffer.alloc(info.size + 1)
-      let size = 0
-      for (;;) {
-        context.signal.throwIfAborted()
-        const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size)
-        if (!bytesRead || (size += bytesRead) >= bytes.length) break
-      }
-      if (size > info.size) { skipped.large++; return true }
-      try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)) }
+      const bytes = await readPrivateRecord(handle, info.size + 1, context.signal)
+      if (bytes.length > info.size) { skipped.large++; return true }
+      try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes) }
       catch { skipped.invalidUtf8++; return true }
     } catch { context.signal.throwIfAborted(); skipped.unreadable++; return true }
     finally { await handle.close() }

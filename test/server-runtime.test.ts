@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { chmodSync, mkdirSync } from "node:fs"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, open, rm, writeFile, type FileHandle } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises"
@@ -797,6 +797,34 @@ test("a valid policy starts one engine per server generation and tui edits leave
   await rm(fixture.policy)
   await until("policy removed", () => fixture.runtime.engine() === undefined)
   assert.deepEqual(fixture.runtime.snapshot().review, { enabled: false, reason: "no-policy" })
+})
+
+test("sound RPC joins partial reads, refuses early EOF and honors abort on the last byte", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "reviewer-sound-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const f = await runtimeFixture(t, { policy: { tui: { notificationSoundDirectory: dir } } })
+  const file = path.join(dir, "attention.wav")
+  await writeFile(file, "abcd")
+  const probe = await open(file, "r")
+  const prototype = Object.getPrototypeOf(probe), read = prototype.read
+  await probe.close()
+  const abort = new AbortController()
+  let mode = "partial", handle: FileHandle | undefined
+  t.mock.method(prototype, "read", async function(this: FileHandle, bytes: Buffer, offset: number, length: number, position: number) {
+    if (bytes.length !== 4) return read.call(this, bytes, offset, length, position)
+    handle = this
+    if (mode === "short" && position === 2) return { bytesRead: 0, buffer: bytes }
+    const result = await read.call(this, bytes, offset, 2, position)
+    if (mode === "abort" && position === 2) abort.abort(Error("cancel sound"))
+    return result
+  })
+  const sound = () => f.handlers["opencode-reviewer"].sound({ kind: "attention", format: "wav" }, { signal: abort.signal })
+  assert.deepEqual(await sound(), { format: "wav", data: Buffer.from("abcd").toString("base64") })
+  mode = "short"
+  assert.equal(await sound(), null)
+  mode = "abort"
+  await assert.rejects(sound(), /cancel sound/)
+  assert.equal(handle?.fd, -1)
 })
 
 test("pending permissions reach the controller with per-session heads, and controls name the attempt", async t => {
