@@ -1,5 +1,5 @@
 import type { HostRequest } from "./host-types.js"
-import type { AssessmentPreview, ReviewKind, ReviewProgress, ReviewResult, ReviewTiming } from "./types.js"
+import type { AssessmentPreview, ReviewProgress, ReviewResult, ReviewTiming, VerdictProgress, VerdictResult } from "./types.js"
 import type { Config, ReviewOptions } from "./config.js"
 import { isDeepStrictEqual } from "node:util"
 import { randomUUID } from "node:crypto"
@@ -11,7 +11,9 @@ import { reviewFailureText } from "./review-failure-text.js"
 import { ReviewAdmission, type ReviewEvaluation } from "./review-admission.js"
 import type { NativeApprovalTransport, NativeDecision } from "./host-permissions.js"
 import { ApprovalTransaction } from "./approval-transaction.js"
-import { steeringMessage, steeringReady } from "./steering.js"
+import { normalizeSteering, renderSteering, steeringReady } from "./steering.js"
+import type { ChainHandle, SteeringChains, SteeringTicket } from "./steering-chains.js"
+import type { ChainSelection } from "./steering-selection.js"
 import { displayText } from "./display-text.js"
 export { displayText }
 
@@ -40,8 +42,8 @@ export interface View<R extends RequestIdentity = HostRequest> {
   resolved?: boolean
 }
 
-export type Evaluate<R extends RequestIdentity = HostRequest> = (request: R, signal: AbortSignal, onIdentified: () => void, onProgress: (progress: ReviewProgress) => void,
-  execution?: { review: string; root?: string }) => ReviewEvaluation<ReviewResult | null>
+export type Evaluate<R extends RequestIdentity = HostRequest> = (request: R, signal: AbortSignal, onIdentified: () => void, onProgress: (progress: VerdictProgress) => void,
+  execution?: { review: string; root?: string; attachChain?: (handle: ChainHandle) => void }) => ReviewEvaluation<VerdictResult | null>
 interface Entry<R extends RequestIdentity = HostRequest> {
   view: View<R>; abort: AbortController; root?: string; gateRevision: number
   yolo?: object
@@ -57,6 +59,10 @@ interface Entry<R extends RequestIdentity = HostRequest> {
   /** Armed automatic decision and, for steering, the exact text that will be sent. */
   decision?: NativeDecision
   steering?: { reason: string; steering: string }
+  chain?: ChainHandle
+  selection?: ChainSelection
+  armedSelection?: ChainSelection
+  steeringFailed?: boolean
   approvalRefresh?: boolean
   /** Once started, real cancellation remains durable even between Safe ratings. */
   approvalArmed?: boolean
@@ -106,12 +112,10 @@ export type ReviewLifecycleFact<R extends RequestIdentity = HostRequest> =
   | { type: "removed"; request: R; reason: "resolved" | "reconciled" | "deleted" | "disposed" }
 export type ReviewLifecycleObserver<R extends RequestIdentity = HostRequest> = (fact: ReviewLifecycleFact<R>) => unknown
 
-/** Policy replacements carry manual decisions and steering caps, never reports
+/** Policy replacements carry manual decisions, never reports
  * or countdown deadlines. Pending requests receive a fresh review. */
 export interface ControllerCheckpoint {
   manual: ReadonlyMap<string, ManualReason>
-  /** Consecutive dispatched steering rejections per session. A policy edit never resets the cap. */
-  steered?: ReadonlyMap<string, number>
 }
 
 export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
@@ -136,8 +140,7 @@ export interface ControllerOptions<R extends RequestIdentity = HostRequest> {
   manualOnly?: (request: R, decision: NativeDecision) => boolean
   onApproval?: ApprovalObserver<R>
   onLifecycle?: ReviewLifecycleObserver<R>
-  /** Review category named in the steering message's closing sentence. */
-  steeringCategory?: (request: R) => ReviewKind | undefined
+  chains?: Pick<SteeringChains, "eligible" | "pending" | "prepare" | "accepted" | "approval" | "settleApproval" | "replied" | "abandon">
   /** Native head of one session's own queue, including unreviewed blockers.
    * Other sessions progress independently. Missing, throwing or unavailable
    * observations never grant approval. */
@@ -155,8 +158,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private version = 0
   private modeChanges = new Map<string, number>()
   private manual = new Map<string, ManualReason>()
-  /** Consecutive dispatched steering rejections per session, reset by any approval. Memory only. */
-  private steered = new Map<string, number>()
   private workers = new Set<Promise<unknown>>()
   private admission = new ReviewAdmission()
   private approvalTransactions = new Set<ApprovalTransaction<R>>()
@@ -176,23 +177,22 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private approvalObserver?: ApprovalObserver<R>
   private lifecycleObserver?: ReviewLifecycleObserver<R>
   private unavailable?: ControllerOptions<R>["unavailable"]
-  private category?: ControllerOptions<R>["steeringCategory"]
+  private chains?: ControllerOptions<R>["chains"]
   private sessionHead?: ControllerOptions<R>["sessionHead"]
   private reserve?: ControllerOptions<R>["reserve"]
   private cancelRecord?: ControllerOptions<R>["cancelled"]
   constructor(private evaluate: Evaluate<R>, private changed: ((views: View<R>[]) => void) | { invalidate(): void },
     { reviewOptions = { reviewBash: true, reviewEdits: true }, nativeApproval, clock: time = clock, modes,
-      onApproval, onLifecycle, candidate = () => false, approvalReady, checkpoint, unavailable, steeringCategory,
+      onApproval, onLifecycle, candidate = () => false, approvalReady, checkpoint, unavailable, chains,
       sessionHead, reserve, cancelled, manualOnly, yolo }: ControllerOptions<R> = {}) {
     this.yolo = yolo
     this.manualOnly = manualOnly
     this.unavailable = unavailable
-    this.category = steeringCategory
+    this.chains = reviewOptions.autoRejectSteering ? chains : undefined
     this.sessionHead = sessionHead
     this.reserve = reserve
     this.cancelRecord = cancelled
     this.manual = new Map(checkpoint?.manual)
-    this.steered = new Map(checkpoint?.steered)
     this.options = reviewOptions
     this.nativeApproval = nativeApproval
     this.time = time
@@ -204,6 +204,9 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
   get revision() { return this.version }
   invalidateVerification() { this.version++ }
+  interruptApprovals() {
+    for (const transaction of this.approvalTransactions) if (transaction.dispatched) transaction.abort()
+  }
   /** Reconciliation publishes synchronous facts and one final server snapshot revision. */
   get reconciling() { return this.reconciliation > 0 }
   get views(): View<R>[] {
@@ -234,7 +237,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     else if (!this.modeRoots().has(root)) this.modes.forget(root)
   }
   checkpoint(): ControllerCheckpoint {
-    return { manual: new Map(this.manual), steered: new Map(this.steered) }
+    return { manual: new Map(this.manual) }
   }
   private publish() {
     if (this.stopped) return
@@ -248,6 +251,11 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   }
   private lifecycleFact(fact: ReviewLifecycleFact<R>) {
     try { void Promise.resolve(this.lifecycleObserver?.(fact)).catch(() => {}) } catch {}
+  }
+  private abandon(entry: Entry<R>) {
+    if (!entry.chain) return
+    try { this.chains?.abandon(entry.chain) } catch { /* Already manual. */ }
+    entry.chain = undefined
   }
 
   /** Automatic replies require the head of this request's own session. */
@@ -283,6 +291,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       this.clearProgress(entry)
       entry.approvalAbort?.abort()
       entry.abort.abort()
+      this.abandon(entry)
       this.entries.delete(id)
       this.lifecycleFact({ type: "superseded", request: entry.view.request })
     }
@@ -306,6 +315,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     this.clearProgress(entry)
     entry.approvalAbort?.abort()
     entry.abort.abort()
+    this.abandon(entry)
     entry.suspension = reason
     entry.view = { request: entry.view.request, status: "suspended",
       // Suspension hides the report, but cannot turn an uncertain/dispatched
@@ -324,6 +334,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     // rechecks the head, so publication or reentrancy cannot admit a stale owner.
     const heads = new Map<string, string | undefined>()
     for (const entry of this.entries.values()) {
+      this.refreshSteering(entry)
       if (!this.automatic(entry) || this.manual.has(entry.view.request.id)) continue
       const session = entry.view.request.sessionID
       if (!heads.has(session)) heads.set(session, this.headFor(entry))
@@ -338,6 +349,28 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }
   }
 
+  /** A stale selection is terminal for this report. A pending send for a
+   * different issue may merely defer the same selection until settlement. */
+  private refreshSteering(entry: Entry<R>) {
+    if (!this.chains || entry.approvalDispatched || this.manual.has(entry.view.request.id)
+      || !this.active(entry) || entry.view.resolved) return
+    if (this.automatic(entry) === "reject") {
+      if (entry.view.status === "complete" && !entry.view.steerable) {
+        entry.view = { ...entry.view, steerable: true }
+        this.publish()
+      }
+      return
+    }
+    if (entry.decision !== "reject" && !entry.view.steerable) return
+    try { if (this.chains.pending(entry.view.request.sessionID)) return } catch { /* Deny steering. */ }
+    entry.cancelTimer?.()
+    entry.cancelTimer = undefined
+    entry.approvalRefresh = false
+    this.pauseRating(entry)
+    entry.view = { ...entry.view, steerable: undefined, autoApproval: undefined, autoDecision: undefined, steering: undefined }
+    this.publish()
+  }
+
   private countdownSeconds(entry: Entry<R>, limit = this.options.autoApproveDelaySeconds ?? 15) {
     return Math.min(limit, Math.max(0, Math.ceil((entry.deadline! - this.time.now()) / 1000)))
   }
@@ -348,6 +381,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     entry.approvalArmed = true
     entry.decision = this.automatic(entry)
     entry.steering = entry.decision === "reject" ? this.steeringText(entry) : undefined
+    entry.armedSelection = entry.decision === "reject" ? entry.selection : undefined
     entry.view = { ...entry.view, autoDecision: entry.decision, steering: entry.steering?.steering }
     if (entry.yolo || this.options.fastMode) {
       entry.view = { ...entry.view, autoApproval: { status: "checking" } }
@@ -417,7 +451,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     entry.pendingProgress = undefined
   }
 
-  private progress(entry: Entry<R>, value: ReviewProgress) {
+  private progress(entry: Entry<R>, value: VerdictProgress) {
     if (!this.reviewing(entry) || !Number.isSafeInteger(value.attempt) || value.attempt < 0 || value.attempt < entry.attempt) return
     // Retrieval precedes the first verdict attempt (ordinal -1) and never advances
     // ordinals; that attempt's ordinary start then replaces the retrieval phase.
@@ -443,6 +477,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       if (value.attempt !== entry.attempt + 1 || value.phase !== (value.attempt ? "retrying" : "evaluating")) return
       this.clearProgress(entry)
       entry.attempt = value.attempt
+      entry.selection = undefined
       entry.ratingAt = undefined
       entry.view = { ...entry.view, progress: { attempt: value.attempt, phase: value.phase } }
       this.pauseRating(entry)
@@ -452,12 +487,16 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     if (value.phase !== "streaming" || this.options.stream !== true) return
     if (!value.preview) {
       this.clearProgress(entry)
+      entry.selection = undefined
       entry.view = { ...entry.view, progress: { attempt: value.attempt, phase: value.phase } }
       this.pauseRating(entry)
       this.publish()
       return
     }
     const source = value.preview, preview: AssessmentPreview = {}
+    const selection = source.chainComplete ? source.chain : undefined
+    const changed = !isDeepStrictEqual(entry.selection, selection)
+    entry.selection = selection
     if (typeof source.safe === "boolean") preview.safe = source.safe
     for (const key of ["reason", "steering", "desc"] as const) if (typeof source[key] === "string") preview[key] = source[key]
     for (const key of ["reasonComplete", "steeringComplete"] as const) if (source[key] === true) preview[key] = true
@@ -465,7 +504,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     entry.pendingProgress = { attempt: value.attempt, phase: "streaming", preview }
     const current = entry.view.progress?.preview
     const ready = !!steeringReady(preview, false)
-    if (preview.safe !== current?.safe || ready !== !!steeringReady(current, false)) {
+    if (changed || preview.safe !== current?.safe || ready !== !!steeringReady(current, false)) {
       const desc = current?.desc
       const { desc: _, ...rating } = preview
       entry.view = { ...entry.view, progress: { attempt: value.attempt, phase: "streaming",
@@ -501,14 +540,18 @@ export class Controller<R extends RequestIdentity = HostRequest> {
   private automatic(entry: Entry<R>): NativeDecision | undefined {
     if (entry.yolo) return entry.bypassReady ? "once" : undefined
     if (this.options.autoApprove === true && this.safe(entry)) return "once"
-    if (this.options.autoRejectSteering === true && this.nativeApproval?.reject && this.steeringText(entry)
-      && (this.steered.get(entry.view.request.sessionID) ?? 0) < (this.options.maxSteeringRejections ?? 1)) return "reject"
+    if (!entry.steeringFailed && this.chains && entry.chain && this.nativeApproval?.reject && this.steeringText(entry)) {
+      try { if (this.chains.eligible(entry.chain, entry.selection, this.options.maxSteeringRejections ?? 1)) return "reject" }
+      catch { /* A failed policy cannot authorize a rejection. */ }
+    }
   }
 
   /** Still qualifies for the armed decision (or any decision before arming). */
   private matches(entry: Entry<R>) {
     const decision = this.automatic(entry)
-    return !!decision && (!entry.decision || entry.decision === decision)
+    if (!decision || (entry.decision && entry.decision !== decision)) return false
+    return entry.decision !== "reject" || (isDeepStrictEqual(entry.armedSelection, entry.selection)
+      && isDeepStrictEqual(entry.steering, this.steeringText(entry)))
   }
 
   private managed(entry: Entry<R>) {
@@ -601,7 +644,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       entry.cancelTimer = undefined
       if (!this.active(entry) || entry.view.autoApproval?.status !== "countdown") return
       const eligible = this.approvalEligible(entry)
-      if (this.manual.has(entry.view.request.id)) return
+      if (this.manual.has(entry.view.request.id) || !entry.view.autoApproval) return
       const seconds = this.countdownSeconds(entry)
       if (entry.view.autoApproval.seconds !== seconds) {
         entry.view = { ...entry.view, autoApproval: { status: "countdown", seconds } }
@@ -641,11 +684,17 @@ export class Controller<R extends RequestIdentity = HostRequest> {
 
   /** The transaction calls this guard again after asynchronous native preparation.
    * The ledger reservation and invocation follow synchronously. */
-  private admissionPolicy(entry: Entry<R>, revision: number, verified: R, decision: NativeDecision, automatic: boolean) {
-    const { id, sessionID } = entry.view.request
+  private admissionPolicy(entry: Entry<R>, revision: number, verified: R, transaction: ApprovalTransaction<R>,
+    automatic: boolean, attempt: number, ticket?: SteeringTicket) {
+    const { id } = entry.view.request
     return {
       guard: () => {
-        if (!this.approvalEligible(entry) || revision !== this.version) return false
+        if (!this.approvalEligible(entry) || revision !== this.version || entry.attempt !== attempt
+          || entry.decision !== transaction.decision) return false
+        if (transaction.decision === "reject") {
+          try { if (!ticket || ticket.approval !== transaction.approval || ticket.attempt !== attempt || !ticket.valid()) return false }
+          catch { entry.steeringFailed = true; return false }
+        }
         if (!isDeepStrictEqual(verified, entry.view.request)) throw requestChanged
         return true
       },
@@ -656,11 +705,10 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       dispatch: () => {
         this.manual.set(id, "failed")
         entry.approvalDispatched = true
-        if (decision === "reject") {
-          this.steered.set(sessionID, (this.steered.get(sessionID) ?? 0) + 1)
-          for (const other of this.entries.values()) if (other !== entry && other.view.steerable
-            && other.view.request.sessionID === sessionID && !other.decision && this.automatic(other) !== "reject")
-            other.view = { ...other.view, steerable: undefined }
+        if (ticket) ticket.dispatch()
+        else if (entry.chain) {
+          try { this.chains?.approval(entry.chain, transaction.approval, attempt) }
+          catch { this.abandon(entry) }
         }
         if (!entry.yolo && this.options.fastMode && automatic) {
           entry.fastApproval = "pending"
@@ -714,10 +762,30 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     entry.view = { ...entry.view, autoApproval: { status: "checking" } }
     this.publish()
     const decision = entry.decision ?? "once", steering = entry.steering
-    if (decision === "reject" && !steering) return
+    const approval = randomUUID(), attempt = entry.attempt, handle = entry.chain
+    let ticket: SteeringTicket | undefined, feedback: { message: string; text: string } | undefined
+    if (decision === "reject") {
+      try {
+        if (steering && handle && this.chains) {
+          const normalized = normalizeSteering(steering.reason, steering.steering)
+          ticket = this.chains.prepare(handle, entry.selection, this.options.maxSteeringRejections ?? 1, approval, attempt, normalized)
+          if (ticket) feedback = { message: renderSteering(normalized, ticket.ref), text: steering.steering }
+        }
+      } catch { /* Missing or failed preparation leaves the report manual. */ }
+      if (!feedback) {
+        ticket?.settle(false)
+        entry.steeringFailed = true
+        entry.approvalAbort = undefined
+        this.refreshSteering(entry)
+        return
+      }
+    }
     const transaction = new ApprovalTransaction(entry.view.request, entry.root, entry.review, automatic, permissionResolved,
-      fact => this.approvalFact(entry.yolo ? { ...fact, yoloRoot: entry.root } : fact), decision,
-      steering && { message: steeringMessage(steering.reason, steering.steering, this.steeringCategory(entry.view.request)), text: steering.steering })
+      fact => this.approvalFact(entry.yolo ? { ...fact, yoloRoot: entry.root } : fact), decision, feedback, confirmed => {
+        if (ticket) ticket.settle(confirmed)
+        else if (handle) this.chains?.settleApproval(handle, approval, confirmed)
+        if (handle) queueMicrotask(() => this.refreshApprovalEligibility())
+      }, approval)
     this.approvalTransactions.add(transaction)
     try {
       await withDeadline(AbortSignal.any([entry.abort.signal, abort.signal]), 5000, async (signal) => {
@@ -739,7 +807,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           if (!isDeepStrictEqual(current, entry.view.request)) throw requestChanged
           const verified = structuredClone(current)
           if (!this.approvalEligible(entry)) return
-          const admission = this.admissionPolicy(entry, revision, verified, decision, automatic)
+          const admission = this.admissionPolicy(entry, revision, verified, transaction, automatic, attempt, ticket)
           const write = transaction.submit(signal, this.nativeApproval!, admission)
             .finally(() => { if (transaction.dispatched) this.approvalTransactions.delete(transaction) })
           this.approvalWorkers.add(write)
@@ -788,6 +856,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
       if (!transaction.dispatched) {
         transaction.finish()
         this.approvalTransactions.delete(transaction)
+        if (decision === "reject") this.refreshSteering(entry)
         if (entry.approvalPaused) await this.afterApprovalRead(entry, abort, () => {
           entry.approvalAbort = undefined
           entry.approvalPaused = false
@@ -892,12 +961,29 @@ export class Controller<R extends RequestIdentity = HostRequest> {
           if (active() && (entry.view.status === "identifying" || entry.view.status === "analyzing")) {
             entry.view = { ...entry.view, status: "analyzing" }; this.publish()
           }
-        }, (progress) => this.progress(entry, progress), { review: entry.review, root: entry.root })
+        }, (progress) => this.progress(entry, progress), { review: entry.review, root: entry.root,
+          ...(this.chains && { attachChain: (handle: ChainHandle) => {
+            if (!this.reviewing(entry) || entry.chain || entry.attempt >= 0 || handle.review !== entry.review)
+              throw Error("Steering review unavailable")
+            entry.chain = handle
+          } }) })
       })
-    }).then((assessment) => {
+    }).then((verdict) => {
       this.clearProgress(entry)
       if (active()) {
         if (entry.bypassReady) return
+        let assessment: ReviewResult | null = verdict
+        if (verdict) {
+          entry.selection = verdict.chain
+          if ("chain" in verdict) {
+            const { chain: _, ...report } = verdict
+            assessment = report
+          }
+          if (entry.chain) {
+            try { this.chains?.accepted(entry.chain, verdict.safe, verdict.chain, entry.attempt) }
+            catch { this.abandon(entry) }
+          }
+        } else this.abandon(entry)
         entry.view = assessment ? { ...entry.view, status: "complete", assessment, progress: undefined }
           : { ...entry.view, status: "unrelated", progress: undefined }
         if (!assessment) this.releaseMode(entry.root)
@@ -920,6 +1006,7 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }, (error: unknown) => {
       this.clearProgress(entry)
       if (active()) {
+        this.abandon(entry)
         entry.view = { ...entry.view, status: entry.view.status === "identifying" ? "unidentified" : "unavailable", progress: undefined, error: reviewFailureText(error) }
         this.pauseRating(entry)
         this.publish()
@@ -954,28 +1041,16 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }
   }
 
-  /** A witnessed approval can precede inventory. It only resets the session cap. */
-  resetSteeringCap(sessionID: string) {
-    if (this.stopped || !this.steered.delete(sessionID)) return
-    let changed = false
-    for (const pending of this.entries.values()) {
-      if (pending.view.request.sessionID !== sessionID || pending.view.status !== "complete"
-        || pending.view.steerable || this.automatic(pending) !== "reject") continue
-      pending.view = { ...pending.view, steerable: true }
-      changed = true
-    }
-    if (changed) this.publish()
-  }
-
   /** Feed only events admitted by the connected host's location/epoch boundary.
    * Session and request ownership must both match; events carry no client ID. */
   permissionReplied(event: NativePermissionReply) {
     if (this.stopped || !this.nativeApproval) return
-    if (event.decision === "once" || event.decision === "always") this.resetSteeringCap(event.sessionID)
     const confirmation = [...this.approvalTransactions].find(transaction => transaction.dispatched && transaction.request.id === event.requestID)
     const entry = this.entries.get(event.requestID)
     if ((confirmation && confirmation.request.sessionID !== event.sessionID)
       || (entry && entry.view.request.sessionID !== event.sessionID)) return
+    try { this.chains?.replied(event.sessionID, event.requestID, event.decision) }
+    catch { if (entry) this.abandon(entry) }
     if (!entry && !confirmation) {
       // Unknown events invalidate pending reads but cannot release a tombstone
       // without a tracked request or transaction proving session ownership.
@@ -984,10 +1059,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     }
     confirmation?.resolved(event)
     this.replied(event.requestID)
-  }
-
-  private steeringCategory(request: R) {
-    try { return this.category?.(request) } catch { return undefined }
   }
 
   private finishFast(entry: Entry<R>) {
@@ -1003,7 +1074,6 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     for (const transaction of this.approvalTransactions)
       if (transaction.request.sessionID === sessionID || transaction.root === sessionID) transaction.abort()
     for (const entry of this.entries.values()) if (entry.view.request.sessionID === sessionID || entry.root === sessionID) this.replied(entry.view.request.id, false)
-    this.steered.delete(sessionID)
     this.modeChanges.delete(sessionID)
   }
 
@@ -1075,6 +1145,5 @@ export class Controller<R extends RequestIdentity = HostRequest> {
     await Promise.allSettled([...this.approvalWorkers])
     this.approvalTransactions.clear()
     this.manual.clear()
-    this.steered.clear()
   }
 }

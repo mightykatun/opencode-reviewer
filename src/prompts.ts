@@ -38,7 +38,7 @@ export function reviewContract(steering: boolean, issues = false): string {
 export const RETRIEVAL_CONTRACT = prompt("retrievalContract")
 /** Fixed guidance, included only when a verdict carries open issues. */
 export const STEERING_FOLLOW_UP_CONTRACT = prompt("steeringFollowUp")
-/** Fixed closing sentences of the native steering reject message. `{{call}}` names the request's tool call. */
+/** Fixed closing sentences of the native steering reject message. */
 export const STEERING_REJECTION_CONTRACT = prompt("steeringRejection")
 export const CORRECTION = prompt("correction")
 const STEERING_CORRECTION = prompt("steeringCorrection")

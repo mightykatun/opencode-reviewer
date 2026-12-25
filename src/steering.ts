@@ -1,18 +1,15 @@
 import { STEERING_REJECTION_CONTRACT } from "./prompts.js"
-import type { AssessmentPreview, ReviewKind } from "./types.js"
+import type { AssessmentPreview } from "./types.js"
 
 /** Prefix of the native reject message the requesting agent reads. The prefix
  * avoids native muted-denial phrases. Model text is preserved, so the host may
  * still render a message muted when that text contains a denial phrase. */
 const STEERING_PREFIX = "Rejected by opencode-reviewer:"
 
-const calls: Record<ReviewKind, string> = { shell: "shell tool call", edit: "edit tool call",
-  "external-directory": "external directory tool call", skill: "skill tool call", tool: "registered tool call" }
-
 /** Fixed closing sentences from STEERING-REJECTION-CONTRACT.md, sent only to the requesting agent, never shown in the UI. */
-export function steeringFollowUpSentence(category?: ReviewKind): string {
-  const call = category ? calls[category] : "tool call of the same type"
-  return STEERING_REJECTION_CONTRACT.replace(/\s+/g, " ").replaceAll("{{call}}", () => call)
+export function steeringFollowUpSentence(reference: string): string {
+  if (!/^R-[0-9A-F]{6}$/.test(reference)) throw Error("Invalid correction reference")
+  return STEERING_REJECTION_CONTRACT.replace(/\s+/g, " ").replaceAll("{{reference}}", () => reference)
 }
 
 /** Normalize the exact components retained for a dispatched correction. */
@@ -24,9 +21,12 @@ export function normalizeSteering(reason: string, steering: string) {
   return Object.freeze({ reason: sentence(reason), steering: sentence(steering) })
 }
 
-export function steeringMessage(reason: string, steering: string, category?: ReviewKind): string {
-  const text = normalizeSteering(reason, steering)
-  return `${STEERING_PREFIX} ${text.reason} ${text.steering} ${steeringFollowUpSentence(category)}`
+export function steeringMessage(reason: string, steering: string, reference: string): string {
+  return renderSteering(normalizeSteering(reason, steering), reference)
+}
+
+export function renderSteering(text: ReturnType<typeof normalizeSteering>, reference: string): string {
+  return `${STEERING_PREFIX} ${text.reason} ${text.steering} ${steeringFollowUpSentence(reference)}`
 }
 
 /** A Unsafe rating whose reason and steering are complete and nonempty. */

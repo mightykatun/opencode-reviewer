@@ -1,9 +1,12 @@
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { setImmediate as settle } from "node:timers/promises"
 import type { HostRequest } from "../src/host-types.js"
 import { Controller, displayText, type ApprovalClock } from "../src/controller.js"
-import type { ReviewProgress, ReviewResult } from "../src/types.js"
+import type { ReviewResult, VerdictPreview, VerdictProgress, VerdictResult } from "../src/types.js"
+import { StreamingAssessment } from "../src/streaming-assessment.js"
+import { SteeringChains, type ChainInput } from "../src/steering-chains.js"
+import { steeringMessage } from "../src/steering.js"
 import { SessionModes } from "../src/session-mode.js"
 import { SessionAncestry } from "../src/session-ancestry.js"
 
@@ -29,8 +32,8 @@ class Clock implements ApprovalClock {
 
 async function fixture(options: { stream?: boolean; identify?: boolean; modes?: SessionModes } = {}) {
   const clock = new Clock()
-  const workers: { progress: (progress: ReviewProgress) => void; identify: () => void; signal: AbortSignal;
-    finish: (value: ReviewResult | null) => void; fail: (error: Error) => void }[] = []
+  const workers: { progress: (progress: VerdictProgress) => void; identify: () => void; signal: AbortSignal;
+    finish: (value: VerdictResult | null) => void; fail: (error: Error) => void }[] = []
   let publications = 0, writes = 0, reads = 0
   const controller = new Controller((_, signal, identify, progress) => new Promise((finish, fail) => {
     workers.push({ progress, identify, signal, finish, fail })
@@ -274,3 +277,231 @@ test("prefixes are copied, absence clears queued fields, and displayed controls/
   assert.deepEqual(f.view()?.progress, { attempt: 0, phase: "streaming" })
   await f.dispose()
 })
+
+const ref = "R-7BF014"
+const unsafe = { safe: false, reason: "Too broad.", steering: "Please narrow it.", desc: "Full report." }
+const retry = { kind: "retry", ref } as const
+const resolution = { kind: "resolve", refs: [ref] } as const
+const closed: VerdictPreview = { ...unsafe, desc: "Partial", reasonComplete: true, steeringComplete: true }
+
+async function fastFixture(t: TestContext, options: { empty?: boolean; holdVerification?: boolean } = {}) {
+  const clock = new Clock(), labels = ["7BF014", "39AC02"]
+  const chains = new SteeringChains(() => labels.shift()!, () => clock.now())
+  const input = (id: string, review: string): ChainInput => ({
+    sessionID: "root", root: "root", assistantID: `step-${id}`, callID: `call-${id}`, permissionID: id,
+    review, prompt: "private-prompt", tool: "shell", digest: `private-digest-${id}`,
+    operation: { category: "shell", tool: "shell", input: { command: "echo fixture" } },
+    claim: { status: "missing", explanation: "private-claim" },
+  })
+  if (!options.empty) {
+    const prior = input("prior", "prior-review")
+    const review = chains.begin(prior)!
+    chains.accepted(review.handle, false, undefined, 0)
+    const ticket = chains.prepare(review.handle, undefined, 1, "prior-approval", 0, unsafe)!
+    assert.ok(ticket.valid())
+    ticket.dispatch()
+    chains.replied(prior.sessionID, prior.permissionID, "reject")
+    ticket.settle(true)
+    chains.terminal(prior)?.finish(false)
+    assert.equal(ticket.ref, ref)
+  }
+  const active: HostRequest = { ...request, source: { assistantID: "step-a", id: "call-a" } }
+  const writes: { decision: string; message?: string }[] = []
+  const accepted: ReviewResult[] = [], published: string[] = []
+  let reads = 0, reservations = 0, probes = 0
+  let release!: () => void
+  const held = new Promise<void>(done => { release = done })
+  let finish!: (value: VerdictResult | null) => void, fail!: (error: Error) => void
+  const result = new Promise<VerdictResult | null>((yes, no) => { finish = yes; fail = no })
+  let progress!: (value: VerdictProgress) => void, current!: ChainInput
+  const controller = new Controller<HostRequest>((value, _signal, identify, report, execution) => {
+    identify()
+    assert.ok(execution?.attachChain)
+    current = input(value.id, execution.review)
+    const bound = chains.begin(current)
+    assert.ok(bound)
+    execution.attachChain(bound.handle)
+    progress = report
+    report({ attempt: 0, phase: "evaluating" })
+    return result
+  }, views => { published.push(JSON.stringify(views)) }, {
+    chains, clock, candidate: () => true, sessionHead: () => active.id, approvalReady: () => true,
+    modes: { root: async () => "root", load: async () => {}, enabled: () => true },
+    reviewOptions: { reviewBash: true, reviewEdits: true, autoApprove: true, autoRejectSteering: true,
+      maxSteeringRejections: 1, fastMode: true, stream: true },
+    reserve: () => {
+      reservations++
+      return true
+    },
+    onLifecycle: fact => { if (fact.type === "accepted") accepted.push(fact.result) },
+    nativeApproval: {
+      async verify() {
+        reads++
+        if (options.holdVerification && reads === 1) await held
+        return [active]
+      },
+      async once(_request, _signal, dispatch) {
+        if (!dispatch()) return { status: "unavailable" }
+        writes.push({ decision: "once" })
+        return { status: "submitted" }
+      },
+      async reject(_request, _signal, dispatch, message) {
+        if (!dispatch()) return { status: "unavailable" }
+        writes.push({ decision: "reject", message })
+        return { status: "submitted" }
+      },
+    },
+  })
+  t.after(async () => {
+    release()
+    finish(null)
+    await controller.dispose()
+    chains.dispose()
+  })
+  controller.asked(active)
+  await settle()
+  assert.equal(controller.views[0]?.progress?.phase, "evaluating")
+  return {
+    clock, writes, accepted, progress, finish, fail, release,
+    counts: () => ({ reads, reservations }),
+    view: () => controller.views[0],
+    stream: (preview?: VerdictPreview, attempt = 0) => progress({ attempt, phase: "streaming", preview }),
+    reply: (decision: "once" | "reject") => controller.permissionReplied({ sessionID: active.sessionID, requestID: active.id, decision }),
+    terminal() {
+      const sink = chains.terminal(current)
+      assert.ok(sink)
+      sink.finish(true, { status: "completed", exit: 0 })
+    },
+    probe() {
+      const id = `probe-${++probes}`
+      const context = chains.begin(input(id, `review-${id}`))
+      assert.ok(context)
+      return { issues: context.snapshot.issues, canRetry: chains.eligible(context.handle, retry, 1) }
+    },
+    checkPrivacy() {
+      const forbidden = /"chain"|"chainComplete"|R-7BF014|R-39AC02|private-(claim|prompt|digest)/
+      for (const value of published) assert.doesNotMatch(value, forbidden)
+      assert.doesNotMatch(JSON.stringify(accepted), forbidden)
+    },
+  }
+}
+
+test("fast baseline steering needs closed reason and steering, then retains the report until completion", async t => {
+  const f = await fastFixture(t, { empty: true })
+  f.stream({ safe: false, reason: unsafe.reason, reasonComplete: true, steering: "Please narr" })
+  await settle()
+  assert.deepEqual(f.writes, [])
+  assert.equal(f.view()?.autoApproval, undefined)
+  f.stream(closed)
+  await settle()
+  assert.deepEqual(f.writes, [{ decision: "reject", message: steeringMessage(unsafe.reason, unsafe.steering, ref) }])
+  assert.equal(f.view()?.retained, true)
+  f.reply("reject")
+  await settle()
+  assert.equal(f.view()?.autoApproval?.status, "approved")
+  assert.equal(f.view()?.autoDecision, "reject")
+  f.finish(unsafe)
+  await settle()
+  assert.equal(f.view(), undefined)
+  assert.deepEqual(f.accepted, [unsafe])
+  assert.deepEqual(f.probe().issues.map(issue => issue.ref), [ref])
+  f.checkPrivacy()
+})
+
+test("closing the relationship alone wakes fast steering immediately and failed remaining text cannot erase confirmed feedback", async t => {
+  const f = await fastFixture(t)
+  const parser = new StreamingAssessment({ steering: true, offered: [ref] })
+  parser.push(`{"safe":false,"reason":"Too broad.","steering":"Please narrow it.","chain":"retry:${ref}`)
+  f.stream(parser.preview())
+  f.clock.jump(40)
+  await settle()
+  assert.equal(f.view()?.progress?.preview?.steeringComplete, true)
+  assert.deepEqual(f.counts(), { reads: 0, reservations: 0 })
+  assert.deepEqual(f.writes, [])
+  parser.push('"')
+  assert.equal(parser.preview()?.chainComplete, true)
+  f.stream(parser.preview())
+  await settle()
+  assert.deepEqual(f.counts(), { reads: 1, reservations: 1 })
+  assert.deepEqual(f.writes, [{ decision: "reject", message: steeringMessage(unsafe.reason, unsafe.steering, ref) }])
+  assert.equal(f.view()?.steering, unsafe.steering)
+  parser.push(',"desc":"Unfinished')
+  f.stream(parser.preview())
+  f.clock.jump(40)
+  assert.equal(f.view()?.progress?.preview?.desc, "Unfinished")
+  f.reply("reject")
+  await settle()
+  assert.equal(f.view()?.autoApproval?.status, "approved")
+  f.fail(Error("stream ended"))
+  await settle()
+  assert.equal(f.view(), undefined)
+  assert.deepEqual(f.accepted, [])
+  const next = f.probe()
+  assert.equal(next.canRetry, false)
+  assert.deepEqual(next.issues[0]?.recent.map(item => [item.outcome, item.reason, item.steering]),
+    [["rejected", unsafe.reason, unsafe.steering]])
+  f.checkPrivacy()
+})
+
+for (const clear of ["retry", "clear"] as const) test(`fast ${clear} during verification revokes the old ticket and cannot mix selection and text`, async t => {
+  const f = await fastFixture(t, { holdVerification: true })
+  const old: VerdictPreview = { ...closed, chain: retry, chainComplete: true }
+  f.stream(old)
+  await settle()
+  assert.deepEqual(f.counts(), { reads: 1, reservations: 0 })
+  const queued = f.clock.dequeue(40)
+  const attempt = clear === "retry" ? 1 : 0
+  if (clear === "retry") f.progress({ attempt, phase: "retrying" })
+  else f.stream()
+  for (const callback of queued) callback()
+  if (clear === "retry") f.stream(old)
+  assert.equal(f.view()?.progress?.preview, undefined)
+  const replacement = { ...unsafe, reason: "Independent issue.", steering: "Ask first." }
+  const preview = { ...closed, ...replacement }
+  f.stream(preview, attempt)
+  f.release()
+  await settle()
+  assert.deepEqual(f.counts(), { reads: 1, reservations: 0 })
+  assert.deepEqual(f.writes, [])
+  const chain = { kind: "new" } as const
+  f.stream({ ...preview, chain, chainComplete: true }, attempt)
+  await settle()
+  assert.deepEqual(f.counts(), { reads: 2, reservations: 1 })
+  assert.deepEqual(f.writes, [{ decision: "reject", message: steeringMessage(replacement.reason, replacement.steering, "R-39AC02") }])
+  f.reply("reject")
+  await settle()
+  f.finish({ ...replacement, chain })
+  await settle()
+  const next = f.probe()
+  assert.deepEqual(next.issues.map(issue => issue.ref), [ref, "R-39AC02"])
+  assert.equal(next.canRetry, true)
+  assert.deepEqual(f.accepted, [replacement])
+  f.checkPrivacy()
+})
+
+for (const outcome of ["accepted", "failed", "corrected", "changed rating"] as const) {
+  test(`fast Safe closure after early tool success requires the dispatching attempt's accepted resolution: ${outcome}`, async t => {
+    const f = await fastFixture(t)
+    f.stream({ safe: true })
+    await settle()
+    assert.deepEqual(f.writes, [{ decision: "once" }], "Safe previews remain independent of the relationship")
+    f.reply("once")
+    await settle()
+    f.terminal()
+    const corrected = { ...final, reason: "The correction is in scope." }
+    f.stream({ safe: true, chain: resolution, chainComplete: true })
+    f.clock.jump(40)
+    assert.deepEqual(f.probe().issues.map(issue => issue.ref), [ref], "a preview cannot close an issue")
+    if (outcome === "failed") f.fail(Error("invalid remainder"))
+    else {
+      if (outcome === "corrected") f.progress({ attempt: 1, phase: "retrying" })
+      f.finish(outcome === "changed rating" ? { ...unsafe, chain: retry } : { ...corrected, chain: resolution })
+    }
+    await settle()
+    assert.deepEqual(f.probe().issues.map(issue => issue.ref), outcome === "accepted" ? [] : [ref])
+    assert.equal(f.view(), undefined)
+    assert.equal(f.writes.length, 1)
+    assert.deepEqual(f.accepted, outcome === "failed" ? [] : [outcome === "changed rating" ? unsafe : corrected])
+    f.checkPrivacy()
+  })
+}

@@ -87,7 +87,7 @@ test("all review kinds use named assessment files and fixed response and correct
   assert.equal(RETRIEVAL_CONTRACT, (await readFile(new URL("../contracts/RETRIEVAL-CONTRACT.md", import.meta.url), "utf8")).trim())
   assert.match(RETRIEVAL_CONTRACT, /finish/)
   assert.equal(STEERING_REJECTION_CONTRACT, (await readFile(new URL("../contracts/STEERING-REJECTION-CONTRACT.md", import.meta.url), "utf8")).trim())
-  assert.equal(STEERING_REJECTION_CONTRACT.split("{{call}}").length, 3, "the rejection contract names the call twice")
+  assert.equal(STEERING_REJECTION_CONTRACT.split("{{reference}}").length, 3, "the label and the example share one reference")
   assert.match(reviewContract(false), /retrieval section/)
   for (const kind of ["shell", "edit", "external-directory", "skill", "tool"] as const)
     assert.doesNotMatch(BUILTIN_PROMPTS[kind].instructions, /literal argument|cat\/head|L-prefixed|excerpt|No directory enumeration|were not inspected/)
