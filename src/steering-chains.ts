@@ -201,6 +201,7 @@ export class SteeringChains {
   }
 
   pending(sessionID: string) { return this.sessions.get(sessionID)?.pending?.settled }
+  hasIssues(sessionID: string) { return !!this.sessions.get(sessionID)?.issues.length }
 
   begin(input: ChainInput): { handle: ChainHandle; snapshot: ChainSnapshot } | undefined {
     const { sessionID, root, review, operation, prompt, claim } = input

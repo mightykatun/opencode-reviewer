@@ -5,10 +5,11 @@ import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
 import { Controller, type ApprovalFact, type ControllerCheckpoint, type ReviewLifecycleFact, type View } from "./controller.js"
 import { hostPermissionTransport, manualOnly, permissionClient, steeringBlockers } from "./host-permissions.js"
-import { evaluateHostReview } from "./host-evaluate.js"
+import { evaluateHostReview, prepareChainReview } from "./host-evaluate.js"
 import { bindPendingInvocation, verifyInvocationAttribution, type ReviewedAttribution } from "./host-reader.js"
 import { sameRequest } from "./host-request.js"
-import { SteeringFollowUps, followUpCategory } from "./steering-follow-up.js"
+import { shellCompleted, SteeringChains, type CallIdentity } from "./steering-chains.js"
+import { verifyTerminal } from "./steering-terminal.js"
 import { PendingRefresh } from "./pending-refresh.js"
 import { SessionModes, SessionModeStore } from "./session-mode.js"
 import { SessionYolo } from "./session-yolo.js"
@@ -98,10 +99,12 @@ export interface ServerEngine {
 type EngineEvent =
   | { type: "refresh" | "stream.lost" | "stream.resumed" }
   | { type: "session.deleted"; sessionID: string }
-  | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject"; resetCap?: boolean }
+  | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject" }
 
 /** Concurrent custom sound reads served to viewers. */
 const MAX_SOUND_READS = 2
+/** Concurrent locationless tool events awaiting scoped terminal evidence. */
+const MAX_TERMINAL_READS = 4
 /** Native events buffered while a policy edit replaces the engine. */
 const MAX_BUFFERED_EVENTS = 256
 /** Confirmed automatic decisions kept for viewers that fetch the next snapshot late. */
@@ -156,6 +159,18 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   const reads = new TransportOwnership()
   lifecycle.addCleanup(() => reads.settled(), false)
   const owned = <T>(work: Promise<T>) => reads.track(work)
+  // Confirmed steering and rejection counts belong to this location and companion epoch.
+  // An evaluator still reading evidence has no chain handle to invalidate yet.
+  const chains = new SteeringChains()
+  const preparing = new Set<{ sessionID: string; root: string }>()
+  const invalidateChains = (id?: string, forget?: "deleted" | "moved") => {
+    for (const pending of preparing) {
+      if (!id || pending.sessionID === id || pending.root === id) preparing.delete(pending)
+    }
+    if (id && forget) chains.forget(id, forget === "moved")
+    else chains.invalidate(id)
+  }
+  lifecycle.addCleanup(() => chains.dispose())
   const sameLocation = (value: { directory: string; workspaceID?: string } | undefined) =>
     !!value && value.directory === location.directory && (value.workspaceID ?? undefined) === (location.workspaceID ?? undefined)
   // Sessions are addressed by ID and a parent may live at another location.
@@ -281,7 +296,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   // drop prepared audio. Never the directory itself.
   let soundGeneration = 0, soundDirectory: string | undefined
   const watcher = new PolicyWatcher(dependencies.policyFile ?? policyFile(), change => {
-    if (change.changed.server) serverGeneration++
+    if (change.changed.server) {
+      serverGeneration++
+      if (engine) invalidateChains()
+    }
     if (!watcher.current?.server) invalidateYolo()
     const directory = watcher.current?.tui?.notificationSoundDirectory
     if (directory !== soundDirectory) { soundDirectory = directory; soundGeneration++ }
@@ -292,6 +310,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
 
   let engine: ServerEngine | undefined
   lifecycle.addCleanup(modes.subscribe((root, reason) => {
+    invalidateChains(root)
     if (!modes.enabled(root)) {
       revokeActivation(root)
       yolo.set(root, false)
@@ -309,6 +328,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   let eventsHealthy = false
   const client = (): OpenCodeClient | undefined => { const state = hostingBinder.current; return state.status === "verified" ? state.client : undefined }
   const yolo = new SessionYolo(stateRoot, location, client, root => {
+    invalidateChains(root)
     engine?.controller.yoloChanged(root)
     modeRevision++
     changed()
@@ -362,7 +382,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     } finally { switching.delete(ticket) }
   }
 
-  /** Explicit controls, native resolutions and steering caps carried across engine generations. */
+  /** Explicit manual decisions carried across engine generations. */
   let continuity: ControllerCheckpoint | undefined
 
   const setLedgerHealthy = (healthy: boolean) => {
@@ -372,6 +392,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     const config = watcher.current?.server?.config
     if (config?.autoApprove || config?.autoRejectSteering) {
       serverGeneration++
+      invalidateChains()
       changed()
       void reconsider()
     }
@@ -471,7 +492,6 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     let steeringBlocked = steeringBlockers(inventory)
     const heads = new Map<string, string>()
     const eventOwners = new Map<string, string>()
-    const followUps = new SteeringFollowUps()
     const permissionReads = new TransportOwnership()
     const identity = (request: HostPendingRequest) => ledgerKey(request.sessionID, request.id)
     // Fingerprints of the exact request and its bound running invocation, recorded when
@@ -534,8 +554,8 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       return await modes.prepare(root, signal, recorded.token ? () => recorded.token === yoloToken(root) : undefined) ?? false
     }
     const transport = hostPermissionTransport(permissions, scope, access, { verify })
-    /** One consistent publication of a pending inventory: snapshots, event ownership,
-     * per-session heads and steering pairing together. */
+    /** Only an accepted inventory can publish snapshots, event ownership, native
+     * heads and the live set for expiring permission joins. */
     const commitInventory = (values: readonly HostPendingSnapshot[]) => {
       if (!current()) return
       const orderChanged = values.length !== inventory.length || values.some(({ request }, i) => {
@@ -549,7 +569,12 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       snapshots.clear()
       heads.clear()
       for (const value of values) {
-        if (available(value)) snapshots.set(value.request.id, value)
+        if (available(value)) {
+          const { id, sessionID, source } = value.request
+          snapshots.set(id, value)
+          if (source && (config.autoRejectSteering || chains.hasIssues(sessionID)))
+            chains.observe({ sessionID, assistantID: source.assistantID, callID: source.id }, id)
+        }
         eventOwners.set(value.request.id, value.request.sessionID)
         if (!heads.has(value.request.sessionID)) heads.set(value.request.sessionID, value.request.id)
       }
@@ -557,10 +582,10 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         const live = new Set(controller.views.map(value => value.request.id))
         for (const id of eventOwners.keys()) if (!snapshots.has(id) && !live.has(id)) eventOwners.delete(id)
       }
-      // Steering pairing follows native arrival order, before review admission.
-      if (config.autoRejectSteering) for (const { request } of values) if (!("unavailable" in request)) followUps.asked(request)
+      const requests = values.map(value => value.request)
+      chains.sweep(requests)
       acceptedEvents = events
-      controller.reconcile(values.map(value => value.request), controller.revision)
+      controller.reconcile(requests, controller.revision)
       if (eventsPendingReconcile) { eventsPendingReconcile = false; eventsHealthy = true }
       controller.refreshApprovalEligibility()
       if (orderChanged) changed()
@@ -578,22 +603,35 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
             ? hostPricingLookup(config.retrievalBaseURL, pricingCatalog.models, pricingCatalog.providers) : pricing
         }
       } catch { /* Optional. */ }
-      return evaluateHostReview(evaluationClient, snapshot, config, prompts, signal, identified, {
-        onProgress, observation, pricing, retrievalPricing, access,
-        loadSessionInstructions: signal => observation?.root ? instructions.read(observation.root, config.maxEvidenceBytes, signal) : Promise.resolve(""),
-        ...(config.autoRejectSteering ? { steeringRecord: followUps.paired(request.id) } : {}),
+      const execution = observation && fields(observation, "review", "root")
+      const preparingCall = config.autoRejectSteering && eventsHealthy && observation?.root && observation.attachChain
+        ? { sessionID: request.sessionID, root: observation.root } : undefined
+      if (preparingCall) preparing.add(preparingCall)
+      const evaluation = evaluateHostReview(evaluationClient, snapshot, config, prompts, signal, identified, {
+        onProgress, observation: execution, pricing, retrievalPricing, access,
+        loadSessionInstructions: signal => execution?.root ? instructions.read(execution.root, config.maxEvidenceBytes, signal) : Promise.resolve(""),
+        prepareSteering: preparingCall && observation?.attachChain
+          ? prepareChainReview(chains, observation.review, preparingCall.root, () =>
+            current() && eventsHealthy && ledgerHealthy && preparing.has(preparingCall) && !signal.aborted
+            && modes.enabled(preparingCall.root) && !yoloToken(preparingCall.root), observation.attachChain)
+          : undefined,
         observeEvidence: (evidence, invocation) => {
           let recorded: boolean | undefined
           try { recorded = recordFingerprint(request, evidence, invocation) } catch {}
           // Absent, spent, mismatched and foreign records cannot authorize a write.
-          if (recorded !== true && observation && (config.autoApprove || config.autoRejectSteering))
-            controller.failApprovalPreparation(request.id, observation.review)
-          if (observation && config.autoRejectSteering) try { followUps.observe(observation.review, evidence) } catch {}
-          return observation ? accounting.observation?.(request, evidence.kind, config, observation) : undefined
+          if (recorded !== true && execution && (config.autoApprove || config.autoRejectSteering))
+            controller.failApprovalPreparation(request.id, execution.review)
+          return execution ? accounting.observation?.(request, evidence.kind, config, execution) : undefined
         },
       })
+      if (preparingCall) {
+        const release = () => preparing.delete(preparingCall)
+        void evaluation.then(release, release)
+      }
+      return evaluation
     }, { invalidate: changed }, {
       reviewOptions: config, modes, checkpoint: continuity,
+      chains: config.autoRejectSteering ? chains : undefined,
       yolo: { active: () => yolo.any, token: yoloToken, prepare: prepareYolo },
       unavailable: request => "unavailable" in request ? uiText.review.evidenceUnavailable : undefined,
       // Policy generation, hosting, the event stream and the ledger gate every automatic reply.
@@ -622,8 +660,6 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         try { accounting.lifecycle?.(fact) } catch {}
       },
       onApproval: fact => {
-        if (fact.type === "confirmed" && fact.decision === "reject" && fact.message && fact.review && !("unavailable" in fact.request))
-          try { followUps.steered(fact.request, fact.review, fact.message) } catch {}
         if (fact.type === "dispatched") withLedger(store => store.sent(identity(fact.request)))
         // Only the engine's own automatic decisions are recent automatic confirmations. An
         // expedited dispatch is a manual decision in accounting and stays out.
@@ -634,7 +670,6 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         }
         try { accounting.approval?.(fact) } catch {}
       },
-      steeringCategory: request => "unavailable" in request ? undefined : followUpCategory(request.action),
       candidate: request => !("unavailable" in request) && !!request.source && ((request.action === "shell" && config.reviewBash)
         || (request.action === "edit" && config.reviewEdits) || (request.action === "external_directory" && config.reviewExternalDirectories)
         || (request.action === "skill" && config.reviewSkills) || config.reviewTools),
@@ -672,6 +707,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     }, signal => permissionReads.track(pending(signal)), lifecycle.signal)
     const timer = setInterval(() => {
       recovered = false
+      chains.sweep()
       void refresh.refresh()
       modes.refresh(lifecycle.signal, controller.modeRoots())
       controller.refreshApprovalEligibility()
@@ -684,20 +720,23 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       event(event) {
         events++
         controller.invalidateVerification()
-        if (event.type === "stream.lost") followUps.clear()
+        if (event.type === "stream.lost") {
+          invalidateChains()
+          controller.interruptApprovals()
+          controller.refreshApprovalEligibility()
+        }
         if (event.type === "permission.replied") {
           const { sessionID, requestID, reply } = event
           if (eventOwners.get(requestID) === sessionID) {
             const resolution = { sessionID, requestID, decision: reply }
             transport.resolved(resolution)
             try { accounting.reply?.({ sessionID, requestID, reply }) } catch {}
-            followUps.replied(sessionID, requestID, reply)
             controller.permissionReplied(resolution)
             eventOwners.delete(requestID)
-          } else if (event.resetCap) controller.resetSteeringCap(sessionID)
+            if (config.autoRejectSteering) controller.refreshApprovalEligibility()
+          }
         } else if (event.type === "session.deleted") {
           const id = event.sessionID
-          followUps.deleted(id)
           try { accounting.invalidateSession?.(id) } catch {}
           controller.deleted(id)
         }
@@ -710,14 +749,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         continuity = controller.checkpoint()
         await controller.dispose()
         await permissionReads.settled()
-        followUps.clear()
       },
     }
     return engineInstance
   }
 
-  /** A policy or hosting change replaces the engine as a unit. Manual tombstones and
-   * steering caps carry over. Countdowns start fresh. In-flight physical work drains
+  /** A policy or hosting change replaces the engine as a unit. Manual tombstones
+   * carry over. Countdowns start fresh. In-flight physical work drains
    * first, and native events of the gap reach the replacement. */
   let reconciling = false, startDelay = 250
   let startRetry: ReturnType<typeof setTimeout> | undefined
@@ -766,6 +804,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
   }
   hostingBinder.onChange(() => {
     if (!client() || (engine && engine.client !== client())) {
+      invalidateChains()
       invalidateYolo()
     }
     changed()
@@ -776,6 +815,39 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
     await engineWork
     if (engine) { const old = engine; engine = undefined; await old.dispose() }
   })
+
+  // The mode cache can be released as soon as a prompt disappears. Explicit
+  // suspension, YOLO and continuity changes invalidate the captured call instead.
+  const terminalReads = new Set<string>()
+  const terminal = (call: CallIdentity, located: boolean, success: boolean, shell?: { status: unknown; exit: unknown }) => {
+    const owner = engine
+    const active = () => owner && owner === engine && owner.generation === serverGeneration && owner.client === client()
+      && !lifecycle.signal.aborted && eventsHealthy && ledgerHealthy && watcher.current?.server?.config.autoRejectSteering
+    if (!located && !active()) return
+    const sink = chains.terminal(call)
+    if (!sink) return
+    const { tool, digest } = sink
+    if (!tool || !digest) {
+      // A locally observed but unreviewed call can release its tracking slot.
+      if (located) sink.finish(success)
+      return
+    }
+    if (!owner || !active()) return
+    const finish = () => {
+      if (!active()) return
+      sink.finish(success, shell)
+      owner.controller.refreshApprovalEligibility()
+    }
+    if (located) return finish()
+    const key = JSON.stringify([call.sessionID, call.assistantID, call.callID])
+    if (terminalReads.has(key) || terminalReads.size >= MAX_TERMINAL_READS) return
+    terminalReads.add(key)
+    const check = ownedReview(lifecycle.signal, 5000,
+      signal => verifyTerminal(owner.client, location, call, tool, digest, success, signal))
+    // Logical timeout leaves the slot occupied through the last client read.
+    void owned(check.settled!.then(() => terminalReads.delete(key)))
+    void check.then(verified => { if (verified) finish() }).catch(() => {})
+  }
 
   // One location-filtered event loop for every engine generation. Births are observed
   // here, independent of the engine, because only an observed birth may ever dispatch.
@@ -800,9 +872,19 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
         engine?.event({ type: "stream.resumed" })
         for await (const event of stream) {
           if (lifecycle.signal.aborted) return
+          if (event.type === "session.execution.succeeded") revokeActivation(event.data.sessionID)
           if (event.type === "session.execution.interrupted" || event.type === "session.execution.failed"
-            || event.type === "session.execution.succeeded" || event.type === "session.moved" || event.type === "session.deleted")
-            revokeActivation(event.data.sessionID)
+            || event.type === "session.moved" || event.type === "session.deleted") {
+            const id = event.data.sessionID, home = ancestry.location(id)
+            revokeActivation(id)
+            // A descendant can be here while its root is at another location.
+            // A move can already be published at the destination.
+            if (id && (event.type === "session.moved" || !event.location || sameLocation(event.location)
+              || (home && event.location.directory === home.directory && event.location.workspaceID === home.workspaceID))) {
+              invalidateChains(id, event.type === "session.moved" ? "moved" : event.type === "session.deleted" ? "deleted" : undefined)
+              engine?.controller.refreshApprovalEligibility()
+            }
+          }
           if (yolo.any) yolo.event(event)
           if (event.type.startsWith("session.execution.") || event.type.startsWith("form.") || event.type.startsWith("session.shell.")
             || event.type.startsWith("persistent-pty.") || event.type === "session.created" || event.type === "experimental.job.updated"
@@ -816,7 +898,16 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           }
           if (event.location && !sameLocation(event.location)) continue
           if (event.type === "session.tool.failed" || event.type === "session.tool.success") {
-            if (event.location) companion.captures.terminal(event.data)
+            const { sessionID, assistantMessageID, id, metadata } = event.data
+            try {
+              if ([sessionID, assistantMessageID, id].every(value => typeof value === "string" && value && value.length <= 512))
+                terminal({ sessionID, assistantID: assistantMessageID, callID: id }, !!event.location, event.type === "session.tool.success",
+                  metadata && shellCompleted(metadata) ? { status: metadata.status, exit: metadata.exit } : undefined)
+            } catch {
+              // Optional completion evidence cannot interrupt the native subscription.
+            } finally {
+              if (event.location) companion.captures.terminal(event.data)
+            }
             continue
           }
           if (event.type === "model.updated" || event.type === "provider.updated") { refreshPricing(); continue }
@@ -825,6 +916,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
           if (event.type === "permission.asked") {
             const data = event.data
             if (typeof data.sessionID === "string" && typeof data.id === "string") {
+              if ((watcher.current?.server?.config.autoRejectSteering || chains.hasIssues(data.sessionID))
+                && data.source?.type === "tool" && typeof data.source.messageID === "string" && typeof data.source.id === "string")
+                chains.observe({ sessionID: data.sessionID, assistantID: data.source.messageID, callID: data.source.id }, data.id)
               const key = ledgerKey(data.sessionID, data.id)
               recordReceipt(key, store => store.admitBirth(key, nonce))
             }
@@ -840,12 +934,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               // match the exact incarnation witnessed by this reply.
               const row = event.location ? withLedger(store => store.read(key)) : undefined
               const birth = row ?? local
-              if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) {
-                // Carry only the first witnessed approval across an inventory or
-                // policy gap. This cannot confirm a write or release a tombstone.
-                const witnessed = local && local.owner === birth.owner && local.at === birth.at && !pendingResolutions.has(key)
-                if (resolveBirth(key, birth) && witnessed && data.reply !== "reject") fact.resetCap = true
-              }
+              if (birth && row?.state !== "resolved" && (row || !pendingResolutions.has(key))) resolveBirth(key, birth)
             }
           } else if (event.type === "session.deleted") fact = { type: event.type, sessionID: event.data.sessionID }
           if (engine) engine.event(fact)
@@ -854,6 +943,7 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
               // A partial replay cannot establish ordering or confirmation.
               buffered.length = 0
               eventsHealthy = false
+              invalidateChains()
               invalidateYolo()
               eventsPendingReconcile = true
             }
@@ -870,8 +960,9 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       invalidateYolo()
       eventsPendingReconcile = false
       buffered.length = 0
-      // Invalidate pre-gap inventories and optional pairing state synchronously.
-      engine?.event({ type: "stream.lost" })
+      // Fence pending decisions even in the gap between engine generations.
+      if (engine) engine.event({ type: "stream.lost" })
+      else invalidateChains()
       changed()
       try { await timers.setTimeout(Math.min(5000, 250 * 2 ** Math.min(attempt++, 5)), undefined, { signal: subscriptions.signal }) }
       catch { if (subscriptions.signal.aborted) return }

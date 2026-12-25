@@ -9,7 +9,7 @@ import timers from "node:timers/promises"
 import { DatabaseSync } from "node:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { PluginLifecycle } from "../src/plugin-lifecycle.js"
-import { SteeringFollowUps } from "../src/steering-follow-up.js"
+import type { SteeringContext } from "../src/steering-chains.js"
 import { NotificationPolicy } from "../src/notification-policy.js"
 import { parseNotificationConfig } from "../src/notification-config.js"
 import { createServer } from "node:http"
@@ -30,7 +30,7 @@ const location = { directory: "/server/project" }
 const project = { id: "project", directory: "/server/project", canonical: "/server/project" }
 const serverPolicy = { baseURL: "http://127.0.0.1:1/v1", model: "judge", autoApprove: true, autoApproveDelaySeconds: 0 }
 
-function assertWireOutput(method: "identity" | "snapshot", output: unknown) {
+function assertWireOutput(method: "identity" | "snapshot" | "history" | "statistics", output: unknown) {
   const document = JsonSchema.fromSchemaDraft2020_12(reviewerRpc.methods[method].output)
   const codec = Schema.make<Schema.Codec<unknown>>(SchemaRepresentation.fromJsonSchemaDocument(document).ast)
   assert.deepEqual(Schema.decodeUnknownSync(codec)(output), output)
@@ -45,10 +45,13 @@ function fakeHost(echoReplies = false, home = location) {
   const events = new EventEmitter()
   const push = (event: unknown) => events.emit("native", event)
   const replies: any[] = []
+  const ack = { wait: undefined as Promise<void> | undefined }
   const sessions = new Map<string, any>([["ses_root", { id: "ses_root", location, projectID: project.id }]])
   const verification = { read: async (sessionID: string) => pending.filter(item => item.sessionID === sessionID) }
   /** Assistant messages by ID, in the public message.get shape with running tool parts. */
   const messages = new Map<string, any>()
+  const messageSessions = new Map<string, string>()
+  const users = new Map<string, { id: string; text: string }>()
   const ctx = {
     app: { version: "2.4.1", channel: "latest" },
     location: { ...location, project },
@@ -68,6 +71,7 @@ function fakeHost(echoReplies = false, home = location) {
           pending.splice(index, 1)
           push({ type: "permission.replied", location, data: { ...input, reply: input.decision } })
         }
+        if (ack.wait) await ack.wait
       },
     },
     session: { get: async ({ sessionID }: { sessionID: string }) => { const found = sessions.get(sessionID); if (!found) throw new Error("Session not found"); return found } },
@@ -84,13 +88,23 @@ function fakeHost(echoReplies = false, home = location) {
     server: { info: async () => ({ version: "2.4.1", pid: process.pid, urls: ["http://fake"], paths: { tmp: "/tmp" } }) },
     rpc: (definition: { id: string }) => ({ identity: async () => handlers[definition.id].identity({}, call) }),
     permission: { request: { list: () => inventory.read() } },
-    session: { get: ctx.session.get, message: { get: async ({ messageID }: { messageID: string }) => { const found = messages.get(messageID); if (!found) throw new Error("no message"); return found } } },
-    message: { list: async () => ({ data: [], cursor: {} }) },
+    session: { get: ctx.session.get, message: {
+      get: async ({ sessionID, messageID }: { sessionID: string; messageID: string }, options: { location: typeof home }) => {
+        const found = messages.get(messageID)
+        if (!found || options.location.directory !== home.directory || (messageSessions.has(messageID) && messageSessions.get(messageID) !== sessionID))
+          throw new Error("No message in scope")
+        return found
+      },
+    } },
+    message: { list: async ({ sessionID, type }: { sessionID: string; type: string }) => {
+      const user = users.get(sessionID)
+      return { data: type === "user" && user ? [{ ...user, type, time: { created: 1 } }] : [], cursor: {} }
+    } },
     project: { list: async () => [{ id: "registered", canonical: project.canonical }] },
     worktree: { list: async () => [{ directory: project.directory }] },
   }
   const service = { url: "http://fake", client }
-  return { ctx, handlers, pending, hooks, push, replies, client, call, sessions, messages, inventory, verification, service }
+  return { ctx, handlers, pending, hooks, push, replies, ack, client, call, sessions, messages, messageSessions, users, inventory, verification, service }
 }
 
 async function runtimeFixture(t: { after(fn: () => unknown): void }, options: { stateRoot?: string; policy?: object; hosting?: boolean; echoReplies?: boolean; history?: ServerRuntimeDependencies["history"]; ledger?: (dir: string) => ServerRuntimeDependencies["ledger"] } = {}, host = fakeHost(options.echoReplies)) {
@@ -853,16 +867,25 @@ test("pending permissions reach the controller with per-session heads, and contr
   assert.equal(fixture.runtime.snapshot().views[0]!.head, true, "the remaining request became its session's head")
 })
 
-async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] = [], safe = true) {
+type ScriptedVerdict = { safe: boolean; chain?: string }
+async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] = [],
+  verdict: boolean | ((permission: string) => ScriptedVerdict) = true, preview?: { finish?: () => void }) {
   const judge = createServer((req, res) => {
     let text = ""
     req.on("data", chunk => { text += chunk })
     req.on("end", () => {
-      posts.push(JSON.parse(text).messages.at(-1).content)
-      const content = JSON.stringify({ safe, reason: "Review.", desc: "Prints text.", ...(!safe && { steering: "Ask first." }) })
-      if (JSON.parse(text).stream) {
+      const body = JSON.parse(text), evidence = body.messages[1].content
+      posts.push(evidence)
+      const rating = typeof verdict === "boolean" ? { safe: verdict } : verdict(JSON.parse(evidence).permission.id)
+      const content = JSON.stringify({ ...rating, reason: "Review.", ...(!rating.safe && { steering: "Ask first." }), desc: "Prints text." })
+      if (body.stream) {
         res.writeHead(200, { "Content-Type": "text/event-stream" })
-        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`)
+        const frame = (content: string, finish_reason: string | null) =>
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason }] })}\n\n`
+        if (preview) {
+          res.write(frame(content.slice(0, -2), null))
+          preview.finish = () => res.end(`${frame(content.slice(-2), "stop")}data: [DONE]\n\n`)
+        } else res.end(`${frame(content, "stop")}data: [DONE]\n\n`)
         return
       }
       res.writeHead(200, { "Content-Type": "application/json" })
@@ -878,6 +901,7 @@ async function safeJudge(t: { after(fn: () => unknown): void }, posts: string[] 
 const shellRequest = (id: string) => ({ ...manualRequest(id), source: { type: "tool", messageID: `msg_${id}`, id: `call_${id}` } })
 function captureShell(f: ReturnType<typeof fakeHost>, request: ReturnType<typeof shellRequest>) {
   const { messageID, id } = request.source, input = { command: request.resources[0]! }
+  f.messageSessions.set(messageID, request.sessionID)
   f.messages.set(messageID, { id: messageID, type: "assistant", content: [{ type: "tool", id, name: "shell", state: { status: "running", input } }] })
   f.hooks.get("execute.before")!({ sessionID: request.sessionID, messageID, id, tool: "shell", input })
 }
@@ -1121,15 +1145,19 @@ test("an explicit cancellation remains manual across YOLO takeover", async t => 
   assert.equal(f.posts.length, 1)
 })
 
-test("YOLO discards pending history and counts only confirmed replies including a takeover", async t => {
-  const sql = new HistorySQL(new DatabaseSync(":memory:"))
-  const f = await yoloFixture(t, {}, { transport: () => ({
+function memoryHistory(sql: HistorySQL): ServerRuntimeDependencies["history"] {
+  return { transport: () => ({
     async terminate() { sql.close() },
     async call(message) {
       if (message.type === "apply") return sql.apply(String(message.writer), Number(message.sequence), String(message.event))
       if (message.type === "query") return sql.query(message.query as HistoryQuery)
     },
-  }) })
+  }) }
+}
+
+test("YOLO discards pending history and counts only confirmed replies including a takeover", async t => {
+  const sql = new HistorySQL(new DatabaseSync(":memory:"))
+  const f = await yoloFixture(t, {}, memoryHistory(sql))
   f.ask("pending")
   await until("report", () => f.runtime.snapshot().views[0]?.view.status === "complete")
   await f.set(true)
@@ -1145,6 +1173,8 @@ test("YOLO discards pending history and counts only confirmed replies including 
   assert.equal((await f.handlers["opencode-reviewer"].history({ sessionID: "ses_root" }, f.call)).total, 0)
 })
 
+const delivered = { id: "prompt-A", text: "Inspect the fixture." }
+
 for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibling", "unknown sibling"]) {
   test(`managed decisions stay manual: ${mode}`, async t => {
     const steering = mode === "steering" || mode.includes("sibling")
@@ -1154,6 +1184,7 @@ for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibl
     const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: { ...serverPolicy, baseURL, retrieval: false,
       autoApproveDelaySeconds: ["normal", "expedite"].includes(mode) ? 60 : 0, autoRejectSteering: steering,
       stream: mode === "fast", fastMode: mode === "fast" } } })
+    if (steering) f.users.set("ses_root", delivered)
     const request = { ...shellRequest("managed"), metadata: { required: mode === "normal" ? "unexpected" : !mode.includes("sibling") } }
     captureShell(f, request)
     f.pending.push(request)
@@ -1177,28 +1208,501 @@ for (const mode of ["normal", "immediate", "fast", "steering", "expedite", "sibl
   })
 }
 
-for (const race of ["once", "always", "drain", "foreign", "session", "id", "unwitnessed", "reject", "replay"]) {
-  test(`steering cap with a reply before inventory: ${race}`, async t => {
-    const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
-    const server = { ...serverPolicy, baseURL: await safeJudge(t, [], false), retrieval: false,
-      autoRejectSteering: true, autoApproveDelaySeconds: 60 }
-    const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, policy: { server } })
-    const ask = (id: string) => {
-      const request = shellRequest(id)
-      captureShell(f, request)
-      f.pending.push(request)
-      f.push(birth(id))
+type ShellRequest = ReturnType<typeof shellRequest>
+type ChainRequest = { sessionID?: string; claim?: string; command?: string; directory?: boolean; sameCall?: ShellRequest; safe?: boolean }
+const completedShell = { status: "completed", exit: 0 }
+const toolEvent = (request: ShellRequest, metadata: unknown = completedShell) => ({
+  type: "session.tool.success", location,
+  data: { sessionID: request.sessionID, assistantMessageID: request.source.messageID, id: request.source.id, metadata },
+})
+
+/** Script the judge by permission. Read references only from native feedback and
+ * observe subsequent state through the next verdict POST at the active endpoint. */
+async function steeringFixture(t: Parameters<typeof runtimeFixture>[0], options: {
+  home?: typeof location; stateRoot?: string; history?: ServerRuntimeDependencies["history"]
+} = {}) {
+  const home = options.home ?? location, host = fakeHost(true, home)
+  host.users.set("ses_root", delivered)
+  const scripts = new Map<string, ScriptedVerdict>()
+  const endpoint = async (preview?: { finish?: () => void }) => {
+    const posts: string[] = []
+    const baseURL = await safeJudge(t, posts, id => scripts.get(id) ?? { safe: true }, preview)
+    return { baseURL, posts }
+  }
+  const first = await endpoint()
+  let active = first
+  const server = { ...serverPolicy, baseURL: first.baseURL, retrieval: false, autoRejectSteering: true, autoApproveDelaySeconds: 60 }
+  const db = new DatabaseSync(":memory:"), ledger = new DecisionLedger(db)
+  const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server }, stateRoot: options.stateRoot, history: options.history }, host)
+  await f.runtime.engine()!.refresh.refresh()
+  const view = (id: string) => f.runtime.snapshot().views.find(row => row.view.request.id === id)?.view
+  const enqueue = (id: string, chain?: string, input: ChainRequest = {}) => {
+    const shell = { ...shellRequest(id), sessionID: input.sessionID ?? "ses_root", resources: [input.command ?? `echo ${id}`] }
+    if (input.sameCall) shell.source = input.sameCall.source
+    else {
+      captureShell(f, shell)
+      if (input.claim) f.messages.get(shell.source.messageID).content.unshift({ type: "text", text: input.claim })
     }
+    const request = input.directory ? { ...shell, action: "external_directory", resources: ["/outside/*"] } : shell
+    scripts.set(id, { safe: input.safe ?? (chain === "none" || !!chain?.startsWith("resolve:")), chain })
+    f.pending.push(request)
+    f.push({ type: "permission.asked", location: home, data: request })
+    return request
+  }
+  const context = (id: string): SteeringContext | undefined => {
+    const matches = active.posts.map(text => JSON.parse(text)).filter(data => data.permission.id === id)
+    assert.equal(matches.length, 1, `one verdict for ${id}`)
+    assert.equal(matches[0].userPrompt, host.users.get(matches[0].conversation.root.id)?.text || null)
+    return matches[0].steeringContext
+  }
+  const ask = async (id: string, chain?: string, input?: ChainRequest) => {
+    const request = enqueue(id, chain, input)
+    await until(`verdict for ${id}`, () => ["complete", "unavailable", "unidentified", "unrelated"].includes(view(id)?.status ?? ""))
+    assert.equal(view(id)?.status, "complete", `expected a validated verdict for ${id}`)
+    return { request, view: view(id)!, context: context(id) }
+  }
+  const dispatch = async (id: string, decision: "once" | "reject", automatic = true) => {
+    const controller = f.runtime.engine()!.controller
+    await until(`armed ${id}`, () => controller.expeditable(id))
+    await controller.approveNow(id, automatic)
+    const writes = f.replies.filter(reply => reply.requestID === id)
+    assert.deepEqual(writes.map(reply => reply.decision), [decision])
+    await until(`resolved ${id}`, () => !view(id))
+    await nextTurn()
+    return writes[0].message as string | undefined
+  }
+  const reject = async (id: string, chain?: string, input?: ChainRequest, automatic = true) => {
+    const { request, context } = await ask(id, chain, input)
+    if (!chain) assert.equal(context, undefined)
+    const message = await dispatch(id, "reject", automatic)
+    assert.ok(message)
+    const ref = /Correction reference: (R-[0-9A-F]{6})\./.exec(message)?.[1]
+    assert.ok(ref, "the native rejection carries a correction reference")
+    assert.ok(message.includes(`[${ref}]`))
+    if (chain?.startsWith("retry:")) assert.equal(chain, `retry:${ref}`)
+    f.push({ ...toolEvent(request), type: "session.tool.failed", location: home })
+    await nextTurn()
+    return ref
+  }
+  const manual = async (request: ShellRequest, reply: "once" | "always" | "reject", locationless = false) => {
+    const index = f.pending.findIndex(item => item.id === request.id)
+    assert.notEqual(index, -1)
+    f.pending.splice(index, 1)
+    f.push({ type: "permission.replied", location: locationless ? undefined : home,
+      data: { sessionID: request.sessionID, requestID: request.id, reply } })
+    await nextTurn()
+    await until(`manual ${request.id}`, () => !view(request.id))
+  }
+  const capped = async (id: string, ref: string) => {
+    const result = await ask(id, `retry:${ref}`)
+    assert.ok(result.context?.issues.some(issue => issue.ref === ref))
+    assert.equal(result.view.assessment?.safe, false)
+    assert.equal(result.view.autoApproval, undefined)
+    assert.equal(result.view.autoDecision, undefined)
+    assert.equal(result.view.steerable, undefined)
+    assert.equal(result.view.steering, undefined)
+    assert.equal(f.runtime.engine()!.controller.expeditable(id), false)
+    assert.equal(ledger.read(decisionKey(home, result.request.sessionID, id))?.state, "observed")
+    return result
+  }
+  const replace = async (next: typeof first, overrides = {}) => {
+    const old = f.runtime.engine()
+    active = next
+    await writeFile(f.policy, JSON.stringify({ server: { ...server, baseURL: next.baseURL, ...overrides } }), { mode: 0o600 })
+    await until("new steering policy", () => !!f.runtime.engine() && f.runtime.engine() !== old)
+    await f.runtime.engine()!.refresh.refresh()
+  }
+  return { ...f, db, ledger, server, first, endpoint, replace, enqueue, context, ask, dispatch, reject, manual, capped, view }
+}
+
+async function reconnectSteering(t: Parameters<typeof reconnectSleeps>[0], f: ReturnType<typeof fakeHost>) {
+  const waits = reconnectSleeps(t)
+  f.push(null)
+  await until("reconnect backoff", () => waits.length === 1)
+  const inventory = holdNextInventory(f)
+  waits[0]!.release()
+  await inventory.started
+  inventory.release()
+  await nextTurn()
+}
+
+test("changing the verdict endpoint carries confirmed evidence and spend without exposing chain data in RPC or the ledger", async t => {
+  const sql = new HistorySQL(new DatabaseSync(":memory:"))
+  const f = await steeringFixture(t, { history: memoryHistory(sql) })
+  const rpc = f.handlers["opencode-reviewer"], sessionID = "ses_root"
+  assert.deepEqual(Object.keys(rpc).sort(), ["control", "history", "identity", "instructions", "mode", "snapshot", "sound", "statistics", "yolo"])
+  const privateData = /private-operation|private-claim|R-[A-F0-9]{6}|Correction reference|prompt-A|"(?:steeringContext|chain|chainComplete|offered|claim|boundaries)"/
+  const snapshot = async () => {
+    const value = await rpc.snapshot({}, f.call)
+    assertWireOutput("snapshot", value)
+    assert.doesNotMatch(JSON.stringify(value), privateData)
+    return value
+  }
+  const ref = await f.reject("initial", undefined, { command: "echo private-operation" })
+  const row = f.ledger.read(key("initial"))
+  assert.equal(row?.state, "resolved")
+  const preview: { finish?: () => void } = {}
+  const second = await f.endpoint(preview)
+  assert.notEqual(second.baseURL, f.first.baseURL)
+  await f.replace(second, { stream: true, model: "other-judge" })
+  assert.deepEqual(f.ledger.read(key("initial")), row)
+  f.enqueue("follow", `retry:${ref}`, { claim: `[${ref}] private-claim` })
+  try {
+    await until("streamed steering before the final description", () => !!f.view("follow")?.progress?.preview?.steeringComplete)
+    const offered = f.context("follow")
+    assert.equal(offered?.issues[0]?.ref, ref)
+    assert.deepEqual(offered?.issues[0]?.original.operation.input, { command: "echo private-operation", cwd: location.directory })
+    assert.deepEqual(offered?.claim.liveRefs, [ref])
+    assert.equal(offered?.claim.explanation, "private-claim")
+    assert.equal((await snapshot()).views[0].view.progress.preview.steering, "Ask first.")
+    assert.equal(f.replies.length, 1)
+  } finally { preview.finish?.() }
+  await until("complete follow-up", () => f.view("follow")?.autoApproval?.status === "countdown")
+  assert.equal((await snapshot()).views[0].view.steering, "Ask first.")
+  assert.ok((await f.dispatch("follow", "reject"))?.includes(`[${ref}]`))
+  assert.deepEqual((await snapshot()).recent.map((item: { decision: string }) => item.decision), ["reject", "reject"])
+  await until("both saved rejections", () => sql.db.prepare("SELECT count(*) n FROM auto_rejections").get()?.n === 2)
+  const history = await rpc.history({ sessionID, permission: { session: sessionID, permission: "follow" } }, f.call)
+  const statistics = await rpc.statistics({ sessionID }, f.call)
+  assertWireOutput("history", history)
+  assertWireOutput("statistics", statistics)
+  assert.equal(history.record.steering, "Ask first.")
+  assert.equal(history.record.outcome, "rejected")
+  assert.equal(statistics.totals.activity.autoRejected, 2)
+  assert.deepEqual(f.db.prepare("PRAGMA table_info(decisions)").all().map(column => column.name), ["key", "owner", "fingerprint", "state", "at"])
+  assert.doesNotMatch(JSON.stringify([history, statistics, f.db.prepare("SELECT * FROM decisions").all()]), privateData)
+  await f.replace(f.first)
+  await f.capped("still-spent", ref)
+  assert.deepEqual([f.first.posts.length, second.posts.length], [2, 1])
+})
+
+test("an exhausted issue stays manual after queue handoff and unrelated approvals, then closes on a successful Safe correction", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  await f.ask("first", `retry:${ref}`)
+  const waiting = await f.ask("waiting", `retry:${ref}`)
+  assert.equal(waiting.view.steerable, true)
+  assert.equal(waiting.view.autoApproval, undefined)
+  await f.dispatch("first", "reject")
+  await until("stale choice reaches the head", () => f.runtime.engine()?.heads.get("ses_root") === "waiting" && !f.view("waiting")?.steerable)
+  assert.equal(f.view("waiting")?.autoApproval, undefined)
+  assert.equal(f.view("waiting")?.steering, undefined)
+  await f.manual(waiting.request, "reject")
+  const unrelated = await f.ask("unrelated", "none")
+  await f.dispatch("unrelated", "once")
+  f.push(toolEvent(unrelated.request))
+  const held = await f.capped("held", ref)
+  await f.manual(held.request, "reject")
+  const fix = await f.ask("fix", `resolve:${ref}`)
+  await f.dispatch("fix", "once")
+  const before = await f.capped("before-terminal", ref)
+  await f.manual(before.request, "reject")
+  f.push(toolEvent(fix.request))
+  await nextTurn()
+  assert.equal((await f.ask("after-terminal")).context, undefined)
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial", "first", "unrelated", "fix"])
+})
+
+test("only an owned foreground shell success closes a matched native override", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  await f.reject("retry", `retry:${ref}`)
+  for (const [id, metadata] of [
+    ["exit", { ...completedShell, exit: 1 }], ["background", { ...completedShell, background: true }],
+    ["timeout", { ...completedShell, timeout: true }], ["unknown", { exit: 0 }], ["failure", null],
+  ] as const) {
+    const { request } = await f.capped(id, ref)
+    await f.manual(request, "once")
+    f.push({ ...toolEvent(request, metadata), type: metadata ? "session.tool.success" : "session.tool.failed" })
+    await nextTurn()
+  }
+  const fix = await f.capped("override", ref)
+  assert.equal(fix.context?.issues[0]?.recent.at(-1)?.outcome, "executionFailed")
+  await f.manual(fix.request, "always", true)
+  const event = toolEvent(fix.request)
+  f.push({ ...event, location: { directory: "/foreign" } })
+  f.push({ ...event, location: { ...location, workspaceID: "foreign" } })
+  for (const change of [{ sessionID: "other" }, { assistantMessageID: "other" }, { id: "other" }])
+    f.push({ ...event, data: { ...event.data, ...change } })
+  await nextTurn()
+  const check = await f.capped("still-open", ref)
+  await f.manual(check.request, "reject")
+  f.push(event)
+  await nextTurn()
+  assert.equal((await f.ask("after-override")).context, undefined)
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial", "retry"])
+})
+
+test("locationless tool success requires a scoped completed call with the original input", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  for (const id of ["changed", "matching"]) {
+    const { request } = await f.ask(id, `resolve:${ref}`)
+    await f.manual(request, "once", true)
+    const part = f.messages.get(request.source.messageID).content[0]
+    part.state.status = "completed"
+    if (id === "changed") part.state.input = { command: "echo changed-input" }
+    const get = t.mock.method(f.client.session.message, "get")
+    f.push({ ...toolEvent(request), location: undefined })
+    await nextTurn()
+    assert.equal(get.mock.callCount(), 1)
+    const [query, options] = get.mock.calls[0]!.arguments
+    assert.deepEqual(query, { sessionID: request.sessionID, messageID: request.source.messageID })
+    assert.deepEqual(options.location, location)
+    get.mock.restore()
+  }
+  assert.equal((await f.ask("after-verified-terminal")).context, undefined)
+})
+
+test("foreign and mismatched approvals cannot join an accepted Safe fix with its terminal event", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  const { request } = await f.ask("fix", `resolve:${ref}`)
+  const event = answer(request.id)
+  f.push({ ...event, location: { directory: "/foreign" } })
+  f.push({ ...event, data: { ...event.data, sessionID: "other" } })
+  f.push(answer("not-the-fix", "always"))
+  f.push(toolEvent(request))
+  await nextTurn()
+  assert.equal(f.ledger.read(key(request.id))?.state, "observed")
+  const probe = await f.ask("probe", "none")
+  assert.equal(probe.context?.issues[0]?.ref, ref)
+  await f.manual(probe.request, "reject")
+  await f.manual(request, "once", true)
+  assert.equal((await f.ask("after-exact-reply")).context, undefined)
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial"])
+})
+
+test("one invocation needs both directory and shell decisions, with a rejection veto even on reported success", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  for (const reply of ["reject", "once"] as const) {
+    const directory = await f.ask(`directory-${reply}`, `resolve:${ref}`, { directory: true, command: "echo outside" })
+    await f.manual(directory.request, "once")
+    const shell = await f.ask(`shell-${reply}`, `resolve:${ref}`, { sameCall: directory.request, command: "echo outside" })
+    assert.equal(shell.context?.issues[0]?.ref, ref)
+    await f.manual(shell.request, reply)
+    f.push(toolEvent(shell.request))
+    await nextTurn()
+  }
+  assert.equal((await f.ask("after-both")).context, undefined)
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial"])
+})
+
+test("a gap cannot make an earlier rejected permission disappear from the same invocation", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  const first = await f.ask("prerequisite", "none", { directory: true, command: "echo outside" })
+  await f.manual(first.request, "reject")
+  await reconnectSteering(t, f)
+  const second = await f.ask("operation", `resolve:${ref}`, { sameCall: first.request, command: "echo outside" })
+  await f.manual(second.request, "once")
+  f.push(toolEvent(second.request))
+  await nextTurn()
+  assert.equal((await f.ask("after", "none")).context?.issues[0]?.ref, ref)
+})
+
+test("a scoped terminal verification that finishes after reconnection cannot complete an old join", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  const { request } = await f.ask("fix", `resolve:${ref}`)
+  await f.manual(request, "once")
+  f.messages.get(request.source.messageID).content[0].state.status = "completed"
+  const reader = { read: f.client.session.message.get }
+  const held = holdRead(reader)
+  f.client.session.message.get = (...args) => reader.read(...args)
+  f.push({ ...toolEvent(request), location: undefined })
+  await held.started
+  try { await reconnectSteering(t, f) } finally { held.release() }
+  await nextTurn()
+  assert.equal((await f.ask("after", "none")).context?.issues[0]?.ref, ref)
+})
+
+test("a native gap between reject and acknowledgement keeps the debit and fences the late confirmation", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  await f.ask("uncertain", `retry:${ref}`)
+  await until("armed retry", () => f.runtime.engine()!.controller.expeditable("uncertain"))
+  let release!: () => void
+  f.ack.wait = new Promise<void>(resolve => { release = resolve })
+  const write = f.runtime.engine()!.controller.approveNow("uncertain", true)
+  try {
+    await until("native resolution before local acknowledgement", () => f.ledger.read(key("uncertain"))?.state === "resolved")
+    assert.deepEqual(f.replies.map(reply => reply.decision), ["reject", "reject"])
+    assert.ok(f.replies[1].message.includes(`[${ref}]`))
+    await reconnectSteering(t, f)
+    f.push(answer("uncertain", "reject"))
+    await nextTurn()
+  } finally { release() }
+  await write
+  await nextTurn()
+  const next = await f.capped("after-gap", ref)
+  assert.deepEqual(next.context?.issues[0]?.recent, [], "no unconfirmed feedback entered the issue")
+  assert.deepEqual(f.runtime.snapshot().recent.map(item => item.permissionID), ["initial"])
+  assert.equal(f.replies.length, 2)
+})
+
+for (const boundary of ["disable", "interruption", "gap", "policy", "ledger"]) {
+  test(`a late tool success across ${boundary} cannot close a confirmed issue or restore its allowance`, async t => {
+    const f = await steeringFixture(t), ref = await f.reject("initial")
+    await f.reject("retry", `retry:${ref}`)
+    const { request } = await f.ask("fix", `resolve:${ref}`)
+    await f.manual(request, "once")
+    const { sessionID } = request
+    if (boundary === "disable") {
+      const rpc = f.handlers["opencode-reviewer"]
+      assert.equal((await rpc.mode({ sessionID, set: false }, f.call)).enabled, false)
+      const disabled = f.enqueue("disabled")
+      await until("disabled review", () => f.view(disabled.id)?.status === "suspended")
+      await f.manual(disabled, "once")
+      assert.equal((await rpc.mode({ sessionID, set: true }, f.call)).enabled, true)
+    } else if (boundary === "interruption") {
+      f.push({ type: "session.execution.interrupted", location, durable: { aggregateID: sessionID, seq: 1 }, data: { sessionID } })
+    } else if (boundary === "gap") {
+      await reconnectSteering(t, f)
+    } else if (boundary === "policy") {
+      await f.replace(f.first, { autoRejectSteering: false })
+      const off = await f.ask("off", undefined, { safe: true })
+      assert.equal(off.context, undefined)
+      assert.equal(off.view.steerable, undefined)
+      await f.manual(off.request, "always")
+      await f.replace(f.first)
+    } else {
+      const old = f.runtime.engine()
+      f.db.exec("PRAGMA query_only=ON")
+      try {
+        f.push(birth("failed-birth"))
+        await until("advisory engine", () => !!f.runtime.engine() && f.runtime.engine() !== old
+          && f.runtime.snapshot().automation?.unavailable === "ledger")
+        const advisory = await f.ask("advisory", undefined, { safe: true })
+        assert.equal(advisory.context, undefined)
+        assert.equal(advisory.view.autoApproval, undefined)
+        await f.manual(advisory.request, "once")
+      } finally { f.db.exec("PRAGMA query_only=OFF") }
+      const advisoryEngine = f.runtime.engine()
+      await until("healthy replacement", () => !!f.runtime.engine() && f.runtime.engine() !== advisoryEngine
+        && f.runtime.snapshot().automation?.autoRejectSteering === true)
+    }
+    await nextTurn()
+    f.push(toolEvent(request))
+    await nextTurn()
+    const after = await f.capped("after", ref)
+    assert.deepEqual(after.context?.issues[0]?.recent.map(item => item.outcome), ["rejected"])
+    assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial", "retry"])
+    assert.equal(f.first.posts.length, boundary === "policy" || boundary === "ledger" ? 5 : 4)
+  })
+}
+
+test("YOLO takeover and a fresh permission cannot resolve a matched review or replenish steering", async t => {
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  await f.reject("retry", `retry:${ref}`)
+  const { request } = await f.ask("takeover", `resolve:${ref}`)
+  const rpc = f.handlers["opencode-reviewer"], sessionID = request.sessionID
+  await until("pending correction", () => f.view(request.id)?.autoApproval?.status === "countdown")
+  assert.equal((await rpc.yolo({ sessionID, set: true }, f.call)).yolo, true)
+  await until("takeover once", () => f.ledger.read(key(request.id))?.state === "resolved")
+  f.push(toolEvent(request))
+  const fresh = f.enqueue("bypass", `resolve:${ref}`)
+  await until("fresh once", () => f.ledger.read(key(fresh.id))?.state === "resolved")
+  f.push(toolEvent(fresh))
+  await nextTurn()
+  assert.equal((await rpc.yolo({ sessionID, set: false }, f.call)).yolo, false)
+  assert.equal(f.first.posts.length, 3)
+  await f.capped("after-yolo", ref)
+  assert.deepEqual(f.replies.map(reply => reply.decision), ["reject", "reject", "once", "once"])
+  assert.deepEqual(f.runtime.snapshot().recent.map(item => item.permissionID), ["initial", "retry"])
+})
+
+test("requesting sessions and locations own separate issues, moving a child clears its old state even without an engine", async t => {
+  const f = await steeringFixture(t), remote = { directory: "/server/project/worktree" }
+  const sessionID = "ses_child", child = { id: sessionID, parentID: "ses_root", projectID: project.id, location }
+  f.sessions.set(sessionID, child)
+  const root = await f.reject("parent")
+  await f.reject("parent-retry", `retry:${root}`)
+  await f.reject("child", undefined, { sessionID, command: "echo private-child" })
+  const other = await steeringFixture(t, { home: remote, stateRoot: f.dir })
+  other.sessions.get("ses_root").location = location
+  other.sessions.set(sessionID, { ...child, location: remote })
+  const separate = await other.reject("remote", undefined, { sessionID })
+  assert.doesNotMatch(other.first.posts[0]!, /private-child|steeringContext/)
+  await rm(f.policy)
+  await until("retired engine", () => !f.runtime.engine() && !f.runtime.policy()?.server)
+  child.location = remote
+  f.push({ type: "session.moved", location: remote, data: { sessionID, location: remote, projectID: project.id } })
+  await nextTurn()
+  child.location = location
+  await f.replace(f.first)
+  const moved = await f.ask("returned", undefined, { sessionID })
+  assert.equal(moved.context, undefined)
+  await f.manual(moved.request, "reject")
+  await f.capped("parent-still-spent", root)
+  await other.reject("remote-retry", `retry:${separate}`, { sessionID })
+})
+
+test("session deletion during a policy drain clears only the deleted family's volatile steering state", async t => {
+  const f = await steeringFixture(t), sessionID = "ses_child"
+  f.sessions.set(sessionID, { id: sessionID, parentID: "ses_root", projectID: project.id, location })
+  await f.reject("parent")
+  await f.reject("child", undefined, { sessionID })
+  const unrelated = "ses_other"
+  f.sessions.set(unrelated, { id: unrelated, projectID: project.id, location })
+  f.users.set(unrelated, delivered)
+  const other = await f.reject("other", undefined, { sessionID: unrelated })
+  const old = f.runtime.engine()!, hold = holdNextInventory(f)
+  void old.refresh.refresh()
+  await hold.started
+  try {
+    await writeFile(f.policy, JSON.stringify({ server: { ...f.server, model: "replacement" } }))
+    await until("draining", () => !f.runtime.engine())
+    f.push({ type: "session.deleted", location, data: { sessionID: "ses_root" } })
+    f.push(birth("processed"))
+    await until("deletion consumed", () => !!f.ledger.read(key("processed")))
+  } finally { hold.release() }
+  await until("replacement", () => !!f.runtime.engine())
+  // Reuse synthetic identities to detect retained state without a private lookup.
+  for (const id of ["ses_root", sessionID]) {
+    const after = await f.ask(`after-${id}`, undefined, { sessionID: id })
+    assert.equal(after.context, undefined)
+    await f.manual(after.request, "reject")
+  }
+  await f.reject("other-retry", `retry:${other}`, { sessionID: unrelated })
+})
+
+test("five retained issues and ten sends per prompt survive eviction, a new prompt and a stale prompt read", async t => {
+  const f = await steeringFixture(t), refs: string[] = []
+  for (let i = 0; i < 10; i++) refs.push(await f.reject(`issue-${i}`, i ? "new" : undefined))
+  const blocked = await f.ask("eleventh", "new")
+  assert.deepEqual(blocked.context?.issues.map(item => item.ref), refs.slice(-5))
+  assert.equal(blocked.view.autoApproval, undefined)
+  assert.equal(blocked.view.steerable, undefined)
+  await f.manual(blocked.request, "reject")
+  f.users.set("ses_root", { id: "prompt-B", text: "" })
+  const next = await f.reject("renewed", "new")
+  f.users.set("ses_root", delivered)
+  const stale = await f.ask("stale", "new")
+  assert.deepEqual(stale.context?.issues.map(item => item.ref), [...refs.slice(-4), next])
+  assert.equal(stale.view.autoApproval, undefined)
+  assert.equal(stale.view.steerable, undefined)
+  assert.equal(f.replies.length, 11)
+})
+
+test("an absent delivered root message cannot fund steering and leaves Safe approval available", async t => {
+  const f = await steeringFixture(t)
+  f.users.clear()
+  const unsafe = await f.ask("no-prompt")
+  assert.equal(unsafe.view.assessment?.safe, false)
+  assert.equal(unsafe.view.steerable, undefined)
+  assert.equal(unsafe.view.autoApproval, undefined)
+  await f.manual(unsafe.request, "reject")
+  await f.ask("safe", undefined, { safe: true })
+  await f.dispatch("safe", "once")
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["safe"])
+})
+
+for (const race of ["once", "always", "drain", "foreign", "session", "id", "unwitnessed", "reject", "replay"]) {
+  test(`a reply before inventory cannot replenish or close a steering issue: ${race}`, async t => {
+    const f = await steeringFixture(t)
+    const { ledger, server } = f
     const old = f.runtime.engine()!
     if (race === "replay") {
       f.push(birth("manual"))
       f.push(answer("manual"))
       await until("first resolution", () => ledger.read(key("manual"))?.state === "resolved")
     }
-    ask("first")
-    await until("first steerable", () => old.controller.expeditable("first"))
-    await old.controller.approveNow("first")
-    assert.equal(old.controller.checkpoint().steered?.get("ses_root"), 1)
+    const ref = await f.reject("first", undefined, undefined, false)
+    await f.reject("retry", `retry:${ref}`, undefined, false)
     const held = holdNextInventory(f)
     void old.refresh.refresh()
     await held.started
@@ -1207,22 +1711,24 @@ for (const race of ["once", "always", "drain", "foreign", "session", "id", "unwi
         await writeFile(f.policy, JSON.stringify({ server: { ...server, model: "replacement" } }))
         await until("engine draining", () => !f.runtime.engine())
       }
-      if (race !== "unwitnessed" && race !== "replay") f.push(birth("manual"))
+      const manual = shellRequest("manual")
+      captureShell(f, manual)
+      if (race !== "unwitnessed" && race !== "replay") f.push({ type: "permission.asked", location, data: manual })
       const reply = answer(race === "id" ? "unknown" : "manual", race === "always" || race === "reject" ? race : "once")
       if (race === "session") reply.data.sessionID = "another"
       f.push({ ...reply, location: race === "foreign" ? { directory: "/other" }
         : race === "once" || race === "unwitnessed" ? undefined : location })
+      f.push(toolEvent(manual))
       f.push(birth("processed"))
       await until("reply consumed", () => !!ledger.read(key("processed")))
+      const expected = race === "unwitnessed" ? undefined : ["foreign", "session", "id"].includes(race) ? "observed" : "resolved"
+      assert.equal(ledger.read(key("manual"))?.state, expected)
+      assert.equal(ledger.read(key("unknown")), undefined)
     } finally { held.release() }
     await until("active engine", () => !!f.runtime.engine())
-    const current = f.runtime.engine()!
-    const reset = ["once", "always", "drain"].includes(race)
-    assert.equal(current.controller.checkpoint().steered?.has("ses_root"), !reset)
-    ask("next")
-    await until("next Unsafe", () => current.controller.views.some(v => v.request.id === "next" && v.status === "complete"))
-    assert.equal(current.controller.expeditable("next"), reset)
-    assert.deepEqual(f.replies.map(reply => reply.requestID), ["first"])
+    const next = await f.capped("next", ref)
+    assert.deepEqual(next.context?.issues[0]?.recent.map(item => item.outcome), ["rejected"])
+    assert.deepEqual(f.replies.map(reply => reply.requestID), ["first", "retry"])
     assert.deepEqual(f.runtime.snapshot().recent, [])
   })
 }
@@ -1231,6 +1737,7 @@ test("a new required sibling defers in-flight steering only for its own assistan
   const baseURL = await safeJudge(t, [], false), ledger = new DecisionLedger(new DatabaseSync(":memory:"))
   const f = await runtimeFixture(t, { ledger: () => ledger, echoReplies: true, policy: { server: { ...serverPolicy, baseURL,
     retrieval: false, autoRejectSteering: true, autoApproveDelaySeconds: 60 } } })
+  f.users.set("ses_root", delivered)
   const engine = f.runtime.engine()!, request = shellRequest("unsafe")
   captureShell(f, request)
   f.pending.push(request, { ...shellRequest("other-step"), metadata: { required: true } })
@@ -1329,36 +1836,50 @@ for (const action of ["remove", "dispose", "overflow"]) test(`policy drain with 
 })
 
 for (const race of ["front", "cancel", "stream loss", "timeout"]) test(`an older verification cannot republish a displaced head after ${race}`, async t => {
-  const baseURL = await safeJudge(t)
-  const ledger = new DecisionLedger(new DatabaseSync(":memory:"))
-  const pairing = t.mock.method(SteeringFollowUps.prototype, "asked")
-  const f = await runtimeFixture(t, { ledger: () => ledger, policy: { server: { ...serverPolicy, baseURL, retrieval: false, autoRejectSteering: true, autoApproveDelaySeconds: 60 } } })
-  const request = shellRequest("old"), engine = f.runtime.engine()!
-  captureShell(f, request)
-  f.pending.push(request)
-  f.push(birth(request.id))
+  const f = await steeringFixture(t), ref = await f.reject("initial")
+  const { request } = await f.ask("old", `retry:${ref}`), engine = f.runtime.engine()!
   await until("armed", () => engine.controller.expeditable(request.id))
+  // This permission exists only in a verification read. If registered, it would
+  // block the real fix below as an unresolved permission of the same invocation.
+  const ghost = { ...shellRequest("verification-only"), source: shellRequest("fix").source }
+  const list = f.verification.read, inventory = f.inventory.read
+  f.verification.read = async session => [...await list(session), ghost]
   const hold = holdVerification(f)
   let now = performance.now()
-  if (race === "timeout") t.mock.method(performance, "now", () => now)
+  const clock = race === "timeout" ? t.mock.method(performance, "now", () => now) : undefined
   const write = engine.controller.approveNow(request.id)
   await hold.started
+  f.verification.read = list
   try {
-    f.pending.unshift(manualRequest("front"))
-    f.push(birth("front"))
+    const front = shellRequest("front")
+    f.pending.unshift(front)
+    f.push({ type: "permission.asked", location, data: front })
     await until("new inventory", () => engine.heads.get(request.sessionID) === "front")
     f.inventory.read = async () => { throw Error("Later reads unavailable") }
     if (race === "cancel") assert.ok(engine.controller.cancelAutoApproval(request.id))
     if (race === "stream loss") engine.event({ type: "stream.lost" })
     if (race === "timeout") now += 5001
-    pairing.mock.resetCalls()
   } finally { hold.release() }
   await write
+  clock?.mock.restore()
   assert.equal(engine.heads.get(request.sessionID), "front")
-  assert.ok(engine.snapshots.has("front"))
-  assert.equal(pairing.mock.callCount(), 0)
-  assert.equal(ledger.read(key(request.id))?.state, race === "cancel" ? "cancelled" : "observed")
-  assert.deepEqual(f.replies, [])
+  assert.deepEqual([...engine.snapshots.keys()], ["front", "old"])
+  assert.equal(f.view(ghost.id), undefined)
+  assert.equal(f.ledger.read(key(ghost.id)), undefined)
+  assert.equal(f.ledger.read(key(request.id))?.state, race === "cancel" ? "cancelled" : "observed")
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial"])
+  f.inventory.read = inventory
+  f.pending.length = 0
+  f.push(answer("front", "reject"))
+  f.push(answer("old", "reject"))
+  await until("displaced requests gone", () => !engine.snapshots.size)
+  await f.reject("retry", `retry:${ref}`)
+  const fix = await f.ask("fix", `resolve:${ref}`)
+  await f.dispatch("fix", "once")
+  f.push(toolEvent(fix.request))
+  await nextTurn()
+  assert.equal((await f.ask("after")).context, undefined)
+  assert.deepEqual(f.replies.map(reply => reply.requestID), ["initial", "retry", "fix"])
 })
 
 test("idle inventories do not invalidate snapshots, but order-only changes do", async t => {
