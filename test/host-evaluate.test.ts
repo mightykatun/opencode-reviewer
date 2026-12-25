@@ -1,14 +1,14 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { OpenCodeClient } from "@opencode/client"
-import { evaluateHostReview } from "../src/host-evaluate.js"
+import { evaluateHostReview, prepareChainReview } from "../src/host-evaluate.js"
 import { collectHostOperation } from "../src/host-evidence.js"
 import { FileAccess, type FileIO } from "../src/file-access.js"
 import { parseConfig } from "../src/config.js"
 import { readHostInvocation, snapshotRequest } from "../src/host-request.js"
 import { BUILTIN_PROMPTS } from "../src/prompts.js"
 import type { ReviewAttemptEvent } from "../src/types.js"
-import type { SteeringContext } from "../src/steering-chains.js"
+import { SteeringChains, type ChainHandle, type ChainSnapshot } from "../src/steering-chains.js"
 import { directCompanionAccess } from "../src/companion-access.js"
 import { companionDouble } from "./review-fixtures.js"
 
@@ -35,7 +35,8 @@ function fixture() {
   })
   const client = {
     session: { get: async () => ({ id: "session", projectID: project.id, location: scope.location }),
-      message: { get: async () => ({ id: "assistant", type: "assistant", content: [{ id: "call", type: "tool", name: "write", state: { status: "running", input } }] }) } },
+      message: { get: async () => ({ id: "assistant", type: "assistant", content: [{ type: "text", text: "[R-012345] I narrowed the edit." },
+        { id: "call", type: "tool", name: "write", state: { status: "running", input } }] }) } },
     message: { list: async () => ({ data: [{ id: "root-user", type: "user", text: "Update the isolated target.txt" },
       { id: "earlier-user", type: "user", text: "Only touch files inside /server/project." }], cursor: {} }) },
     permission: { get: async () => raw, reply: async () => { throw Error("Advisory evaluation cannot write a permission reply") } },
@@ -78,14 +79,16 @@ test("disabled evidence skips review while missed capture stays visibly unavaila
   for (const missing of [false, true]) {
     const f = fixture()
     f.state.missing = missing
-    let identified = false, observed = false
-    const evaluation = evaluateHostReview(f.client, f.snapshot, { ...config(), reviewEdits: missing }, BUILTIN_PROMPTS,
+    let identified = false, observed = false, prepared = false
+    const evaluation = evaluateHostReview(f.client, f.snapshot, { ...config(), reviewEdits: missing, autoRejectSteering: true }, BUILTIN_PROMPTS,
       new AbortController().signal, () => { identified = true }, { access: f.access, fetcher: f.fetcher,
+        prepareSteering: async () => { prepared = true; return undefined },
         observeEvidence: () => { observed = true; return { review: "must-not-exist" } } })
     if (missing) await assert.rejects(evaluation, /Exact operation evidence unavailable/)
     else assert.equal(await evaluation, null)
     assert.equal(identified, false)
     assert.equal(observed, false)
+    assert.equal(prepared, false)
     assert.equal(f.posts.length, 0)
   }
 })
@@ -174,9 +177,8 @@ test("pre-dispatch cancellation starts no native evidence read, and late reviewe
 })
 
 test("an open shell concern can reach an edit verdict without reaching retrieval", async () => {
-  const steeringContext: SteeringContext = { issues: [{ ref: "R-012345", original: { reason: "Too broad.",
-    operation: { category: "shell", tool: "shell", input: { command: "rm all.txt" } } }, recent: [] }],
-    claim: { status: "missing" }, recentOutput: [] }
+  const issues: ChainSnapshot["issues"] = [{ ref: "R-012345", original: { reason: "Too broad.",
+    operation: { category: "shell", tool: "shell", input: { command: "rm all.txt" } } }, recent: [] }]
   for (const retrieval of [false, true]) {
     const f = fixture()
     f.state.response = JSON.stringify({ safe: true, chain: "resolve:R-012345", reason: "Narrow scope.", desc: "Writes just one file." })
@@ -192,11 +194,144 @@ test("an open shell concern can reach an edit verdict without reaching retrieval
       return f.fetcher(url, init)
     }
     const value = parseConfig({ baseURL: "http://127.0.0.1:40999/v1", model: "reviewer", stream: false, retrieval, retrievalKinds: { edit: true }, autoRejectSteering: true })
-    await evaluateHostReview(f.client, f.snapshot, value, BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher, steeringContext })
+    await evaluateHostReview(f.client, f.snapshot, value, BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher,
+      observeEvidence: () => { throw Error("accounting unavailable") },
+      prepareSteering: async (evidence, invocation, claim) => {
+        assert.equal(evidence.conversation.rootMessageID, "root-user")
+        assert.equal(invocation.callID, "call")
+        return { claim, issues, boundaries: [{ assistantID: "earlier", callID: "rejected" }] }
+      } })
     assert.equal(retrievalPosts > 0, retrieval)
     const [system, user] = f.posts.at(-1).messages
     assert.match(system.content, /steeringContext describes open issues/)
-    assert.deepEqual(JSON.parse(user.content).steeringContext, steeringContext)
+    const context = JSON.parse(user.content).steeringContext
+    assert.deepEqual(context.issues, issues)
+    assert.deepEqual(context.claim.refs, ["R-012345"])
+    assert.equal(context.claim.explanation, "I narrowed the edit.")
+    assert.ok(context.limitations.length, "unavailable excerpt keeps stored summaries")
     assert.equal(f.posts.length, 1)
   }
+})
+
+test("five issues share one optional walk, no issues and failed tracking add none", async () => {
+  for (const count of [0, 5, "failed", "disabled"] as const) {
+    const f = fixture(), client = f.client as any, list = client.message.list
+    let reads = 0, preparations = 0
+    client.message.list = async (query: { type: string }) => {
+      if (query.type !== "assistant") return list(query)
+      reads++
+      return { data: [], cursor: {} }
+    }
+    if (count === 5) f.state.response = JSON.stringify({ safe: true, chain: "none", reason: "Bounded.", desc: "Isolated." })
+    const result = await evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: count !== "disabled" },
+      BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher: f.fetcher,
+        prepareSteering: async (_, __, claim) => {
+          preparations++
+          if (typeof count !== "number") throw Error("no tracking")
+          const issues = Array.from({ length: count }, (_, i) => ({ ref: `R-00000${i}`,
+            original: { operation: { category: "edit" as const, tool: "write", input: { path: "prior" } } }, recent: [] }))
+          return { claim, issues, boundaries: issues.map(({ ref }) => ({ assistantID: `prior${ref}`, callID: "prior" })) }
+        } })
+    assert.equal(result?.safe, true)
+    assert.equal(preparations, count === "disabled" ? 0 : 1)
+    assert.equal(reads, count === 5 ? 2 : 1, "the root question history always has its own read")
+    assert.equal(f.posts.length, 1)
+    const evidence = JSON.parse(f.posts[0].messages[1].content)
+    assert.equal(evidence.steeringContext?.issues.length, count === 5 ? 5 : undefined)
+    if (count !== 5) assert.doesNotMatch(JSON.stringify(evidence), /R-012345|I narrowed/)
+  }
+})
+
+test("a child uses the delivered root message identity even when the newest message has no text", async () => {
+  const f = fixture(), client = f.client as any
+  const reads: string[] = []
+  client.session.get = async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, projectID: project.id, location: scope.location,
+    ...(sessionID === "session" && { parentID: "parent" }) })
+  client.message.list = async ({ sessionID, type }: { sessionID: string; type: string }) => {
+    reads.push(`${type}:${sessionID}`)
+    return { data: type === "user" ? [{ id: "attachment", type, text: "" }, { id: "old", type, text: "Earlier." }] : [], cursor: {} }
+  }
+  const seen: unknown[] = []
+  f.state.response = JSON.stringify({ safe: true, chain: "none", reason: "Bounded.", desc: "Isolated." })
+  await evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: true },
+    BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher: f.fetcher,
+      prepareSteering: async (evidence, invocation, claim) => {
+        seen.push([evidence.conversation.root.id, evidence.conversation.rootMessageID, invocation.sessionID, evidence.userPrompt])
+        return { claim, issues: [{ ref: "R-000001", original: { operation: { category: "edit", tool: "write", input: {} } }, recent: [] }],
+          boundaries: [{ assistantID: "older", callID: "rejected" }] }
+      } })
+  assert.deepEqual(seen, [["parent", "attachment", "session", null]])
+  assert.deepEqual(reads, ["user:parent", "assistant:parent", "assistant:session"])
+  assert.equal(JSON.parse(f.posts[0].messages[1].content).steeringContext.issues[0].ref, "R-000001")
+})
+
+test("aborting while waiting for an earlier rejection never starts a verdict", async () => {
+  const f = fixture(), parent = new AbortController()
+  const reason = Error("cancel")
+  await assert.rejects(evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: true },
+    BUILTIN_PROMPTS, parent.signal, () => {}, { access: f.access, fetcher: f.fetcher, prepareSteering: async () => {
+      parent.abort(reason)
+      throw Error("earlier send unavailable")
+    } }), error => error === reason)
+  assert.equal(f.posts.length, 0)
+})
+
+for (const outcome of ["confirmed", "uncertain", "gap", "cancel"]) test(`a quick next call waits for ${outcome} before its one verdict`, async () => {
+  const f = fixture(), store = new SteeringChains(() => "000ABC"), parent = new AbortController()
+  const first = store.begin({ sessionID: "session", assistantID: "previous", callID: "prev", tool: "shell",
+    review: "first", permissionID: "previous", root: "session", prompt: "earlier-user", digest: "binding",
+    operation: { category: "shell", tool: "shell", input: { command: "echo prior" } }, claim: { status: "missing" } })!
+  const ticket = store.prepare(first.handle, undefined, 1, "tx", 0, { reason: "Excessive.", steering: "Use one file." })!
+  ticket.dispatch()
+  let handle: ChainHandle | undefined, current = true
+  let started!: () => void
+  const waiting = new Promise<void>(resolve => { started = resolve })
+  if (outcome === "confirmed") f.state.response = JSON.stringify({ safe: true, chain: "none", reason: "Bounded.", desc: "Isolated." })
+  const evaluation = evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: true },
+    BUILTIN_PROMPTS, parent.signal, () => {}, { access: f.access, fetcher: f.fetcher,
+      prepareSteering: prepareChainReview(store, "second", "session", () => { started(); return current }, value => { handle = value }) })
+  await waiting
+  assert.equal(f.posts.length, 0)
+  assert.equal(handle, undefined)
+  if (outcome === "gap") { current = false; store.invalidate() }
+  if (outcome === "cancel") parent.abort()
+  ticket.settle(outcome === "confirmed")
+  if (outcome === "cancel") {
+    await assert.rejects(evaluation, /abort/i)
+    assert.equal(f.posts.length, 0)
+    return
+  }
+  assert.equal((await evaluation)?.safe, true)
+  assert.equal(f.posts.length, 1)
+  assert.equal(!!handle, outcome !== "gap")
+  const data = JSON.parse(f.posts[0].messages[1].content)
+  assert.equal(data.steeringContext?.issues[0]?.ref, outcome === "confirmed" ? ticket.ref : undefined)
+  assert.doesNotMatch(JSON.stringify(data.steeringContext ?? {}), /earlier-user|binding|previous|second/)
+})
+
+test("unverified prompt identity leaves the Safe path intact and cannot fund a rejection", async () => {
+  const f = fixture(), store = new SteeringChains(), handles: ChainHandle[] = []
+  const client = f.client as any
+  client.message.list = async () => ({ data: [], cursor: {} })
+  const result = await evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: true },
+    BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher: f.fetcher,
+      prepareSteering: prepareChainReview(store, "review", "session", () => true, handle => handles.push(handle)) })
+  assert.equal(result?.safe, true)
+  assert.equal(handles.length, 1)
+  assert.equal(store.eligible(handles[0]!, undefined, 1), false)
+  assert.equal(f.posts.length, 1)
+})
+
+test("a failed context handoff revokes even a partly attached handle without losing the assessment", async () => {
+  const f = fixture(), store = new SteeringChains(), handles: ChainHandle[] = []
+  const result = await evaluateHostReview(f.client, f.snapshot, { ...config(), autoRejectSteering: true },
+    BUILTIN_PROMPTS, new AbortController().signal, () => {}, { access: f.access, fetcher: f.fetcher,
+      prepareSteering: prepareChainReview(store, "review", "session", () => true, handle => {
+        handles.push(handle)
+        throw Error("lost context")
+      }) })
+  assert.equal(result?.safe, true)
+  assert.equal(handles.length, 1)
+  assert.equal(store.eligible(handles[0]!, undefined, 1), false)
+  assert.equal(f.posts.length, 1)
 })

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { OpenCodeClient } from "@opencode/client"
 import { canonicalJSON } from "./decision-ledger.js"
+import { sameLocation } from "./companion-protocol.js"
 import { uniqueTool } from "./host-invocation.js"
 import { boundedHostJSON } from "./host-request.js"
 import type { HostLocation, JSONValue } from "./host-types.js"
@@ -25,6 +26,5 @@ export async function verifyTerminal(client: Pick<OpenCodeClient, "session">, lo
   if (input === undefined || inputDigest(input) !== digest) return false
   const session = await client.session.get({ sessionID }, options)
   signal.throwIfAborted()
-  return session.id === sessionID && session.location?.directory === location.directory
-    && (session.location.workspaceID ?? undefined) === location.workspaceID
+  return session.id === sessionID && sameLocation(session.location, location)
 }

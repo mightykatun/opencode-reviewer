@@ -6,25 +6,51 @@ import type { HostReviewEvidence } from "./host-evidence.js"
 import { review, type ReviewerDependencies } from "./reviewer.js"
 import { ownedReview, type ReviewEvaluation } from "./review-admission.js"
 import type { HostInvocation, HostRequestSnapshot, JSONObject } from "./host-types.js"
-import type { ReviewObservation, ReviewResult } from "./types.js"
+import type { ReviewObservation, VerdictResult } from "./types.js"
 import { uiText } from "./ui-text.js"
 import { sessionInstructionsSnapshot } from "./session-instructions-snapshot.js"
 import { CompanionBusyError } from "./companion-reads.js"
 import { waitForCompanionCapacity, type CompanionAccess } from "./companion-access.js"
 import { boundedHostJSON } from "./host-request.js"
 import { RetrievalCompletionError, type RetrievalExecutor } from "./retrieval.js"
-import { DeadlineError, remainingTime } from "./deadline.js"
+import { DeadlineError, remainingTime, withDeadline } from "./deadline.js"
 import { sessionContextAsker, type SessionGenerator } from "./clarification.js"
-import { readSteeringFollowUp, type SteeringRecord } from "./steering-follow-up.js"
+import { operationSummary, steeringContext } from "./steering-follow-up.js"
+import { inputDigest } from "./steering-terminal.js"
+import type { ChainHandle, ChainSnapshot, SteeringChains, SteeringContext } from "./steering-chains.js"
+import type { SteeringClaim } from "./steering-claim.js"
 
-export interface HostReviewerDependencies extends ReviewerDependencies {
+export interface HostReviewerDependencies extends Omit<ReviewerDependencies, "steeringContext"> {
   loadSessionInstructions?: (signal: AbortSignal) => Promise<string>
   /** Synchronous accounting setup using the validated evidence kind. */
   observeEvidence?: (evidence: HostReviewEvidence, invocation: HostInvocation) => ReviewObservation | void
-  /** Open steering paired with this request on arrival. */
-  steeringRecord?: SteeringRecord
+  /** The engine registers this review separately from optional accounting. */
+  prepareSteering?: (evidence: HostReviewEvidence, invocation: HostInvocation, claim: SteeringClaim,
+    signal: AbortSignal) => Promise<ChainSnapshot | undefined>
   /** The location's in-process evidence source. */
   access: CompanionAccess
+}
+
+/** A later call can arrive between native resolution and acknowledgement.
+ * Wait only for the transaction, never for the previous evaluator's report. */
+export function prepareChainReview(chains: SteeringChains, review: string, root: string,
+  current: () => boolean, attach: (handle: ChainHandle) => void): NonNullable<HostReviewerDependencies["prepareSteering"]> {
+  return async (evidence, invocation, claim, signal) => {
+    if (!current() || root !== evidence.conversation.root.id) return
+    const { sessionID, assistantID, callID, tool } = invocation
+    const pending = chains.pending(sessionID)
+    if (pending) await withDeadline(signal, Math.min(5000, remainingTime(signal) / 3), () => pending, "Steering confirmation")
+    signal.throwIfAborted()
+    if (!current()) return
+    const context = chains.begin({ sessionID, assistantID, callID, tool, claim, review, root, permissionID: evidence.permission.id,
+      prompt: evidence.conversation.rootMessageID, operation: operationSummary(evidence), digest: inputDigest(invocation.input) })
+    if (!context) return
+    try { attach(context.handle) } catch {
+      chains.abandon(context.handle)
+      return
+    }
+    return context.snapshot
+  }
 }
 
 /** Advisory evaluation only. Admission/mode/queue/presentation are controller
@@ -32,13 +58,13 @@ export interface HostReviewerDependencies extends ReviewerDependencies {
  * Physical evidence, POSTs, retries and cleanup share one evaluator lease/budget.
  */
 export function evaluateHostReview(client: HostReaderClient & SessionGenerator, snapshot: HostRequestSnapshot, config: Config,
-  prompts: PromptSet, parent: AbortSignal, onIdentified: () => void, dependencies: HostReviewerDependencies): ReviewEvaluation<ReviewResult | null> {
+  prompts: PromptSet, parent: AbortSignal, onIdentified: () => void, dependencies: HostReviewerDependencies): ReviewEvaluation<VerdictResult | null> {
   return ownedReview(parent, config.timeoutMs, async signal => {
-    const { loadSessionInstructions, steeringRecord, access, ...captured } = dependencies
+    const { loadSessionInstructions, prepareSteering, access, ...captured } = dependencies
     const sessionInstructions = loadSessionInstructions
       ? await sessionInstructionsSnapshot(loadSessionInstructions, signal) : captured.sessionInstructions
     signal.throwIfAborted()
-    const owned = await readHostEvidence(client, snapshot, config, signal, access)
+    const owned = await readHostEvidence(client, snapshot, config, signal, access, config.autoRejectSteering && !!prepareSteering)
     signal.throwIfAborted()
     if (!owned) throw new Error(uiText.review.evidenceUnavailable)
     if (owned.result.status !== "ready") return null
@@ -49,13 +75,16 @@ export function evaluateHostReview(client: HostReaderClient & SessionGenerator, 
     try { observation = observeEvidence?.(owned.result.evidence, owned.invocation) } catch { /* Accounting cannot change review. */ }
     signal.throwIfAborted()
     const evidence = owned.result.evidence
-    // Same category, and a root-session steering ends with a newer root user message.
-    const steeringFollowUp = steeringRecord && config.autoRejectSteering && steeringRecord.rejected.category === evidence.kind
-      && (!steeringRecord.root || steeringRecord.rootMessageID === evidence.conversation.rootMessageID)
-      ? await readSteeringFollowUp(client, steeringRecord, owned.snapshot.request, signal) : undefined
+    let context: SteeringContext | undefined
+    if (config.autoRejectSteering && prepareSteering && owned.claim) {
+      try {
+        const offered = await prepareSteering(evidence, owned.invocation, owned.claim, signal)
+        if (offered?.issues.length) context = await steeringContext(client, offered, owned.snapshot.request, signal, owned.invocation)
+      } catch { signal.throwIfAborted() }
+    }
     signal.throwIfAborted()
     return review(evidence, config, signal, { ...reviewer, sessionInstructions, ...(observation ? { observation } : {}), prompts,
-      ...(steeringFollowUp ? { steeringFollowUp } : {}),
+      ...(context && { steeringContext: context }),
       retrieval: reviewer.retrieval ?? companionRetrieval(access, config.maxEvidenceBytes),
       // Retrieval offers it only for root conversations (clarificationEnabled).
       clarification: reviewer.clarification ?? sessionContextAsker(client, evidence.conversation.current.id) })

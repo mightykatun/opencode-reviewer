@@ -1,315 +1,348 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { HostReviewEvidence } from "../src/host-evidence.js"
+import type { MessageReader } from "../src/host-message-pages.js"
 import type { HostRequest } from "../src/host-types.js"
-import { boundAgentOutput, followUpCategory, readSteeringFollowUp, rejectedOperation, SteeringFollowUps,
-  type AgentOutputItem, type FollowUpReader, type SteeringRecord } from "../src/steering-follow-up.js"
-import { trailingLines } from "../src/truncate.js"
+import { chainLimits, type ChainAttempt, type ChainSnapshot, type OfferedIssue } from "../src/steering-chains.js"
+import { parseSteeringClaim, serializedBytes, type SteeringClaim } from "../src/steering-claim.js"
+import { operationSummary, steeringContext } from "../src/steering-follow-up.js"
+import { bindTransportOwnership, TransportOwnership } from "../src/transport-ownership.js"
 
-const request = (id: string, assistantID: string | undefined, action = "shell", sessionID = "session", callID = `call-${id}`): HostRequest =>
-  ({ id, sessionID, action, resources: [], ...(assistantID ? { source: { assistantID, id: callID } } : {}) })
-
-function evidence(kind: HostReviewEvidence["kind"], options: { session?: string; root?: string; rootMessageID?: string } = {}): HostReviewEvidence {
-  const current = { id: options.session ?? "session", projectID: "p", location: { directory: "/p" } }
-  const root = { ...current, id: options.root ?? current.id }
-  const base = { permission: { id: "x", sessionID: current.id, action: kind, resources: ["/outside"], metadataStatus: "" }, location: { directory: "/p" },
-    project: { id: "p", directory: "/p", canonical: "/p" }, limitations: [], userPrompt: null, userHistory: [],
-    conversation: { current, root, ...(options.rootMessageID ? { rootMessageID: options.rootMessageID } : {}) } }
-  if (kind === "shell") return { ...base, kind, tool: "shell", operation: { input: { command: "rm -rf build" }, inputStatus: "" }, command: "rm -rf build", cwd: "/p",
-    execution: { tool: "shell", requestedWorkdir: null, canonicalCwd: "/p", cwdSource: "invocation.location.directory" } } as HostReviewEvidence
-  if (kind === "edit") return { ...base, kind, tool: "edit", operation: { input: { path: "a.txt" }, inputStatus: "" }, changes: [{ file: "a.txt", status: "included", patch: "secret diff" }], partial: false } as HostReviewEvidence
-  if (kind === "external-directory") return { ...base, kind, tool: "read", operation: { input: { path: "/outside/a" }, inputStatus: "" }, partial: false } as HostReviewEvidence
-  return { ...base, kind, tool: "mcp_tool", operation: { input: { query: "x" }, inputStatus: "" }, definition: { id: "mcp_tool", description: "long description" } } as HostReviewEvidence
-}
-
-/** Record a confirmed steering for request A, reviewed with evidence of its kind. */
-function steer(tracker: SteeringFollowUps, value: HostRequest, kind: HostReviewEvidence["kind"] = "shell",
-  options: Parameters<typeof evidence>[1] = {}, message = `message-${value.id}`) {
-  tracker.asked(value)
-  tracker.observe(`review-${value.id}`, evidence(kind, { session: value.sessionID, ...options }))
-  tracker.steered(value, `review-${value.id}`, message)
-}
-
-test("native actions map to review categories, and unreviewed native actions have none", () => {
-  assert.deepEqual(["shell", "edit", "external_directory", "skill", "my_mcp_tool", "read", "execute"].map(followUpCategory),
-    ["shell", "edit", "external-directory", "skill", "tool", undefined, undefined])
+const request: HostRequest = { sessionID: "child", id: "permission", action: "edit", resources: ["config"],
+  source: { assistantID: "current", id: "pending" } }
+const secret = "private-value"
+const ref = "R-7BF014"
+const other = "R-39AC02"
+const text = (text: string) => ({ type: "text", text })
+const tool = (id: string, name = "shell", input: unknown = { command: "inspect" }, status = "completed") =>
+  ({ type: "tool", id, name, state: { status, input, content: [text(secret)], error: { message: secret }, metadata: { secret } } })
+const pending = tool("pending", "edit", { path: "config", oldString: secret, newString: secret }, "running")
+const message = (id: string, ...content: unknown[]) => ({ type: "assistant", id, content, metadata: { secret } })
+const current = (...before: unknown[]) => message("current", ...before, pending)
+const rejection = (index = 0) => message(`step-${index}`, text(secret), tool(`call-${index}`, "shell", { command: secret }, "error"),
+  text(secret), tool("queued", "shell", { command: secret }))
+const original: ChainAttempt = { operation: { category: "shell", tool: "shell", input: { command: "remove build", cwd: "/work" } },
+  reason: "Too broad.", steering: "Remove only the cache." }
+const issue = (ref: string): OfferedIssue => ({ ref, original, recent: [] })
+const snapshot = (claim: SteeringClaim = { status: "missing" }, issues = [issue(ref)]): ChainSnapshot => ({
+  issues, claim, boundaries: issues.map((_, index) => ({ assistantID: `step-${index}`, callID: `call-${index}` })),
 })
-
-test("rejected operation summaries keep the category, tool and main input, never diffs or definitions", () => {
-  assert.deepEqual(rejectedOperation(evidence("shell")), { category: "shell", tool: "shell", input: { command: "rm -rf build", cwd: "/p" } })
-  assert.deepEqual(rejectedOperation(evidence("edit")), { category: "edit", tool: "edit", input: { path: "a.txt" } })
-  assert.deepEqual(rejectedOperation(evidence("external-directory")),
-    { category: "external-directory", tool: "read", input: { path: "/outside/a", directories: ["/outside"] } })
-  assert.deepEqual(rejectedOperation(evidence("tool")), { category: "tool", tool: "mcp_tool", input: { query: "x" } })
-  const huge = evidence("shell") as Extract<HostReviewEvidence, { kind: "shell" }>
-  assert.deepEqual(rejectedOperation({ ...huge, command: "x".repeat(9000) }).input, { omitted: "Input exceeds the 8 KiB summary limit." })
-})
-
-test("stored summaries are detached and deeply immutable, keeping exact compact input", () => {
-  const tracker = new SteeringFollowUps(), value = evidence("tool")
-  const input = { nested: [{ text: 'é"\\\n', enabled: false, empty: null }] }
-  value.operation.input = input
-  tracker.observe("review", value)
-  input.nested[0]!.text = "changed after observation"
-  tracker.steered(request("a", "step-1", "my_mcp_tool"), "review", "exact steering")
-  const stored = tracker.pending("session")[0]!
-  assert.deepEqual(stored.rejected.input, { nested: [{ text: 'é"\\\n', enabled: false, empty: null }] })
-  assert.equal(Reflect.set(stored, "message", "changed"), false)
-  assert.equal(Reflect.set(stored.rejected, "tool", "changed"), false)
-  const nested = (stored.rejected.input as typeof input).nested
-  assert.equal(Reflect.set(nested, "0", {}), false)
-  assert.equal(Reflect.set(nested[0]!, "text", "changed"), false)
-  tracker.asked(request("next", "step-2", "my_mcp_tool"))
-  assert.equal(tracker.paired("next"), stored)
-})
-
-test("open records have a global 256-record limit across many sessions and evict oldest first", () => {
-  const tracker = new SteeringFollowUps()
-  for (let index = 0; index < 600; index++) {
-    steer(tracker, request(`r-${index}`, "step-1", "shell", `s-${index}`))
-  }
-  let count = 0
-  for (let index = 0; index < 600; index++) {
-    const pending = tracker.pending(`s-${index}`)
-    assert.equal(pending.length, index < 344 ? 0 : 1)
-    count += pending.length
-  }
-  assert.equal(count, 256)
-  tracker.asked(request("evicted", "step-2", "shell", "s-0"))
-  assert.equal(tracker.paired("evicted"), undefined)
-  tracker.asked(request("retained", "step-2", "shell", "s-344"))
-  assert.equal(tracker.paired("retained")?.message, "message-r-344")
-})
-
-test("global eviction follows record age across interleaved sessions without refreshing on access", () => {
-  const tracker = new SteeringFollowUps()
-  steer(tracker, request("old-a", "step-1", "shell", "a"))
-  steer(tracker, request("old-b", "step-1", "shell", "b"))
-  steer(tracker, request("new-a", "step-1", "shell", "a"))
-  for (let index = 0; index < 253; index++) steer(tracker, request(`fill-${index}`, "step-1", "shell", `fill-${index}`))
-  assert.equal(tracker.pending("a").length, 2)
-  tracker.asked(request("same-step", "step-1", "shell", "a"))
-  steer(tracker, request("overflow", "step-1", "shell", "overflow"))
-  assert.deepEqual(tracker.pending("a").map(record => record.callID), ["call-new-a"])
-  assert.deepEqual(tracker.pending("b").map(record => record.callID), ["call-old-b"])
-  steer(tracker, request("overflow-2", "step-1", "shell", "overflow"))
-  assert.deepEqual(tracker.pending("b"), [])
-  assert.equal(tracker.pending("a").length, 1)
-})
-
-test("the global byte limit counts escaped UTF-8 payloads and evicts whole oldest records", () => {
-  const tracker = new SteeringFollowUps(), message = 'é"\\\n'.repeat(30000)
-  for (let index = 0; index < 8; index++) {
-    steer(tracker, request(`${index}`, "step-1", "shell", `${index}`), "shell", {}, message)
-  }
-  const retained = Array.from({ length: 8 }, (_, index) => tracker.pending(`${index}`)).flat()
-  assert.deepEqual(retained.map(record => record.sessionID), ["4", "5", "6", "7"])
-  assert.ok(retained.every(record => record.message === message), "retained steering messages are never truncated")
-  const size = retained.reduce((total, record) => total + Buffer.byteLength(JSON.stringify(record)), 0)
-  assert.ok(size <= 1024 * 1024)
-  assert.ok(size + Buffer.byteLength(JSON.stringify(retained[0])) > 1024 * 1024)
-  steer(tracker, request("oversized", "step-1", "shell", "oversized"), "shell", {}, "x".repeat(1024 * 1024))
-  assert.deepEqual(tracker.pending("oversized"), [])
-  assert.deepEqual(Array.from({ length: 8 }, (_, index) => tracker.pending(`${index}`)).flat(), retained,
-    "an individually oversized optional record does not displace usable records")
-})
-
-for (const cleanup of ["consume", "root-change", "approval", "delete", "clear"] as const) {
-  test(`${cleanup} returns open byte and record capacity`, () => {
-    const tracker = new SteeringFollowUps()
-    tracker.asked(request("approval", "step-2", "shell", "target"))
-    steer(tracker, request("large", "step-1", "shell", "target"), "shell", { rootMessageID: "u-1" }, "x".repeat(700000))
-    if (cleanup === "consume") tracker.asked(request("consume", "step-2", "shell", "target"))
-    if (cleanup === "root-change") {
-      steer(tracker, request("replacement", "step-1", "shell", "target"), "shell", { rootMessageID: "u-2" })
-      assert.deepEqual(tracker.pending("target").map(record => record.callID), ["call-replacement"])
-    }
-    if (cleanup === "approval") tracker.replied("target", "approval", "once")
-    if (cleanup === "delete") tracker.deleted("target")
-    if (cleanup === "clear") tracker.clear()
-    steer(tracker, request("marker", "step-1", "shell", "marker"), "shell", {}, "m".repeat(200000))
-    steer(tracker, request("large-new", "step-1", "shell", "large-new"), "shell", {}, "n".repeat(700000))
-    assert.equal(tracker.pending("marker").length, 1, "released bytes cannot evict the next oldest record")
-    const existing = cleanup === "root-change" ? 3 : 2
-    for (let index = existing; index < 256; index++) {
-      steer(tracker, request(`fill-${index}`, "step-1", "shell", `fill-${index}`))
-    }
-    assert.equal(tracker.pending("marker").length, 1, "released records cannot consume capacity")
-    assert.equal(tracker.pending("large-new").length, 1)
-    if (cleanup === "root-change") assert.equal(tracker.pending("target").length, 1)
+const read = (get: (query: unknown, options: { signal: AbortSignal }) => Promise<unknown>): MessageReader =>
+  ({ message: { list: get as unknown as MessageReader["message"]["list"] } })
+function pages(data: unknown[][], seen: unknown[] = []) {
+  return read(async query => {
+    const index = seen.length
+    seen.push(query)
+    return { data: data[index], cursor: index + 1 < data.length ? { next: `page-${index + 1}` } : {} }
   })
 }
+const project = (reader: MessageReader, offered = snapshot(), signal = new AbortController().signal) =>
+  steeringContext(reader, offered, request, signal)
+const omitted = { issues: [issue(ref)], claim: { status: "missing" }, recentOutput: [],
+  limitations: ["Earlier assistant output was unavailable."] }
 
-test("requests queued in the steered step never pair, and the first later-step request of the category takes the steering once", () => {
-  const tracker = new SteeringFollowUps(), a = request("a", "step-1")
-  tracker.asked(request("queued-before", "step-1"))
-  steer(tracker, a)
-  tracker.asked(request("queued-after", "step-1"))
-  assert.equal(tracker.paired("queued-before"), undefined)
-  assert.equal(tracker.paired("queued-after"), undefined, "a sibling call from the steered step was queued, not a reaction")
-  tracker.asked(request("x", "step-2"))
-  assert.equal(tracker.paired("x")?.message, "message-a")
-  assert.equal(tracker.paired("x")?.callID, "call-a")
-  tracker.asked(request("y", "step-2"))
-  assert.equal(tracker.paired("y"), undefined, "the steering is consumed when assigned")
-  assert.deepEqual(tracker.pending("session"), [])
-})
-
-test("several open steerings pair oldest first, one per later tool call, in arrival order", () => {
-  const tracker = new SteeringFollowUps()
-  steer(tracker, request("a", "step-1")); steer(tracker, request("b", "step-1"))
-  tracker.asked(request("c", "step-2")); tracker.asked(request("d", "step-2")); tracker.asked(request("e", "step-2"))
-  assert.equal(tracker.paired("c")?.message, "message-a")
-  assert.equal(tracker.paired("d")?.message, "message-b")
-  assert.equal(tracker.paired("e"), undefined)
-})
-
-test("every permission request of one tool call shares its steering across categories", () => {
-  const tracker = new SteeringFollowUps()
-  steer(tracker, request("a", "step-1", "external_directory"), "external-directory"); steer(tracker, request("b", "step-1", "external_directory"), "external-directory")
-  tracker.asked(request("dir", "step-2", "external_directory", "session", "retry"))
-  tracker.asked(request("shell", "step-2", "shell", "session", "retry"))
-  assert.equal(tracker.paired("dir")?.message, "message-a")
-  assert.equal(tracker.paired("shell")?.message, "message-a", "the same call keeps A instead of consuming B")
-  assert.deepEqual(tracker.pending("session").map(record => record.message), ["message-b"])
-})
-
-test("other categories, sourceless requests, sessions and subagents never consume a steering", () => {
-  const tracker = new SteeringFollowUps()
-  steer(tracker, request("a", "step-1"))
-  tracker.asked(request("edit", "step-2", "edit"))
-  tracker.asked(request("sourceless", undefined))
-  tracker.asked(request("child", "child-step", "shell", "child"))
-  tracker.asked(request("native-read", "step-2", "read"))
-  for (const id of ["edit", "sourceless", "child", "native-read"]) assert.equal(tracker.paired(id), undefined)
-  tracker.replied("session", "edit", "once")
-  tracker.replied("session", "sourceless", "once")
-  assert.equal(tracker.pending("session").length, 1, "other-category and sourceless approvals keep it open")
-  tracker.asked(request("x", "step-3"))
-  assert.equal(tracker.paired("x")?.message, "message-a")
-})
-
-test("only an unpaired approval from a later step drops open steerings, paired and same-step approvals keep them", () => {
-  const tracker = new SteeringFollowUps()
-  tracker.asked(request("sibling", "step-1"))
-  steer(tracker, request("a", "step-1")); steer(tracker, request("b", "step-1"))
-  tracker.replied("session", "sibling", "once")
-  assert.equal(tracker.pending("session").length, 2, "approving a queued sibling from the steered step keeps them")
-  tracker.asked(request("c", "step-2"))
-  tracker.replied("session", "c", "always")
-  assert.equal(tracker.pending("session").length, 1, "approving the paired request keeps the rest")
-  // An unpaired later-step shell request can only exist when it arrived before the steering was recorded.
-  const late = new SteeringFollowUps()
-  late.asked(request("early", "step-2"))
-  steer(late, request("a", "step-1"))
-  late.replied("session", "early", "once")
-  assert.deepEqual(late.pending("session"), [])
-})
-
-test("deletion and clearing drop records, and a newer root user message ends older root-session steerings", () => {
-  const tracker = new SteeringFollowUps()
-  steer(tracker, request("a", "step-1"), "shell", { rootMessageID: "user-1" })
-  steer(tracker, request("child-a", "c-1", "shell", "child"), "shell", { root: "session", rootMessageID: "user-1" })
-  steer(tracker, request("b", "step-2"), "shell", { rootMessageID: "user-2" })
-  assert.deepEqual(tracker.pending("session").map(record => record.message), ["message-b"])
-  assert.equal(tracker.pending("child")[0]?.root, false, "subagent steerings are not root-session steerings")
-  tracker.deleted("session")
-  assert.deepEqual(tracker.pending("session"), [])
-  assert.equal(tracker.pending("child").length, 1)
-  tracker.clear()
-  assert.deepEqual(tracker.pending("child"), [])
-  tracker.steered(request("z", "s"), "missing-review", "m")
-  assert.deepEqual(tracker.pending("session"), [], "a steering without its reviewed summary opens nothing")
-})
-
-test("agent output keeps the newest items within 16 KiB and cuts one older item to its last lines", () => {
-  const small: AgentOutputItem[] = [{ type: "text", text: "first" }, { type: "tool", tool: "read", input: { path: "a" } }]
-  assert.deepEqual(boundAgentOutput(small), { agentOutput: small })
-  const long = Array.from({ length: 3000 }, (_, index) => `line ${index}`).join("\n")
-  const bounded = boundAgentOutput([{ type: "text", text: "dropped" }, { type: "reasoning", text: long }, { type: "text", text: "newest" }])
-  assert.equal(bounded.omittedOlderItems, 1)
-  assert.equal(bounded.agentOutput.length, 2)
-  const cut = bounded.agentOutput[0]!
-  assert.ok(cut.type === "reasoning" && cut.truncated && cut.text.endsWith("line 2999"))
-  assert.equal(cut.type === "reasoning" && cut.truncated!.includedLines + cut.truncated!.omittedLines, 3000)
-  assert.ok(Buffer.byteLength(JSON.stringify(bounded.agentOutput)) <= 16384 + 8)
-  const tool = boundAgentOutput([{ type: "tool", tool: "write", input: { content: "x".repeat(20000) } }])
-  assert.deepEqual(tool, { agentOutput: [{ type: "tool", tool: "write", input: null, inputOmitted: "Input exceeds the remaining 16 KiB output limit." }] })
-  const quoted = boundAgentOutput([{ type: "text", text: Array.from({ length: 4000 }, () => '"\\"').join("\n") }])
-  assert.ok(Buffer.byteLength(JSON.stringify(quoted.agentOutput[0])) <= 16384, "JSON escaping is counted")
-  assert.deepEqual(trailingLines("\nabc", 3), { text: "abc", lines: 1, bytes: 3 })
-})
-
-const record: SteeringRecord = { sessionID: "session", assistantID: "a-1", callID: "rejected", message: "Rejected by opencode-reviewer: x.",
-  rejected: { category: "shell", tool: "shell", input: { command: "rm -rf build" } }, root: true, rootMessageID: "u" }
-const tool = (id: string, name = "shell", input: unknown = { command: id }) => ({ type: "tool", id, name, state: { status: "completed", input } })
-
-function reader(pages: unknown[][], seen: unknown[] = []): FollowUpReader {
-  return { message: { list: (async (query: unknown) => {
-    seen.push(query)
-    const index = seen.length - 1
-    return { data: pages[index] ?? [], cursor: index + 1 < pages.length ? { next: `page-${index + 1}` } : {} }
-  }) as unknown as FollowUpReader["message"]["list"] } }
+function evidence(kind: HostReviewEvidence["kind"], tool: string, input: unknown, extra: object = {}): HostReviewEvidence {
+  return { kind, tool, operation: { input, inputStatus: secret }, permission: { resources: ["/outside"], metadata: { secret } },
+    changes: [{ file: "a", patch: secret }], definition: { input: { schema: secret }, description: secret },
+    skill: { content: secret }, codeMode: { candidates: [secret] }, userPrompt: secret, ...extra } as unknown as HostReviewEvidence
 }
 
-test("the follow-up span runs from just after the rejected call to just before this call, across pages", async () => {
-  const seen: unknown[] = []
-  const pages = [
-    [{ id: "a-3", type: "assistant", content: [{ type: "reasoning", text: "Use the narrower path." }, { type: "text", text: "Retrying." }, tool("x"), tool("later")] },
-      { id: "a-2", type: "assistant", content: [{ type: "text", text: "  " }, tool("inspect", "read", { path: "build" })] }],
-    [{ id: "a-1", type: "assistant", content: [{ type: "text", text: "before" }, tool("rejected"), tool("queued")] }],
+test("summaries keep category-specific scope without previews, bodies, instructions, definitions or candidates", () => {
+  const cases: [HostReviewEvidence, unknown][] = [
+    [evidence("shell", "shell", { command: "inspect", description: secret }, { command: "inspect", cwd: "/work" }),
+      { command: "inspect", cwd: "/work" }],
+    [evidence("edit", "edit", { path: "a", oldString: secret, newString: secret, replaceAll: false }), { path: "a", replaceAll: false }],
+    [evidence("edit", "write", { path: "a", content: secret }), { path: "a" }],
+    [evidence("external-directory", "read", { path: "a" }), { path: "a", directories: ["/outside"] }],
+    [evidence("external-directory", "write", { path: "a", content: secret }), { path: "a", directories: ["/outside"] }],
+    [evidence("skill", "skill", { id: "check", content: secret }), { id: "check" }],
+    [evidence("tool", "registered", { query: "yes" }), { query: "yes" }],
+    [evidence("tool", "execute", { code: "return true" }), { code: "return true" }],
   ]
-  const result = await readSteeringFollowUp(reader(pages, seen), record, request("x", "a-3", "shell", "session", "x"), new AbortController().signal)
-  assert.deepEqual(result, { steeringMessage: record.message, rejectedOperation: record.rejected, agentOutput: [
-    { type: "tool", tool: "shell", input: { command: "queued" } }, { type: "tool", tool: "read", input: { path: "build" } },
-    { type: "reasoning", text: "Use the narrower path." }, { type: "text", text: "Retrying." }] })
-  assert.deepEqual(seen, [{ sessionID: "session", type: "assistant", order: "desc", limit: 100 },
-    { sessionID: "session", type: "assistant", cursor: "page-1", limit: 100 }])
-})
-
-test("a missing message or call, malformed data or a failed read yields no follow-up, but cancellation propagates", async () => {
-  const signal = new AbortController().signal, x = request("x", "a-3", "shell", "session", "x")
-  const ok = [{ id: "a-3", type: "assistant", content: [tool("x")] }, { id: "a-1", type: "assistant", content: [tool("rejected")] }]
-  assert.ok(await readSteeringFollowUp(reader([ok]), record, x, signal))
-  assert.equal(await readSteeringFollowUp(reader([[ok[0]]]), record, x, signal), undefined, "steered message not found")
-  assert.equal(await readSteeringFollowUp(reader([[ok[0], { id: "a-1", type: "assistant", content: [] }]]), record, x, signal), undefined)
-  assert.equal(await readSteeringFollowUp(reader([[{ id: "a-3", type: "assistant", content: [] }, ok[1]]]), record, x, signal), undefined)
-  assert.equal(await readSteeringFollowUp(reader([[{ id: "a-3", type: "assistant", content: [{ type: "text" }] }, ok[1]]]), record, x, signal), undefined)
-  assert.equal(await readSteeringFollowUp(reader([[{ ...ok[0], id: "a-1", content: [tool("x"), tool("rejected")] }]]), record,
-    request("x", "a-1", "shell", "session", "x"), signal), undefined, "same step never yields a span")
-  const seen: unknown[] = []
-  const middle = Array.from({ length: 3 }, (_, i) => [{ id: `middle-${i}`, type: "assistant", content: [] }])
-  assert.equal(await readSteeringFollowUp(reader([[ok[0]], ...middle, [ok[1]]], seen), record, x, signal), undefined)
-  assert.equal(seen.length, 4)
-  const failing: FollowUpReader = { message: { list: (async () => { throw Error("offline") }) as unknown as FollowUpReader["message"]["list"] } }
-  assert.equal(await readSteeringFollowUp(failing, record, x, signal), undefined)
-  const abort = new AbortController()
-  const cancelled: FollowUpReader = { message: { list: (async () => { abort.abort(); throw Error("aborted") }) as unknown as FollowUpReader["message"]["list"] } }
-  await assert.rejects(readSteeringFollowUp(cancelled, record, x, abort.signal))
-})
-
-test("a missing or malformed cursor discards a complete steering span", async () => {
-  const data = [{ id: "a-3", type: "assistant", content: [tool("x")] }, { id: "a-1", type: "assistant", content: [tool("rejected")] }]
-  for (const cursor of [undefined, null, [], "invalid", { next: "" }]) {
-    const source: FollowUpReader = { message: { list: (async () => ({ data, cursor })) as unknown as FollowUpReader["message"]["list"] } }
-    assert.equal(await readSteeringFollowUp(source, record, request("x", "a-3", "shell", "session", "x"),
-      new AbortController().signal), undefined)
+  const patchOperations = [{ operation: "move", path: "a", movePath: "b" }, { operation: "add", path: "c" }]
+  for (const kind of ["edit", "external-directory"] as const) {
+    cases.push([evidence(kind, "patch", {}, { operation: { input: { patchText: secret },
+      patchOperations: patchOperations.map(operation => ({ ...operation, body: secret })) } }),
+      { patchOperations, ...(kind === "external-directory" && { directories: ["/outside"] }) }])
+  }
+  for (const [data, input] of cases) {
+    const summary = operationSummary(data)
+    assert.deepEqual(summary, { category: data.kind, tool: data.tool, input, ...(data.tool === "execute" && { outerOnly: true }) })
+    assert.ok(!JSON.stringify(summary).includes(secret))
   }
 })
 
-test("duplicate pages and cursors cannot duplicate evidence even when the rejected boundary eventually appears", async () => {
-  const current = { id: "a-3", type: "assistant", content: [tool("x")] }
-  const middle = { id: "a-2", type: "assistant", content: [{ type: "text", text: "Inspect first." }] }
-  const rejected = { id: "a-1", type: "assistant", content: [tool("rejected")] }
-  for (const pages of [[[current, middle], [middle, rejected]], [[current, rejected, current]]]) {
-    assert.equal(await readSteeringFollowUp(reader(pages), record, request("x", "a-3", "shell", "session", "x"),
-      new AbortController().signal), undefined)
+test("summary inputs are detached and deeply immutable", () => {
+  const input = { nested: [{ value: "original", empty: null, enabled: false }] }
+  const summary = operationSummary(evidence("tool", "registered", input))
+  input.nested[0]!.value = "changed"
+  const stored = summary.input as typeof input
+  assert.equal(stored.nested[0]!.value, "original")
+  for (const item of [summary, stored, stored.nested, stored.nested[0]]) assert.ok(Object.isFrozen(item))
+})
+
+test("the exact summary limit includes escaped UTF-8 and omits a whole command one byte over", () => {
+  const summarize = (command: string) => operationSummary(evidence("shell", "shell", {}, { command, cwd: "/w" }))
+  const prefix = 'echo "é🌏"\\\n'
+  const command = prefix + "x".repeat(chainLimits.entryBytes - serializedBytes(summarize(prefix)))
+  assert.deepEqual(summarize(command).input, { command, cwd: "/w" })
+  assert.equal(serializedBytes(summarize(command)), chainLimits.entryBytes)
+  assert.deepEqual(summarize(command + "x").input, { omitted: "Input exceeds the summary limit." })
+  const huge = "x".repeat(2 ** 21)
+  assert.deepEqual(operationSummary(evidence("external-directory", "shell", { command: huge })).input,
+    { omitted: "Input exceeds the summary limit.", directories: ["/outside"] })
+  assert.ok(serializedBytes(operationSummary(evidence("tool", huge, { query: huge }))) <= chainLimits.entryBytes)
+})
+
+test("one child-session walk covers five issues, keeps chronological output and excludes every original step", async () => {
+  const seen: unknown[] = []
+  const issues = [ref, other, "R-012345", "R-FEDCBA", "R-000000"].map(issue)
+  const line = `[${other},R-FFFFFF,${ref}] I checked the scope.`
+  const adjacent = [text("Earlier on the same step.\r\n[R-39"), text(line.slice(5) + "\r\n \t")]
+  const claim = parseSteeringClaim([...adjacent, pending], adjacent.length)
+  const data = [
+    [message("later", text(secret)), message("current", { type: "reasoning", text: secret }, ...adjacent, pending,
+      text(secret), tool("later", "shell", { command: secret })), rejection(4)],
+    [message("check", tool("read", "read", { path: "config" })), rejection(3), rejection(2)],
+    [message("older", text("Inspecting."), { type: "reasoning", text: secret }), rejection(1), rejection(0), message("before", text(secret))],
+    [message("must-not-read", text(secret))],
+  ]
+  const result = await project(pages(data, seen), snapshot(claim, issues))
+  assert.deepEqual(result, { issues, claim: { status: "present", refs: [other, "R-FFFFFF", ref], liveRefs: [other, ref],
+    explanation: "I checked the scope." }, recentOutput: [
+    text("Inspecting."), { type: "tool", tool: "read", input: { path: "config" } }, text("Earlier on the same step."),
+  ] })
+  assert.deepEqual(seen, [{ sessionID: "child", type: "assistant", order: "desc", limit: 100 },
+    { sessionID: "child", type: "assistant", cursor: "page-1", limit: 100 },
+    { sessionID: "child", type: "assistant", cursor: "page-2", limit: 100 }])
+  assert.ok(!JSON.stringify(result).includes(secret))
+})
+
+test("stale, incomplete, plain and clipped claims keep only their preceding text in the excerpt", async () => {
+  for (const line of ["[R-ABCDEF] A correction.", `[${ref}]`, "I checked.", `[${ref}] ${"🌏".repeat(400)}`]) {
+    const part = text(`I am checking.\n${line}`)
+    const claim = parseSteeringClaim([part, pending], 1)
+    const result = await project(pages([[current(part), rejection()]]), snapshot(claim))
+    assert.deepEqual(result.claim, { ...claim, ...(claim.refs && { liveRefs: line.includes(ref) ? [ref] : [] }) })
+    assert.deepEqual(result.recentOutput, [text("I am checking.")])
+    assert.ok(serializedBytes(result.claim) <= chainLimits.claimBytes)
+  }
+})
+
+test("the earlier sibling's hint stays with that sibling across a reasoning barrier", async () => {
+  const prior = text(`[${ref}] Earlier sibling.`)
+  const result = await project(pages([[current(prior, tool("sibling", "read", { path: "a" }), { type: "reasoning", text: secret }), rejection()]]))
+  assert.deepEqual(result.claim, { status: "missing" })
+  assert.deepEqual(result.recentOutput, [prior, { type: "tool", tool: "read", input: { path: "a" } }])
+})
+
+test("historical calls never read reasoning, metadata, results, edit bodies or error payloads", async () => {
+  const fail = () => { throw Error("Read a private field") }
+  const edit = tool("edit", "edit", { path: "e", replaceAll: true, oldString: secret, newString: secret })
+  for (const name of ["content", "metadata", "error"]) Object.defineProperty(edit.state, name, { get: fail })
+  const write = tool("write", "write", Object.defineProperty({ path: "w" }, "content", { get: fail }))
+  const patch = tool("patch", "patch", Object.defineProperty({}, "patchText", { get: fail }))
+  const history = message("older", Object.defineProperty({ type: "reasoning" }, "text", { get: fail }), edit, write, patch,
+    tool("skill", "skill", { id: "id", instructions: secret }), tool("execute", "execute", { code: "return 2" }),
+    tool("fragment", "edit", secret, "streaming"))
+  const result = await project(pages([[current(), history, rejection()]]))
+  assert.deepEqual(result.recentOutput, [
+    { type: "tool", tool: "edit", input: { path: "e", replaceAll: true } },
+    { type: "tool", tool: "write", input: { path: "w" } },
+    { type: "tool", tool: "patch", input: { omitted: "Patch body omitted." } },
+    { type: "tool", tool: "skill", input: { id: "id" } },
+    { type: "tool", tool: "execute", input: { code: "return 2" }, outerOnly: true },
+    { type: "tool", tool: "edit", input: { omitted: "Tool input still streaming." } },
+  ])
+  assert.ok(!JSON.stringify(result).includes(secret))
+})
+
+test("excerpt bytes include array punctuation, preserve the newest Unicode tail and count older drops", async () => {
+  const newest = text("newest")
+  const end = 'é🌏"\\\0'
+  const exact = "x".repeat(chainLimits.excerptBytes - serializedBytes([text(end), newest])) + end
+  const result = await project(pages([[current(newest), message("older", text("drop"), text(exact)), rejection()]]))
+  assert.equal(serializedBytes(result.recentOutput), chainLimits.excerptBytes)
+  assert.deepEqual(result.recentOutput, [text(exact), newest])
+  assert.equal(result.omittedOlderItems, 1)
+  const over = await project(pages([[current(newest), message("older", text("drop"), text("🌏".repeat(3000) + end)), rejection()]]))
+  assert.ok(serializedBytes(over.recentOutput) <= chainLimits.excerptBytes)
+  const cut = over.recentOutput[0] as { text: string; truncated: boolean }
+  assert.ok(cut.truncated && cut.text.startsWith("🌏") && cut.text.endsWith(end))
+  assert.equal(Buffer.from(cut.text).toString("utf8"), cut.text)
+  assert.deepEqual(over.recentOutput[1], newest)
+  assert.equal(over.omittedOlderItems, 1)
+})
+
+test("a huge historical command is omitted whole and item selection has an independent bound", async () => {
+  const input = { command: secret + "x".repeat(2 ** 21) }
+  const result = await project(pages([[current(), message("older", tool("huge", "shell", input)), rejection()]]))
+  assert.deepEqual(result.recentOutput, [{ type: "tool", tool: "shell", input: { omitted: "Input unavailable within the excerpt limit." } }])
+  const many = await project(pages([[current(...Array.from({ length: 129 }, () => text("x"))), rejection()]]))
+  assert.equal(many.recentOutput.length, 128)
+  assert.equal(many.omittedOlderItems, 1)
+})
+
+test("every label, original and latest confirmed rejection survives the whole-context byte cap", async () => {
+  const attempt = (label: string, outcome?: ChainAttempt["outcome"]): ChainAttempt => ({
+    operation: original.operation, reason: `${label} ${"é".repeat(900)}`, steering: `${label} ${"\"\\".repeat(410)}`, outcome,
+  })
+  const issues = [ref, "R-000001", "R-000002", "R-000003", other].map(ref => ({
+    ref, original: attempt("first"), recent: [attempt("retry", "rejected"), attempt("failure", "executionFailed"),
+      attempt("investigation", "investigated")], omittedAttempts: 2,
+  }))
+  const hint = text(`[${other}] ${"🌏".repeat(300)}`)
+  const claim = parseSteeringClaim([hint, pending], 1)
+  const offered = snapshot(claim, issues)
+  const result = await project(pages([[current(hint), message("earlier", text("é".repeat(3000))), rejection()]]), offered)
+  assert.ok(serializedBytes(result) <= chainLimits.contextBytes)
+  assert.ok(serializedBytes(result.claim) <= chainLimits.claimBytes)
+  assert.ok(serializedBytes(result.recentOutput) <= chainLimits.excerptBytes)
+  assert.deepEqual(result.issues.map(item => item.ref), issues.map(item => item.ref))
+  assert.ok(serializedBytes(result.issues.at(-1)) > serializedBytes(result.issues[0]), "the cited issue receives spare capacity first")
+  for (const projected of result.issues) {
+    assert.ok(projected.original.reason?.startsWith("first"))
+    assert.ok(projected.original.steering?.startsWith("first"))
+    assert.equal(projected.recent[0]?.outcome, "rejected")
+    assert.ok(projected.recent[0]?.reason?.startsWith("retry"))
+    assert.equal(projected.recent.length + projected.omittedAttempts!, 5)
+    assert.equal(projected.original.truncated, true)
+  }
+  assert.ok(!JSON.stringify(result).includes("step-"))
+  assert.ok(!JSON.stringify(result).includes("call-"))
+})
+
+test("an exact 16 KiB context fits intact and one extra byte compacts detail without losing issues", async () => {
+  const issues = [ref, other, "R-ABCDEF", "R-777777"].map(ref => ({ ref, original: { ...original, reason: "" }, recent: [] }))
+  const expected = { issues, claim: { status: "missing" as const }, recentOutput: [] }
+  const room = chainLimits.contextBytes - serializedBytes(expected)
+  for (const [index, entry] of issues.entries()) {
+    entry.original.reason = "x".repeat(Math.floor(room / issues.length) + (index === 0 ? room % issues.length : 0))
+    assert.ok(serializedBytes(entry.original) <= chainLimits.entryBytes)
+  }
+  const context = () => project(pages([[current(), rejection()]]), snapshot(expected.claim, issues))
+  const exact = await context()
+  assert.equal(serializedBytes(exact), chainLimits.contextBytes)
+  assert.deepEqual(exact, expected)
+  issues.at(-1)!.original.reason += "x"
+  assert.equal(serializedBytes(expected), chainLimits.contextBytes + 1)
+  const smaller = await context()
+  assert.ok(serializedBytes(smaller) <= chainLimits.contextBytes)
+  assert.deepEqual(smaller.issues.map(value => value.ref), issues.map(value => value.ref))
+  assert.ok(smaller.issues.at(-1)!.original.truncated)
+})
+
+test("small history is preserved in order and detached without leaking private state", async () => {
+  const nested = { input: { nested: ["initial"] }, tool: "registered", category: "tool" as const }
+  const attempt = { operation: nested, explanation: "Checked.", outcome: "investigated" as const }
+  const known = { ref, original, recent: [attempt, { ...original, outcome: "rejected" as const },
+    { operation: nested, outcome: "approvedWithoutSuccessProof" as const }], omittedAttempts: 9 }
+  const issued = { ...known, revision: secret, cap: secret, ordinal: secret,
+    original: { ...original, review: secret, operation: { ...original.operation, permission: secret } },
+    recent: known.recent.map(item => ({ ...item, controller: secret })) }
+  const claim = { status: "missing" as const, internal: secret }
+  const offered = { ...snapshot(claim, [issued]), root: secret }
+  const result = await project(pages([[current(), rejection()]]), offered)
+  assert.deepEqual(result, { issues: [known], claim: { status: "missing" }, recentOutput: [] })
+  nested.input.nested[0] = secret
+  assert.ok(!JSON.stringify(result).includes(secret))
+  assert.ok(Object.isFrozen(result) && Object.isFrozen(result.issues[0]!.recent[0]!.operation.input))
+})
+
+test("only a verified nearer boundary can rescue a partial walk, and everything before it is dropped", async () => {
+  const offered = snapshot({ status: "missing" }, [issue(ref), issue(other)])
+  const latest = current(text("visible"))
+  const middle = message("older", text(secret))
+  const first = [latest, rejection(1), middle]
+  for (const reader of [pages([first]), pages([[...first, message("step-0", tool("wrong"))]]), read(async query => {
+    if ("cursor" in (query as object)) throw Error("offline")
+    return { data: first, cursor: { next: "next" } }
+  })]) {
+    const result = await project(reader, offered)
+    assert.deepEqual(result.recentOutput, [text("visible")])
+    assert.match(result.limitations?.join("") ?? "", /nearer verified rejection/)
+    assert.ok(!JSON.stringify(result).includes(secret))
+  }
+  assert.deepEqual(await project(pages([[latest, middle]])), omitted)
+})
+
+test("one walk stops at four 100-message pages, at the output cap or at the oldest boundary", async () => {
+  const data = Array.from({ length: 5 }, (_, page) => Array.from({ length: 100 }, (_, i) => message(`m-${page}-${i}`)))
+  data[0]![0] = current(text("current remark"))
+  data[4]![0] = rejection()
+  const seen: unknown[] = []
+  assert.deepEqual(await project(pages(data, seen)), omitted)
+  assert.equal(seen.length, 4)
+  data[3]![99] = rejection()
+  const reached = await project(pages(data))
+  assert.deepEqual(reached.recentOutput, [text("current remark")])
+  data[0]![0] = current(text("x".repeat(5000)))
+  const stopped: unknown[] = []
+  assert.deepEqual(await project(pages(data, stopped)), omitted)
+  assert.equal(stopped.length, 1)
+  assert.deepEqual(await project(pages([[current(), rejection(), ...data[1]!]])), omitted, "oversized page")
+})
+
+test("inconsistent boundaries or malformed calls omit only the excerpt", async () => {
+  const bad = [
+    [rejection()], [rejection(), current()], [current()], [message("current"), rejection()],
+    [current(), message("step-0")], [message("current", pending, pending), rejection()],
+    [current(), message("step-0", tool("call-0"), tool("call-0"))],
+    [current(), message("step-0", tool("call-0", "write"))],
+    [message("current", tool("pending", "edit", {}, "completed")), rejection()],
+    [message("current", tool("pending", "edit", "fragment", "streaming")), rejection()],
+    [current(), message("step-0", tool("call-0", "shell", {}, "running"))],
+    [current(), message("middle", tool("collision"), tool("collision")), rejection()],
+    [current(), message("middle", tool("id", "", {})), rejection()],
+    [current(), message("middle", tool("id", "read", [])), rejection()],
+    [current(), message("middle", tool("id", "read", {}, "bogus")), rejection()],
+    [current(), message("middle", { type: "tool", id: "id", name: "read" }), rejection()],
+    [current({ type: "text" }), rejection()], [current(), message("middle", null), rejection()],
+    [current(), { ...rejection(), type: "user" }], [current(), rejection(), current()],
+  ]
+  for (const data of bad) assert.deepEqual(await project(pages([data])), omitted)
+  const same = { ...snapshot(), boundaries: [{ assistantID: "current", callID: "sibling" }] }
+  assert.deepEqual(await project(pages([[current(tool("sibling"))]]), same), omitted)
+  const hint = parseSteeringClaim([text(`[${ref}] Bound.`), pending], 1)
+  const conflict = await project(pages([[current(text(`[${ref}] Changed.`)), rejection()]]), snapshot(hint))
+  assert.deepEqual(conflict, { ...omitted, claim: { ...hint, liveRefs: [ref] } })
+})
+
+test("missing or repeated cursors, duplicate messages and transport failures never yield an unverified span", async () => {
+  for (const cursor of [undefined, null, [], "bad", { next: "" }, { previous: 3 }]) {
+    assert.deepEqual(await project(read(async () => ({ data: [current(), rejection()], cursor }))), omitted)
   }
   let calls = 0
-  const repeatedCursor: FollowUpReader = { message: { list: (async () => ({
-    data: ++calls === 1 ? [current] : [middle, rejected], cursor: { next: "same" },
-  })) as unknown as FollowUpReader["message"]["list"] } }
-  assert.equal(await readSteeringFollowUp(repeatedCursor, record, request("x", "a-3", "shell", "session", "x"),
-    new AbortController().signal), undefined)
+  const repeated = read(async () => ({ data: [calls++ ? rejection() : current()], cursor: { next: "again" } }))
+  assert.deepEqual(await project(repeated), omitted)
   assert.equal(calls, 2)
+  assert.deepEqual(await project(pages([[current(), message("middle")], [message("middle"), rejection()]])), omitted)
+  assert.deepEqual(await project(read(async () => { throw Error(secret) })), omitted)
+  assert.deepEqual(await steeringContext(read(async () => assert.fail("unexpected lookup")), snapshot(),
+    { ...request, source: undefined }, new AbortController().signal), omitted)
+})
+
+test("a parent abort propagates while transport ownership outlives the visible cancellation", async () => {
+  const controller = new AbortController(), ownership = new TransportOwnership()
+  bindTransportOwnership(controller.signal, ownership)
+  let start!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { start = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  const reader = read(async (_query, { signal }) => {
+    assert.ok(signal instanceof AbortSignal)
+    start()
+    await held
+    return { data: [current(), rejection()], cursor: {} }
+  })
+  const result = project(reader, snapshot(), controller.signal)
+  await started
+  controller.abort(Error("cancelled by controller"))
+  await assert.rejects(result, /cancelled by controller/)
+  let settled = false
+  const drained = ownership.settled().then(() => { settled = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false)
+  release()
+  await drained
+  await assert.rejects(project(reader, snapshot(), controller.signal), /cancelled by controller/)
 })
