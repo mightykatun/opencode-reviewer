@@ -143,6 +143,42 @@ test("the ledger refuses an unsafe state directory", async t => {
   assert.throws(() => DecisionLedger.open(dir, construct), DecisionLedgerUnavailable)
 })
 
+// Independent definition from the original 2.9.0 ledger.
+const original = `CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
+      CHECK(state IN ('observed','cancelled','reserved','sent','resolved')), at INTEGER NOT NULL)`
+for (const [name, sql] of Object.entries({
+  original,
+  extra: original.replace("'resolved'", "'resolved','new'"),
+  unkeyed: original.replace("PRIMARY KEY", ""),
+  unchecked: original.replace(/CHECK.*\)\)/, ""),
+  commented: original.replace(/CHECK.*\)\)/, "/* $& */"),
+  nullable: original.replace("owner TEXT NOT NULL", "owner TEXT"),
+  generated: original.replace("at INTEGER NOT NULL", "at INTEGER NOT NULL, derived AS (at)"),
+})) test(`ledger admission checks the complete schema: ${name}`, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ledger-schema-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  mkdirSync(path.join(dir, "opencode-reviewer"), { mode: 0o700 })
+  const file = path.join(dir, "opencode-reviewer", "decisions-v1.sqlite")
+  const old = construct(file)
+  old.exec(sql)
+  old.exec("INSERT INTO decisions VALUES ('prior','owner','fp','cancelled',1)")
+  const schema = old.prepare("SELECT name,sql FROM sqlite_schema ORDER BY name").all()
+  old.close()
+  chmodSync(file, 0o600)
+  if (name === "original") {
+    const current = DecisionLedger.open(dir, construct)
+    try { assert.equal(current.read("prior")?.state, "cancelled") } finally { current.close() }
+    return
+  }
+  assert.throws(() => DecisionLedger.open(dir, construct).close(), DecisionLedgerUnavailable)
+  const check = new DatabaseSync(file, { readOnly: true })
+  try {
+    assert.deepEqual(check.prepare("SELECT name,sql FROM sqlite_schema ORDER BY name").all(), schema)
+    assert.equal(check.prepare("SELECT state FROM decisions WHERE key='prior'").get()?.state, "cancelled")
+    assert.equal(check.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete")
+  } finally { check.close() }
+})
+
 test("a ledger file from another schema is unavailable and never reset", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "reviewer-ledger-dev-"))
   chmodSync(dir, 0o700)

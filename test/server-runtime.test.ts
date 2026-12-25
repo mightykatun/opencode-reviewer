@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { chmodSync } from "node:fs"
+import { chmodSync, mkdirSync } from "node:fs"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -428,6 +428,22 @@ test("resolutions missed while offline retain foreign ledger rows and fail close
   assert.deepEqual(next.replies, [])
   await next.life.stop()
   await next.life.settled()
+})
+
+test("an extra ledger state leaves configured automation advisory", async t => {
+  const fixture = await runtimeFixture(t, { policy: { server: serverPolicy }, ledger: dir => {
+    mkdirSync(path.join(dir, "opencode-reviewer"), { mode: 0o700 })
+    const file = path.join(dir, "opencode-reviewer", "decisions-v1.sqlite")
+    const db = new DatabaseSync(file)
+    db.exec(`CREATE TABLE decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
+      CHECK(state IN ('observed','cancelled','reserved','sent','resolved','future')), at INTEGER NOT NULL)`)
+    db.close()
+    chmodSync(file, 0o600)
+    return undefined
+  } })
+  assert.deepEqual(fixture.runtime.snapshot().automation,
+    { autoApprove: false, autoRejectSteering: false, fastMode: false, unavailable: "ledger" })
+  assert.deepEqual(fixture.replies, [])
 })
 
 for (const failure of ["capacity", "write"]) {

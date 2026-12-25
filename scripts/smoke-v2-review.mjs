@@ -372,7 +372,8 @@ const skillCase = registeredTool || ["normal-skill", "fast-skill"].includes(scen
 const directoryEditCase = scenario === "normal-directory-edit"
 const nativeEnterCase = scenario.startsWith("normal-native-enter"), nativeEnterClick = scenario === "normal-native-enter-click"
 const nativePinCase = scenario === "normal-native-pin"
-const ledgerSchemaCase = scenario === "normal-ledger-schema"
+const extraStateCase = scenario === "normal-ledger-extra-state"
+const ledgerSchemaCase = scenario === "normal-ledger-schema" || extraStateCase
 const notificationCase = scenario === "fast-notifications", savedCase = automatic && scenario !== "normal-cancel" && !nativeEnterCase && !nativePinCase && !ledgerSchemaCase
 const projectTransition = scenario === "normal-project-transition"
 const instructionsCase = scenario === "normal-instructions"
@@ -1533,11 +1534,13 @@ createInterface({input:process.stdin}).on('line',line=>{
     socket: runtime.socket, supervisorPID: runtime.supervisorPID })
   const ledgerFile = path.join(path.dirname(historyFile), "decisions-v1.sqlite")
   if (ledgerSchemaCase) {
-    // The exact table a development build left behind: no owner column, no observed state.
+    // Both the older development table and a future state with today's columns must stay manual.
     const { DatabaseSync } = await import("node:sqlite")
     await mkdir(path.dirname(ledgerFile), { recursive: true, mode: 0o700 })
     const old = new DatabaseSync(ledgerFile)
-    old.exec(`CREATE TABLE decisions (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL
+    if (extraStateCase) old.exec(`CREATE TABLE decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
+      CHECK(state IN ('observed','cancelled','reserved','sent','resolved','future')), at INTEGER NOT NULL)`)
+    else old.exec(`CREATE TABLE decisions (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL
       CHECK(state IN ('cancelled','reserved','sent','resolved')), at INTEGER NOT NULL); CREATE INDEX decisions_state_at ON decisions(state,at)`)
     old.close()
     await chmod(ledgerFile, 0o600)
@@ -2017,7 +2020,10 @@ createInterface({input:process.stdin}).on('line',line=>{
       await negativeWindow("an unusable ledger never dispatches", [request], [], null, 1, 3000, () => {})
       const { DatabaseSync } = await import("node:sqlite")
       const check = new DatabaseSync(ledgerFile, { readOnly: true })
-      assert.deepEqual(check.prepare("SELECT name FROM pragma_table_info('decisions') ORDER BY cid").all().map(row => row.name), ["key", "fingerprint", "state", "at"],
+      if (extraStateCase) {
+        assert.match(check.prepare("SELECT sql FROM sqlite_schema WHERE name='decisions'").get().sql, /'future'/)
+        assert.equal(check.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='decisions_state_at'").get().n, 0)
+      } else assert.deepEqual(check.prepare("SELECT name FROM pragma_table_info('decisions') ORDER BY cid").all().map(row => row.name), ["key", "fingerprint", "state", "at"],
         "the development ledger is never reset")
       check.close()
       manualDecision = true; allowWrites = true

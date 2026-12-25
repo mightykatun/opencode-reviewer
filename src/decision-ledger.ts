@@ -70,6 +70,20 @@ function openDatabase(file: string): HistoryDatabase {
 }
 
 const STATES = ["observed", "cancelled", "reserved", "sent", "resolved"] as const
+const table = `decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
+      CHECK(state IN ('observed','cancelled','reserved','sent','resolved')), at INTEGER NOT NULL)`
+
+function checkTable(db: HistoryDatabase) {
+  // SQLite omits IF NOT EXISTS from sqlite_schema. Match the complete shipped
+  // definition, including the state constraint, before any persistent PRAGMAs.
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='decisions'").get()?.sql
+  const columns = db.prepare("PRAGMA table_xinfo(decisions)").all()
+  const names = ["key", "owner", "fingerprint", "state", "at"]
+  if (sql !== `CREATE TABLE ${table}` || columns.length !== names.length
+    || columns.some((column, index) => column.name !== names[index] || column.type !== (index === 4 ? "INTEGER" : "TEXT")
+      || column.notnull !== Number(index !== 0) || column.pk !== Number(index === 0) || column.hidden !== 0))
+    throw new DecisionLedgerUnavailable("Decision ledger schema differs")
+}
 
 /** Bounded private record of decisions that must survive an engine restart.
  * Every write is synchronous and committed before the caller proceeds. The
@@ -83,17 +97,12 @@ export class DecisionLedger {
   private lastBirth = 0
   constructor(private db: HistoryDatabase) {
     // The final reservation runs on the server thread. Never wait for another writer.
-    db.exec("PRAGMA busy_timeout=0; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=256")
-    db.exec(`CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL
-      CHECK(state IN ('observed','cancelled','reserved','sent','resolved')), at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS decisions_state_at ON decisions(state,at)`)
-    // An existing table is kept by CREATE TABLE IF NOT EXISTS. A file from another schema
-    // (for example a development build) would fail every write, so it is unavailable and
-    // never reset. Automatic replies then stay off and viewers are told why.
-    const columns = db.prepare("SELECT name FROM pragma_table_info('decisions') ORDER BY cid").all().map((row: { name: unknown }) => row.name)
-    const definition = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='decisions'").get()?.sql
-    if (JSON.stringify(columns) !== JSON.stringify(["key", "owner", "fingerprint", "state", "at"]) || typeof definition !== "string"
-      || !STATES.every(state => definition.includes(`'${state}'`))) throw new DecisionLedgerUnavailable("Decision ledger schema differs")
+    db.exec("PRAGMA busy_timeout=0")
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get())
+      db.exec(`CREATE TABLE IF NOT EXISTS ${table}`)
+    checkTable(db)
+    db.exec("PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=256")
+    db.exec("CREATE INDEX IF NOT EXISTS decisions_state_at ON decisions(state,at)")
   }
 
   /** Open the ledger in the reviewer state root. Ancestors and sidecars must be private. */
