@@ -110,29 +110,9 @@ test("the built audio constructor consumes the inspected mapping and actual bund
     .map(async kind => [kind, await readFile(`sounds/${kind}.mp3`)])))
   assert.deepEqual(assets.unsafe, assets.attention, "The bundled unsafe default is the attention sound")
   const sounds = verifyBundledSounds(bundle, assets)
-  // Parse only, without evaluating any package code. Follow the emitted binding
-  // to the production constructor default so a detached data banner cannot pass.
-  const { parseSync } = createRequire(path.resolve("package.json"))("@babel/core")
-  const ast = parseSync(bundle, { sourceType: "module", babelrc: false, configFile: false })
-  const nodes = []
-  const walk = node => {
-    if (!node || typeof node !== "object") return
-    if (node.type) nodes.push(node)
-    for (const [key, value] of Object.entries(node)) {
-      if (["loc", "start", "end", "leadingComments", "trailingComments", "innerComments", "tokens"].includes(key)) continue
-      if (Array.isArray(value)) value.forEach(walk)
-      else if (value && typeof value === "object") walk(value)
-    }
-  }
-  walk(ast.program)
-  const bindings = nodes.filter(node => node.type === "VariableDeclarator" && node.init?.type === "ConditionalExpression"
-    && node.init.alternate?.name === "__REVIEWER_BUNDLED_SOUNDS__")
-  assert.equal(bindings.length, 1, "the inspected object must feed one audio default binding")
-  const audio = nodes.find(node => node.type === "VariableDeclarator" && node.id.name === "NotificationAudio")
-  assert.equal(audio?.init.type, "ClassExpression")
-  const constructor = audio.init.body.body.find(node => node.kind === "constructor")
-  assert.ok(constructor.params.some(node => node.type === "AssignmentPattern" && node.left.name === "sounds"
-    && node.right.name === bindings[0].id.name), "audio must consume the inspected mapping by default")
+  const detached = bundle.replace("this.sounds = sounds", "this.sounds = {}")
+  assert.notEqual(detached, bundle)
+  assert.throws(() => verifyBundledSounds(detached, assets))
   const originalFiles = new Map(await Promise.all(packageFiles.map(async file => [file, await readFile(file)])))
   for (const mutate of [s => { delete s.unsafe }, s => { delete s.question },
     s => { s.unsafe = s.approved }, s => { s.question = s.attention },

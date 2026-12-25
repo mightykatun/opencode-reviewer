@@ -2,6 +2,7 @@ import { uiText } from "./ui-text.js"
 import type { HistoryTarget } from "./history-records.js"
 
 export const notificationKinds = ["attention", "unsafe", "question", "approved", "steered", "error", "ended"] as const
+export const MAX_SOUND_BYTES = 4 * 1024 * 1024
 /** Bundled sound per kind. Steering reuses the attention sound, so six files stay embedded. */
 export const bundledSoundKind = (kind: NotificationKind): Exclude<NotificationKind, "steered"> => kind === "steered" ? "attention" : kind
 export type NotificationKind = typeof notificationKinds[number]

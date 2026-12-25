@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto"
 import path from "node:path"
-import { open } from "node:fs/promises"
-import { constants } from "node:fs"
 import timers from "node:timers/promises"
 import type { Plugin } from "@opencode/plugin"
 import type { ModelInfo, OpenCodeClient, ProviderInfo } from "@opencode/client"
@@ -20,7 +18,7 @@ import { SessionInstructionsStore } from "./session-instructions.js"
 import { SessionAncestry } from "./session-ancestry.js"
 import { TransportOwnership } from "./transport-ownership.js"
 import { localStateRoot, historyStateRoot } from "./local-state.js"
-import { readPrivateRecord } from "./private-record.js"
+import { soundFiles } from "./sound-file.js"
 import { createCompanionServer, type CompanionServer } from "./companion-reads.js"
 import { directCompanionAccess } from "./companion-access.js"
 import { HostingBinder, type HostingDependencies, type HostingState } from "./hosting.js"
@@ -42,7 +40,7 @@ import type { FileIO } from "./file-access.js"
 import type { PluginLifecycle } from "./plugin-lifecycle.js"
 import type { AncestryRead } from "./session-ancestry.js"
 import { uiText } from "./ui-text.js"
-import { notificationKinds } from "./notification-types.js"
+import type { NotificationKind } from "./notification-types.js"
 
 /** Outcome and usage recording. Wired to the history coordinator by the caller.
  * Accounting never changes review, approval or recovery. */
@@ -102,8 +100,6 @@ type EngineEvent =
   | { type: "session.deleted"; sessionID: string }
   | { type: "permission.replied"; sessionID: string; requestID: string; reply: "once" | "always" | "reject"; resetCap?: boolean }
 
-const soundKinds = notificationKinds
-const MAX_SOUND_BYTES = 4 * 1024 * 1024
 /** Concurrent custom sound reads served to viewers. */
 const MAX_SOUND_READS = 2
 /** Native events buffered while a policy edit replaces the engine. */
@@ -983,32 +979,13 @@ export async function setupServerRuntime(ctx: Plugin.Context, lifecycle: PluginL
       return { result: "accepted" as const }
     },
     sound: async (input, call) => {
-      const { kind, format } = input as { kind: typeof soundKinds[number]; format?: "wav" | "mp3" }
+      const { kind, format } = input as { kind: NotificationKind; format?: "wav" | "mp3" }
       const directory = watcher.current?.tui?.notificationSoundDirectory
-      if (!directory || !soundKinds.includes(kind)) return null
-      if (format !== undefined && format !== "wav" && format !== "mp3") return null
+      if (!directory) return null
       if (soundReads >= MAX_SOUND_READS) return call.error("unavailable", "Sound reads busy", {})
       soundReads++
-      try {
-        // The requested format, else WAV first, then MP3, like the documented order. Nonblocking
-        // open so a special file cannot stall, a regular-file check on the descriptor, a bounded read.
-        for (const candidate of format ? [format] : (["wav", "mp3"] as const)) {
-          try {
-            const handle = await open(path.join(directory, `${kind}.${candidate}`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-            try {
-              const stat = await handle.stat()
-              if (!stat.isFile() || stat.size === 0 || stat.size > MAX_SOUND_BYTES) continue
-              const buffer = await readPrivateRecord(handle, stat.size, call.signal)
-              if (buffer.length !== stat.size) continue
-              return { format: candidate, data: buffer.toString("base64") }
-            } finally { await handle.close() }
-          } catch (error) {
-            if (call.signal.aborted) throw error
-            /* Missing or unreadable custom sound of this format: try the next, then the bundled default. */
-          }
-        }
-        return null
-      } finally { soundReads-- }
+      try { return await soundFiles(directory)(kind, call.signal, format) }
+      finally { soundReads-- }
     },
   })
   emit = revision => { void registration.events.emit("changed", { revision }).catch(() => {}) }

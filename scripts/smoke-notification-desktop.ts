@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { setTimeout as sleep } from "node:timers/promises"
 import { NotificationAudio, type NotificationMixer, type NotificationMixerFactory } from "../src/notification-audio.js"
 import { LinuxNotifications } from "../src/notification-linux.js"
+import { soundFiles } from "../src/sound-file.js"
+import { fileURLToPath } from "node:url"
 import { OwnedNotificationProcesses, type NotificationProcesses } from "../src/notification-process.js"
 import { gnomeTerminalIdentity } from "../src/notification-terminal.js"
 import { runtimeArguments } from "./runtime-inventory.mjs"
@@ -10,6 +12,7 @@ import { desktopPlaybackCase } from "./smoke-desktop-playback.mjs"
 runtimeArguments("smoke-notification-desktop.ts")
 
 const owned = new OwnedNotificationProcesses()
+const sounds = soundFiles(fileURLToPath(new URL("../sounds/", import.meta.url)))
 let playback: ReturnType<typeof desktopPlaybackCase> | undefined
 const completed: unknown[] = []
 let deliveredAt: number | undefined
@@ -66,10 +69,9 @@ const processes: NotificationProcesses = {
   }, dispose: () => owned.dispose(),
 }
 if (process.argv.includes("--all")) {
-  const backend = new LinuxNotifications({ notify: true, notifySound: true,
-    notificationSoundDirectory: new URL("../sounds/", import.meta.url).pathname }, () => {
+  const backend = new LinuxNotifications(() => {
     console.log("Notification click activated the originating terminal.")
-  }, processes, undefined, undefined, undefined, mixer)
+  }, processes, undefined, undefined, sounds, mixer)
   const cases = [
     { kind: "attention", title: "Session needs attention" },
     { kind: "unsafe", title: "Unsafe permission needs human approval" },
@@ -101,7 +103,7 @@ if (process.argv.includes("--all")) {
     console.log("PASS: all six banners were delivered and each normalized native stream ended without errors.")
   } finally { if (playback) console.log(JSON.stringify(playback.report())); await backend.dispose() }
 } else if (process.argv.includes("--sounds")) {
-  const audio = new NotificationAudio(mixer, new URL("../sounds/", import.meta.url).pathname)
+  const audio = new NotificationAudio(mixer, sounds)
   try {
     for (const kind of ["attention", "unsafe", "question", "approved", "error", "ended"] as const) {
       console.log(`PLAY ${kind}`)
@@ -119,7 +121,7 @@ if (process.argv.includes("--all")) {
 } else if (process.argv.includes("--click")) {
   assert.ok(gnomeTerminalIdentity(), "run directly inside GNOME Terminal, outside tmux/SSH")
   let clicked = false
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, () => {
+  const backend = new LinuxNotifications(() => {
     clicked = true
     console.log("PASS: actual notification click received; originating GNOME screen activation completed. Confirm visual window/tab focus separately.")
   }, processes)

@@ -1,4 +1,3 @@
-import type { NotificationConfig } from "./notification-config.js"
 import { NotificationAudio, type ViewerSound, type NotificationMixerFactory } from "./notification-audio.js"
 import { OwnedNotificationProcesses, NotificationProcessPool, type NotificationProcesses } from "./notification-process.js"
 import { activateGnomeTerminal, gnomeTerminalIdentity, type TerminalIdentity } from "./notification-terminal.js"
@@ -21,12 +20,12 @@ export class LinuxNotifications implements NotificationBackend {
   private start(...args: Parameters<NotificationProcesses["start"]>): NotificationProcess | undefined {
     try { return this.processes.start(...args) } catch { return undefined }
   }
-  constructor(config: Pick<NotificationConfig, "notificationSoundDirectory" | "notify" | "notifySound">, private click: NotificationClick,
+  constructor(private click: NotificationClick,
     private processes: NotificationProcesses = new OwnedNotificationProcesses(),
     private identity: TerminalIdentity | null = gnomeTerminalIdentity() ?? null,
     private platform: string = process.platform, viewerSound?: ViewerSound, mixer?: NotificationMixerFactory) {
     if (!(processes instanceof NotificationProcessPool)) this.processes = new NotificationProcessPool(processes)
-    this.audio = new NotificationAudio(mixer, viewerSound ?? config.notificationSoundDirectory)
+    this.audio = new NotificationAudio(mixer, viewerSound)
   }
   async show(message: NotificationMessage, parent: AbortSignal) {
     if (this.stopped || parent.aborted || this.platform !== "linux") return

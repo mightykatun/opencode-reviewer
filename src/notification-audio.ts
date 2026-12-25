@@ -1,11 +1,8 @@
-import { constants } from "node:fs"
-import { open } from "node:fs/promises"
 import { setTimeout as wait } from "node:timers/promises"
-import path from "node:path"
 import type { Audio, AudioStream, AudioStreamBody, AudioStreamBodyOptions } from "@opentui/core"
-import { bundledSoundKind, type NotificationKind } from "./notification-types.js"
+import { bundledSoundKind, MAX_SOUND_BYTES, type NotificationKind } from "./notification-types.js"
 import { withDeadline } from "./deadline.js"
-import { MAX_SOUND_BYTES, normalizedSound, type NotificationPCM } from "./notification-codec.js"
+import { normalizedSound, type NotificationPCM } from "./notification-codec.js"
 import { actionable, NotificationQueue, notificationWait } from "./notification-queue.js"
 
 export interface BundledSound { format: "mp3" | "wav"; data: string }
@@ -68,32 +65,12 @@ export class NotificationAudio {
   private lastApproval = -Infinity
   private approvalStarting?: symbol
   private wake?: ReturnType<typeof setTimeout>
-  constructor(private createMixer: NotificationMixerFactory = nativeMixer, private custom?: string | ViewerSound,
-    private sounds: Partial<Record<NotificationKind, BundledSound>> = bundled,
-    private io = { open }) {}
-  private async capture(file: string, signal: AbortSignal) {
-    const handle = await this.io.open(file, constants.O_RDONLY | constants.O_NONBLOCK)
-    try {
-      signal.throwIfAborted()
-      const stat = await handle.stat()
-      if (!stat.isFile() || !stat.size || stat.size > MAX_SOUND_BYTES) throw new Error("Invalid notification sound file")
-      const bytes = Buffer.alloc(stat.size + 1)
-      let size = 0
-      while (size < bytes.length) {
-        signal.throwIfAborted()
-        const read = await handle.read(bytes, size, Math.min(65536, bytes.length - size), size)
-        signal.throwIfAborted()
-        if (!read.bytesRead) break
-        size += read.bytesRead
-      }
-      if (size > stat.size) throw new Error("Notification sound changed during capture")
-      return bytes.subarray(0, size)
-    } finally { await handle.close() }
-  }
+  constructor(private createMixer: NotificationMixerFactory = nativeMixer, private custom?: ViewerSound,
+    private sounds: Partial<Record<NotificationKind, BundledSound>> = bundled) {}
   private async prepare(kind: NotificationKind, signal: AbortSignal) {
     let pcm: NotificationPCM | undefined
-    // WAV first, then MP3, like the local directory. A sound that fails to decode never hides the next format.
-    if (typeof this.custom === "function") for (const format of ["wav", "mp3"] as const) {
+    // A WAV that fails to decode never hides a usable MP3.
+    if (this.custom) for (const format of ["wav", "mp3"] as const) {
       signal.throwIfAborted()
       try {
         const sound = await this.custom(kind, signal, format)
@@ -102,14 +79,6 @@ export class NotificationAudio {
         pcm = await normalizedSound(Buffer.from(sound.data, "base64"), format, signal)
         break
       } catch { signal.throwIfAborted() }
-    }
-    if (typeof this.custom === "string") for (const format of ["wav", "mp3"] as const) {
-      signal.throwIfAborted()
-      try {
-        pcm = await normalizedSound(await this.capture(path.join(this.custom, `${kind}.${format}`), signal), format, signal)
-        break
-      }
-      catch { signal.throwIfAborted() }
     }
     if (!pcm) {
       const sound = this.sounds[bundledSoundKind(kind)]

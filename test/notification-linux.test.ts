@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { setImmediate as settle } from "node:timers/promises"
 import { EventEmitter } from "node:events"
 import { LinuxNotifications } from "../src/notification-linux.js"
+import { soundFiles } from "../src/sound-file.js"
 import { NotificationAudio, type NotificationMixer } from "../src/notification-audio.js"
 import { gnomeTerminalIdentity, activateGnomeTerminal } from "../src/notification-terminal.js"
 import { OwnedNotificationProcesses, type NotificationProcesses, type ProcessResult } from "../src/notification-process.js"
@@ -68,8 +69,7 @@ for (const failure of ["create", "start"] as const) test(`native ${failure} fail
     native.mixer.start = () => { native.mixer.emit("error", new Error("No audio device")); return false }
     return native.factory()
   }
-  const backend = new LinuxNotifications({ notify: true, notifySound: true, notificationSoundDirectory: directory },
-    () => {}, processes.processes, null, undefined, undefined, factory)
+  const backend = new LinuxNotifications(() => {}, processes.processes, null, undefined, soundFiles(directory), factory)
   t.after(() => backend.dispose())
   for (let i = 0; i < 2; i++) {
     await backend.show({ ...message, sound: true }, new AbortController().signal)
@@ -281,7 +281,7 @@ test("a late stream handle after cancellation is disposed without a dispatch or 
 
 test("Linux banners are transient, normal, silent by default desktop sound, separate IDs, escaped bodies and bounded click targets", async () => {
   const f = fakeProcesses(), clicks: string[] = []
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, id => clicks.push(id), f.processes, identity)
+  const backend = new LinuxNotifications(id => clicks.push(id), f.processes, identity)
   const abort = new AbortController()
   const handle = await backend.show(message, abort.signal)
   const call = f.calls[0]!
@@ -308,7 +308,7 @@ test("Linux banners are transient, normal, silent by default desktop sound, sepa
 
 test("notify-send backslash decoding cannot turn literal session titles into markup or controls", async () => {
   const f = fakeProcesses()
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, () => {}, f.processes, null)
+  const backend = new LinuxNotifications(() => {}, f.processes, null)
   await backend.show({ ...message, body: "literal \\074b\\076 \\033 title" }, new AbortController().signal)
   assert.equal(f.calls[0]?.args.at(-2), "Opencode (literal \\\\074b\\\\076 \\\\033 title)")
   assert.equal(f.calls[0]?.args.at(-1), "Session needs attention")
@@ -317,8 +317,7 @@ test("notify-send backslash decoding cannot turn literal session titles into mar
 
 test("approval actions keep per-banner history identity through out-of-order desktop activation", async () => {
   const f = fakeProcesses(), clicks: { sessionID: string; history?: HistoryTarget }[] = []
-  const backend = new LinuxNotifications({ notify: true, notifySound: false },
-    (sessionID, history) => clicks.push({ sessionID, history }), f.processes, identity)
+  const backend = new LinuxNotifications((sessionID, history) => clicks.push({ sessionID, history }), f.processes, identity)
   const first = { ...message, kind: "approved" as const, history: { session: "child", permission: "first" } }
   await backend.show(first, new AbortController().signal)
   await backend.show({ ...first, history: { session: "child", permission: "second" } }, new AbortController().signal)
@@ -336,7 +335,7 @@ test("approval actions keep per-banner history identity through out-of-order des
 
 test("late notification IDs are withdrawn after resolution; late clicks cannot navigate", async () => {
   const f = fakeProcesses(), clicks: string[] = []
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, id => clicks.push(id), f.processes, identity)
+  const backend = new LinuxNotifications(id => clicks.push(id), f.processes, identity)
   const abort = new AbortController()
   await backend.show(message, abort.signal); abort.abort()
   f.calls[0]!.line!("43"); f.calls[0]!.line!("default"); await settle()
@@ -347,11 +346,11 @@ test("late notification IDs are withdrawn after resolution; late clicks cannot n
 
 test("unsupported terminals still notify without actions; non-Linux never starts desktop processes", async () => {
   const f = fakeProcesses()
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, () => {}, f.processes, null)
+  const backend = new LinuxNotifications(() => {}, f.processes, null)
   await backend.show(message, new AbortController().signal)
   assert.ok(!f.calls[0]!.args.some(arg => arg.startsWith("--action")))
   await backend.dispose()
-  const other = new LinuxNotifications({ notify: true, notifySound: false }, () => {}, f.processes, identity, "darwin")
+  const other = new LinuxNotifications(() => {}, f.processes, identity, "darwin")
   const before = f.calls.length
   assert.equal(await other.show(message, new AbortController().signal), undefined)
   assert.equal(f.calls.length, before); await other.dispose()
@@ -377,7 +376,7 @@ test("custom WAV and per-file bundled fallback feed owned Float32 PCM without ch
   await writeFile(path.join(directory, "attention.wav"), wav)
   await writeFile(path.join(directory, "error.wav"), "not audio")
   const f = fakeMixer()
-  const audio = new NotificationAudio(f.factory, directory, { error: { format: "wav", data: wav.toString("base64") } })
+  const audio = new NotificationAudio(f.factory, soundFiles(directory), { error: { format: "wav", data: wav.toString("base64") } })
   const signal = new AbortController().signal
   await audio.play("attention", signal)
   assert.deepEqual(await readFile(path.join(directory, "attention.wav")), wav)
@@ -431,10 +430,10 @@ test("a viewer sound that fails to decode never hides the next format", async t 
 
 test("invalid sounds stay isolated and mute never creates a native engine", async () => {
   const f = fakeProcesses(), native = fakeMixer()
-  const audio = new NotificationAudio(native.factory, "/nonexistent", { attention: { format: "wav", data: "bad" } })
+  const audio = new NotificationAudio(native.factory, soundFiles("/nonexistent"), { attention: { format: "wav", data: "bad" } })
   await audio.play("attention", new AbortController().signal)
   assert.equal(f.calls.length, 0); await audio.dispose()
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, () => {}, f.processes, identity, undefined, undefined, native.factory)
+  const backend = new LinuxNotifications(() => {}, f.processes, identity, undefined, undefined, native.factory)
   await backend.show(message, new AbortController().signal); f.calls[0]!.line!("99"); await settle()
   assert.equal(native.counts().created, 0); await backend.dispose()
 })
@@ -444,8 +443,7 @@ test("audio is normalized before the banner is dispatched; delivery starts cache
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(path.join(directory, "attention.wav"), fixtureWav(1000, 160000))
   const f = fakeProcesses(), native = fakeMixer()
-  const backend = new LinuxNotifications({ notify: true, notifySound: true, notificationSoundDirectory: directory },
-    () => {}, f.processes, null, undefined, undefined, native.factory)
+  const backend = new LinuxNotifications(() => {}, f.processes, null, undefined, soundFiles(directory), native.factory)
   t.after(() => backend.dispose())
   await backend.show({ ...message, sound: true }, new AbortController().signal)
   assert.deepEqual(f.calls.map(c => c.command), ["notify-send"], "preparation must not play early")
@@ -463,8 +461,7 @@ test("resolution during audio preparation cannot emit a stale banner or sound", 
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(path.join(directory, "attention.wav"), fixtureWav(1000, 160000))
   const f = fakeProcesses(), abort = new AbortController()
-  const backend = new LinuxNotifications({ notify: true, notifySound: true, notificationSoundDirectory: directory },
-    () => {}, f.processes, null)
+  const backend = new LinuxNotifications(() => {}, f.processes, null, undefined, soundFiles(directory))
   const pending = backend.show({ ...message, sound: true }, abort.signal)
   abort.abort()
   assert.equal(await pending, undefined)
@@ -507,8 +504,7 @@ test("sound-only uses normalized audio without notify-send, icons, activation or
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(path.join(directory, "question.wav"), fixtureWav())
   const f = fakeProcesses(), native = fakeMixer(), clicks: string[] = []
-  const backend = new LinuxNotifications({ notify: true, notifySound: true, notificationSoundDirectory: directory },
-    id => clicks.push(id), f.processes, identity, undefined, undefined, native.factory)
+  const backend = new LinuxNotifications(id => clicks.push(id), f.processes, identity, undefined, soundFiles(directory), native.factory)
   t.after(() => backend.dispose())
   const handle = await backend.show({ ...message, kind: "question", banner: false, sound: true }, new AbortController().signal)
   await handle?.closed
@@ -524,8 +520,7 @@ test("sound-only preparation and active playback remain owned by resolution and 
   t.after(() => rm(directory, { recursive: true, force: true }))
   await writeFile(path.join(directory, "unsafe.wav"), fixtureWav(1000, 160000))
   const native = fakeMixer(false), processes = fakeProcesses()
-  const backend = new LinuxNotifications({ notify: true, notifySound: true, notificationSoundDirectory: directory },
-    () => {}, processes.processes, null, undefined, undefined, native.factory)
+  const backend = new LinuxNotifications(() => {}, processes.processes, null, undefined, soundFiles(directory), native.factory)
   t.after(() => backend.dispose())
   const cancelled = new AbortController()
   const first = await backend.show({ ...message, kind: "unsafe", banner: false, sound: true }, cancelled.signal)
@@ -560,7 +555,7 @@ test("W4: actionable sound waits behind two held streams without being lost", as
 
 test("W4: action receipt, not delayed notify-send EOF, owns latest navigation", async () => {
   const f = fakeProcesses(), clicks: string[] = []
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, id => clicks.push(id), f.processes, identity)
+  const backend = new LinuxNotifications(id => clicks.push(id), f.processes, identity)
   await backend.show({ ...message, sessionID: "old" }, new AbortController().signal)
   await backend.show({ ...message, sessionID: "new" }, new AbortController().signal)
   const banners = f.calls.filter(c => c.command === "notify-send")
@@ -581,7 +576,7 @@ for (const outcome of ["play", "resolution", "preemption", "deletion", "disposal
   const native = fakeMixer(false), processes = fakeProcesses()
   const config = parseNotificationConfig({ notificationSoundDirectory: directory, staleReminderSeconds: 0,
     notifications: { approved: { banner: false, sound: true }, ended: { banner: false }, question: { banner: false } } })
-  const backend = new LinuxNotifications(config, () => {}, processes.processes, null, undefined, undefined, native.factory)
+  const backend = new LinuxNotifications(() => {}, processes.processes, null, undefined, soundFiles(directory), native.factory)
   const policy = new NotificationPolicy(config, true, backend)
   t.after(() => policy.dispose())
   const target = { root: "root", sessionID: "root", title: "Fixture" }
@@ -617,7 +612,7 @@ test("a newer action aborts an old held activation before any old navigation", a
     }
     return start(command, args, ms, signal, line)
   }
-  const backend = new LinuxNotifications({ notify: true, notifySound: false }, id => clicks.push(id), f.processes, identity)
+  const backend = new LinuxNotifications(id => clicks.push(id), f.processes, identity)
   for (const sessionID of ["old", "new"]) await backend.show({ ...message, sessionID }, new AbortController().signal)
   const banners = f.calls.filter(c => c.command === "notify-send")
   banners[0]!.line!("41"); banners[0]!.line!("default"); banners[0]!.finish({ code: 0, stdout: "" }); await settle()

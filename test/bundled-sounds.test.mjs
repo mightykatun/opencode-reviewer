@@ -9,7 +9,32 @@ const layout = packageLayout("2.9.0")
 const kinds = ["attention", "unsafe", "question", "approved", "error", "ended"]
 const assets = Object.fromEntries(kinds.map(kind => [kind, Buffer.from(`independent ${kind} bytes`)]))
 const mapping = () => Object.fromEntries(kinds.map(kind => [kind, { format: "mp3", data: assets[kind].toString("base64") }]))
-const emit = value => `const __REVIEWER_BUNDLED_SOUNDS__ = ${JSON.stringify(value)};\nthrow new Error("never evaluate package code");\n`
+const emit = value => `const __REVIEWER_BUNDLED_SOUNDS__ = ${JSON.stringify(value)};
+throw new Error("never evaluate package code")
+var bundled = typeof __REVIEWER_BUNDLED_SOUNDS__ === "undefined" ? {} : __REVIEWER_BUNDLED_SOUNDS__
+var NotificationAudio = class {
+  constructor(createMixer, custom, sounds = bundled) { this.sounds = sounds }
+  async prepare(kind, signal) {
+    const sound = this.sounds[bundledSoundKind(kind)]
+    return await normalizedSound(Buffer.from(sound.data, "base64"), sound.format, signal)
+  }
+}
+new NotificationAudio(mixer, viewerSound)
+`
+
+test("a valid sound banner must supply the audio constructor and fallback decoder", () => {
+  const bundle = emit(mapping())
+  for (const invalid of [
+    soundBanner(mapping()),
+    bundle.replace("sounds = bundled", "sounds = {}"),
+    bundle.replace("custom, sounds", "bundled, sounds"),
+    bundle.replace("this.sounds = sounds", "this.sounds = {}"),
+    bundle.replace("this.sounds[", "other["),
+    bundle.replace("sound.data", "decoy.data"),
+    bundle.replace("mixer, viewerSound)", "mixer, viewerSound, {})"),
+    bundle + "bundled = {}",
+  ]) assert.throws(() => verifyBundledSounds(invalid, assets))
+})
 
 test("sound mapping verification reads six exact associations as data in bundle and archive", () => {
   const bundle = emit(mapping())

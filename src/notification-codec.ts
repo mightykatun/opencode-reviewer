@@ -1,7 +1,7 @@
 import { MPEGDecoder } from "mpg123-decoder"
 import { setImmediate as yieldTurn } from "node:timers/promises"
+import { MAX_SOUND_BYTES } from "./notification-types.js"
 
-export const MAX_SOUND_BYTES = 4 * 1024 * 1024
 const MAX_SOUND_SECONDS = 10
 const MAX_RATE = 96000
 const MAX_SAMPLES = MAX_RATE * MAX_SOUND_SECONDS * 2
