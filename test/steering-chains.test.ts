@@ -644,6 +644,23 @@ test("an old terminal sink and review cannot affect a new generation of the same
   assert.deepEqual(f.refs(), [])
 })
 
+test("after a gap a different grant cannot replace a missing decision on the same outer call", () => {
+  for (const prior of ["unresolved", "dispatched", "changed-input", "unverified-terminal"]) {
+    const f = fixture(), ref = f.open()
+    const first = f.begin({ tool: "execute", operation: { category: "tool", tool: "execute", outerOnly: true, input: { code: "return 1" } } })
+    f.chains.accepted(first.handle, true, none, 0)
+    if (prior === "dispatched") f.chains.approval(first.handle, "tx", 0)
+    f.chains.invalidate()
+    if (prior === "unverified-terminal") assert.equal(f.chains.terminal(first.input, false), undefined)
+    const next = f.begin({ ...first.input, review: "new",
+      permissionID: prior === "unresolved" || prior === "unverified-terminal" ? "different" : first.input.permissionID,
+      digest: prior === "changed-input" ? "changed" : first.input.digest })
+    f.grant(next, resolve(ref))
+    f.terminal(next).finish(true)
+    assert.deepEqual(f.refs(), [ref], prior)
+  }
+})
+
 test("root moves retain child issues and invalidate joins, deletion releases the family, and disposal is final", () => {
   const f = fixture()
   const independent = { sessionID: "other", root: "other" }

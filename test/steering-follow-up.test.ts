@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { HostReviewEvidence } from "../src/host-evidence.js"
 import type { MessageReader } from "../src/host-message-pages.js"
 import type { HostRequest } from "../src/host-types.js"
-import { chainLimits, type ChainAttempt, type ChainSnapshot, type OfferedIssue } from "../src/steering-chains.js"
+import { chainLimits, SteeringChains, type ChainAttempt, type ChainSnapshot, type OfferedIssue } from "../src/steering-chains.js"
 import { parseSteeringClaim, serializedBytes, type SteeringClaim } from "../src/steering-claim.js"
 import { operationSummary, steeringContext } from "../src/steering-follow-up.js"
 import { bindTransportOwnership, TransportOwnership } from "../src/transport-ownership.js"
@@ -40,6 +40,35 @@ const project = (reader: MessageReader, offered = snapshot(), signal = new Abort
   steeringContext(reader, offered, request, signal)
 const omitted = { issues: [issue(ref)], claim: { status: "missing" }, recentOutput: [],
   limitations: ["Earlier assistant output was unavailable."] }
+
+test("clipped explanations stay marked on original, retry and investigation records in later verdicts", async () => {
+  const chains = new SteeringChains(() => "7BF014")
+  const claim = parseSteeringClaim([text(`[${ref}] ${"x".repeat(900)}`), pending], 1)
+  assert.equal(claim.explanationOmitted, true)
+  const input = (id: string) => ({ sessionID: "child", root: "parent", assistantID: id, callID: id,
+    permissionID: id, review: id, prompt: "prompt", tool: "shell", digest: id, operation: original.operation, claim })
+  for (const id of ["first", "retry"]) {
+    const { handle } = chains.begin(input(id))!
+    const ticket = chains.prepare(handle, id === "first" ? undefined : { kind: "retry", ref }, 1, id, 0,
+      { reason: "Scope.", steering: "Narrow it." })!
+    ticket.dispatch()
+    ticket.settle(true)
+  }
+  const check = chains.begin(input("check"))!
+  chains.accepted(check.handle, true, { kind: "investigate", ref }, 0)
+  chains.replied("child", "check", "once")
+  chains.terminal(input("check"))!.finish(true, { status: "completed", exit: 0 })
+  const later = chains.begin(input("later"))!
+  const context = await project(pages([[]]), later.snapshot)
+  const issue = context.issues[0]!
+  assert.equal(issue.recent.length, 2)
+  for (const attempt of [issue.original, ...issue.recent]) {
+    assert.equal(attempt.explanation, claim.explanation)
+    assert.equal(attempt.explanationOmitted, true)
+    assert.ok(serializedBytes(attempt) <= chainLimits.entryBytes)
+  }
+  assert.ok(serializedBytes(context) <= chainLimits.contextBytes)
+})
 
 function evidence(kind: HostReviewEvidence["kind"], tool: string, input: unknown, extra: object = {}): HostReviewEvidence {
   return { kind, tool, operation: { input, inputStatus: secret }, permission: { resources: ["/outside"], metadata: { secret } },

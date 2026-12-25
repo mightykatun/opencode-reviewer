@@ -227,10 +227,10 @@ async function readExcerpt(reader: MessageReader, snapshot: ChainSnapshot, reque
 }
 
 /** Only these attempt fields may leave the server. */
-function attempt({ operation, reason, steering, explanation, outcome, truncated }: ChainAttempt): ChainAttempt {
+function attempt({ operation, reason, steering, explanation, explanationOmitted, outcome, truncated }: ChainAttempt): ChainAttempt {
   const { category, tool, input, outerOnly } = operation
   return compactAttempt({ operation: { category, tool, input, ...(outerOnly && { outerOnly }) },
-    reason, steering, explanation, outcome, truncated }, chainLimits.entryBytes)
+    reason, steering, explanation, explanationOmitted, outcome, truncated }, chainLimits.entryBytes)
 }
 
 /** Keep the original and most recent rejection before filling in other attempts. */

@@ -20,6 +20,7 @@ export interface ChainAttempt {
   reason?: string
   steering?: string
   explanation?: string
+  explanationOmitted?: boolean
   truncated?: boolean
   outcome?: "rejected" | "executionFailed" | "investigated" | "approvedWithoutSuccessProof"
 }
@@ -104,6 +105,12 @@ interface Call extends CallIdentity {
   veto?: boolean
   outcome?: "completed" | "executionFailed" | "approvedWithoutSuccessProof"
 }
+interface MissingDecision {
+  sessionID: string
+  root?: string
+  /** A still-pending permission can be reviewed again only with the same binding. */
+  rebind?: { permission: string; tool: string; digest: string }
+}
 export interface SteeringTicket {
   readonly ref: string
   readonly approval: string
@@ -116,6 +123,10 @@ export interface SteeringTicket {
 const callKey = ({ sessionID, assistantID, callID }: CallIdentity) => JSON.stringify([sessionID, assistantID, callID])
 const usable = (value: string | undefined): value is string => !!value && value.length <= 512
 const noClaim = Object.freeze({ status: "unavailable" as const })
+const explanation = (claim?: SteeringClaim) => ({
+  ...(claim?.explanation && { explanation: claim.explanation }),
+  ...(claim?.explanationOmitted && { explanationOmitted: true }),
+})
 function detached<T>(value: T): T {
   return JSON.parse(JSON.stringify(value), (_, item) => item && typeof item === "object" ? Object.freeze(item) : item)
 }
@@ -153,7 +164,7 @@ export class SteeringChains {
   private permissions = new Map<string, Permission>()
   // A handled inner error may still produce outer success. Keep negative
   // ownership even when the very first permission could not enter the join.
-  private incomplete = new Map<string, string>()
+  private incomplete = new Map<string, MissingDecision>()
   private lostOwnership = false
   private reviews = new Map<ChainHandle, Review>()
   private ordinal = 0
@@ -169,11 +180,12 @@ export class SteeringChains {
   /** Register even disabled or unreadable permissions when their call is known.
    * A missing verdict for any such permission prevents completion of the call. */
   observe(identity: CallIdentity, permissionID: string) { this.permission(identity, permissionID) }
-  private incompleteCall(tuple: string, sessionID: string) {
+  private incompleteCall(tuple: string, sessionID: string, rebind?: MissingDecision["rebind"]) {
     const call = this.calls.get(tuple)
     if (call) call.veto = true
-    if (this.incomplete.size < chainLimits.permissions) this.incomplete.set(tuple, sessionID)
-    else if (!this.incomplete.has(tuple)) this.lostOwnership = true
+    if (this.incomplete.size < chainLimits.permissions || this.incomplete.has(tuple))
+      this.incomplete.set(tuple, { sessionID, root: call?.session?.root ?? this.sessions.get(sessionID)?.root, rebind })
+    else this.lostOwnership = true
   }
   private permission(identity: CallIdentity, permissionID: string) {
     const { sessionID, assistantID, callID } = identity
@@ -192,7 +204,8 @@ export class SteeringChains {
       return
     }
     const call: Call = this.calls.get(tuple) ?? { key: tuple, sessionID, assistantID, callID, permissions: new Set() }
-    if (this.incomplete.has(tuple) || this.lostOwnership) call.veto = true
+    const missing = this.incomplete.get(tuple)
+    if (this.lostOwnership || (missing && missing.rebind?.permission !== key)) call.veto = true
     this.calls.set(tuple, call)
     const permission: Permission = { call, key }
     call.permissions.add(permission)
@@ -214,11 +227,14 @@ export class SteeringChains {
     }
     if (session.root !== root || session.pending || call.outcome !== undefined) return
     if (call.digest && (call.digest !== input.digest || call.tool !== input.tool)) { call.veto = true; return }
+    const missing = this.incomplete.get(call.key)
+    if (missing?.rebind && (missing.root !== root || missing.rebind.tool !== input.tool || missing.rebind.digest !== input.digest)) call.veto = true
     const offered = session.issues.map(({ ref, ordinal, revision }) => ({ ref, ordinal, revision }))
     // Allow for the bounded accepted selection and call claim even after the
     // controller discards the full report. Index keys are independently bounded.
     const bytes = serializedBytes([operation, offered, claim]) + 256
     if (this.bytes + bytes > this.limits.payload) return
+    if (missing && !call.veto) this.incomplete.delete(call.key)
     const handle = Object.freeze({ review })
     const bound: Review = { owner, session, handle, offered, operation: detached(operation), bytes, prompt: usable(prompt) ? prompt : undefined, revision: session.revision }
     this.sessions.set(sessionID, session)
@@ -297,7 +313,7 @@ export class SteeringChains {
     const space = Math.min(chainLimits.entryBytes, this.limits.payload - this.bytes - stepBytes)
     if (space < 384) return
     const record = detached(compactAttempt({ operation, reason: text.reason, steering: text.steering, ...(target && { outcome: "rejected" }),
-      ...(claim?.explanation && { explanation: claim.explanation }) }, space))
+      ...explanation(claim) }, space))
     const bytes = serializedBytes(record)
     if (bytes > space) return
     const prompt = review.prompt!
@@ -384,13 +400,14 @@ export class SteeringChains {
     this.complete(review.owner.call)
   }
   /** Capture a single-use sink before any asynchronous scoped verification. */
-  terminal(identity: CallIdentity) {
+  terminal(identity: CallIdentity, located = true) {
     const key = callKey(identity)
     const call = this.calls.get(key)
-    this.incomplete.delete(key)
+    if (located) this.incomplete.delete(key)
     if (!call || call.outcome !== undefined) return
     return { tool: call.tool, digest: call.digest, finish: (success: boolean, metadata?: unknown) => {
       if (this.calls.get(call.key) !== call || call.outcome !== undefined) return
+      this.incomplete.delete(key)
       call.outcome = !success ? "executionFailed" : call.tool !== "shell" || shellCompleted(metadata) ? "completed"
         : "approvedWithoutSuccessProof"
       call.expires ??= this.now() + chainLimits.lifetime
@@ -438,7 +455,7 @@ export class SteeringChains {
       if (call.outcome === "completed" && targets?.includes(issue.ref)) this.remove(session, issue)
       else {
         const record = compactAttempt({ operation: review.operation, outcome: call.outcome === "completed" ? "investigated" : call.outcome,
-          ...(call.claim?.explanation && { explanation: call.claim.explanation }) }, chainLimits.entryBytes)
+          ...explanation(call.claim) }, chainLimits.entryBytes)
         const bytes = serializedBytes(record)
         if (this.bytes + bytes <= this.limits.payload) { this.bytes += bytes; this.append(issue, Object.freeze(record)) }
         else issue.omitted++
@@ -449,8 +466,15 @@ export class SteeringChains {
     this.drop(call)
   }
   private drop(call: Call) {
-    if (call.outcome === undefined && (call.veto || call.expires !== undefined || call.permissions.size > 1
-      || [...call.permissions].some(item => !item.review || item.decision))) this.incompleteCall(call.key, call.sessionID)
+    if (call.outcome === undefined) {
+      // A gap can hide the decision on a single reviewed prerequisite. Keep
+      // its identity until a fresh review binds it again or the call ends.
+      const only = call.permissions.size === 1 ? call.permissions.values().next().value : undefined
+      const rebind = only?.review && !only.decision && !only.review.approval
+        && !call.veto && call.expires === undefined && call.tool && call.digest
+        ? { permission: only.key, tool: call.tool, digest: call.digest } : undefined
+      this.incompleteCall(call.key, call.sessionID, rebind)
+    }
     this.calls.delete(call.key)
     for (const owner of call.permissions) {
       this.permissions.delete(owner.key)
@@ -472,15 +496,17 @@ export class SteeringChains {
       if (call.expires !== undefined && call.expires <= now) this.drop(call)
     }
   }
-  /** Discard proofs on a continuity break, preserving confirmed issues and spend. */
-  invalidate(id?: string) {
+  /** Mode changes revoke closure proofs and unsent work. A dispatched reply
+   * remains owned by its transaction while the confirmation stream is live. */
+  invalidate(id?: string, preserveDispatched = false) {
     for (const [key, session] of this.sessions) if (!id || key === id || session.root === id)
-      for (const ticket of session.reservations.keys()) ticket.settle(false)
+      for (const ticket of session.reservations.keys())
+        if (!preserveDispatched || ticket !== session.pending) ticket.settle(false)
     for (const call of this.calls.values()) if (!id || call.sessionID === id || call.session?.root === id) this.drop(call)
   }
   forget(id: string, moved = false) {
     this.invalidate(id)
-    for (const [key, sessionID] of this.incomplete) if (sessionID === id) this.incomplete.delete(key)
+    for (const [key, item] of this.incomplete) if (item.sessionID === id || (!moved && item.root === id)) this.incomplete.delete(key)
     for (const [key, session] of this.sessions) if (key === id || (!moved && session.root === id)) {
       for (const issue of [...session.issues]) this.remove(session, issue)
       for (const step of session.steps) this.bytes -= serializedBytes(step)
