@@ -10,7 +10,7 @@ const event = (state: string, seq: number, sessionID = "root") => ({
 } as OpenCodeEvent)
 function fixture() {
   const busy = new Set<string>()
-  const list = (key: string) => busy.has(key) ? [{}] : []
+  const list = (key: string) => busy.has(key) ? [{ id: key, sessionID: "root" }] : []
   const client = {
     permission: { list: async () => list("permission") },
     session: { active: async () => busy.has("child") ? { child: { type: "running" } } : {},
@@ -34,6 +34,48 @@ test("all family blockers delay completion, including worktree processes", async
     busy.clear()
   }
   assert.equal(await idle(), true)
+})
+
+for (const kind of ["permission", "form", "active", "scope", "oversized", "rejected", "foreign", "cursor"]) {
+  test(`YOLO refuses and revokes grants on invalid completion: ${kind}`, async t => {
+    const { client } = fixture()
+    Object.assign(client.session, { get: async () => ({ id: "root", location: home, outcome: "succeeded" }) })
+    if (kind === "permission") Object.assign(client.permission, { list: async () => ({ length: 1 }) })
+    if (kind === "form") Object.assign(client.session.form, { list: async () => ({ length: 0 }) })
+    if (kind === "active") Object.assign(client.session, { active: async () => ({ root: { type: "invalid" } }) })
+    if (kind === "scope") Object.assign(client.shell, { list: async () => ({ location: other, data: [] }) })
+    if (kind === "oversized") Object.assign(client.experimental.job, { list: async () => Array(16385) })
+    if (kind === "rejected") Object.assign(client.session, { active: async () => { throw Error("offline") } })
+    if (kind === "foreign") Object.assign(client.permission, { list: async () => [{ id: "p", sessionID: "other" }] })
+    if (kind === "cursor") Object.assign(client.session, { list: async () => ({ data: [], cursor: { next: 0 } }) })
+    const state = new SessionYolo(kind, home, () => client, () => {})
+    t.after(() => state.dispose())
+    state.set("root", true)
+    state.event(event("succeeded", 1))
+    await tick()
+    assert.equal(state.any, false)
+    await assert.rejects(state.finishing("root", new AbortController().signal))
+  })
+}
+
+test("a stale completion failure cannot revoke a later execution or replacement grant", async t => {
+  const { client } = fixture()
+  const state = new SessionYolo("stale", home, () => client, () => {})
+  t.after(() => state.dispose())
+  state.set("root", true)
+  for (const replace of [false, true]) {
+    let fail!: () => void
+    client.session.active = () => new Promise((_, reject) => { fail = () => reject(Error("offline")) })
+    state.event(event("succeeded", replace ? 3 : 1))
+    await tick()
+    if (replace) { state.set("root", false); state.set("root", true) }
+    else state.event(event("started", 2))
+    const token = state.token("root", home)
+    fail()
+    await tick()
+    assert.ok(token)
+    assert.equal(state.token("root", home), token)
+  }
 })
 
 test("activation after root success distinguishes a finishing child from an idle conversation", async t => {

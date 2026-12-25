@@ -25,52 +25,57 @@ export function notificationSession(event: OpenCodeEvent): string | undefined {
   if ("sessionID" in event.data && typeof event.data.sessionID === "string") return event.data.sessionID
 }
 
-/** Shared completion reads. Tool completion is not process completion after V2
+const text = (value: unknown): value is string => typeof value === "string" && !!value
+function unavailable(): never { throw Error("Background activity unavailable") }
+
+/** False means observed work. Invalid observations reject so YOLO can revoke
+ * its grant while desktop notifications defer completion.
+ * Tool completion is not process completion after V2
  * backgrounds a blocking tool. Shell ownership is native metadata.sessionID;
  * persistent terminals have an explicit sessionID. Never use cwd or titles.
  * Shells are listed per location, so every location the family lives in is read. */
 export async function hostBackgroundIdle(client: OpenCodeClient, locations: readonly LocationRef[],
   family: readonly string[], signal: AbortSignal) {
   signal.throwIfAborted()
-  if (!family.length || family.length > 16384 || family.some(id => !id) || new Set(family).size !== family.length) return false
   const members = new Set(family)
+  if (!locations.length || locations.length > 16384 || !family.length || family.length > 16384
+    || !family.every(text) || members.size !== family.length) unavailable()
   const active = await client.session.active({ signal })
   signal.throwIfAborted()
-  if (!active || typeof active !== "object" || Array.isArray(active) || Object.keys(active).length > 16384) return false
-  for (const [id, value] of Object.entries(active)) {
-    if (!id || value?.type !== "running") return false
-    if (members.has(id)) return false
-  }
-  if (!locations.length) return false
+  if (!active || typeof active !== "object" || Array.isArray(active) || Object.keys(active).length > 16384) unavailable()
+  for (const [id, value] of Object.entries(active)) if (!id || value?.type !== "running") unavailable()
+  if (family.some(id => Object.hasOwn(active, id))) return false
   for (const location of locations) {
     const shells = await client.shell.list({ location }, { signal })
     signal.throwIfAborted()
-    if (shells.location?.directory !== location.directory || !Array.isArray(shells.data) || shells.data.length > 16384) return false
+    if (shells.location?.directory !== location.directory || !Array.isArray(shells.data) || shells.data.length > 16384) unavailable()
+    let busy = false
     for (const shell of shells.data) {
-      if (!shell.id || !["running", "exited", "timeout", "killed"].includes(shell.status)) return false
-      if (shell.status === "running" && members.has(shell.metadata?.sessionID as string)) return false
+      if (!text(shell.id) || !["running", "exited", "timeout", "killed"].includes(shell.status)) unavailable()
+      const owner = shell.metadata?.sessionID
+      if (owner !== undefined && !text(owner)) unavailable()
+      if (shell.status === "running" && owner && members.has(owner)) busy = true
     }
+    if (busy) return false
   }
   // Background shell, subagent and image jobs outlive the foreground turn. The
   // native list holds active and unconsumed jobs, whose result will wake the
   // session again, so any listed family job means the session has not ended.
   const jobs = await client.experimental.job.list({ sessionID: family[0], descendants: true }, { signal })
   signal.throwIfAborted()
-  if (!Array.isArray(jobs) || jobs.length > 16384) return false
-  for (const job of jobs) {
-    if (!job || typeof job.id !== "string" || !job.id || typeof job.sessionID !== "string") return false
-    if (members.has(job.sessionID)) return false
-  }
+  if (!Array.isArray(jobs) || jobs.length > 16384) unavailable()
+  for (const job of jobs) if (!text(job?.id) || !text(job.sessionID)) unavailable()
+  if (jobs.some(job => members.has(job.sessionID))) return false
   let count = 0
   for (const sessionID of family) {
     signal.throwIfAborted()
     const terminals = await client.experimental.persistentPty.list({ sessionID }, { signal })
     signal.throwIfAborted()
-    if (!Array.isArray(terminals) || (count += terminals.length) > 16384) return false
+    if (!Array.isArray(terminals) || (count += terminals.length) > 16384) unavailable()
     for (const terminal of terminals) {
-      if (!terminal.id || terminal.sessionID !== sessionID || !["running", "exited"].includes(terminal.status)) return false
-      if (terminal.status === "running") return false
+      if (!text(terminal.id) || terminal.sessionID !== sessionID || !["running", "exited"].includes(terminal.status)) unavailable()
     }
+    if (terminals.some(terminal => terminal.status === "running")) return false
   }
   return true
 }

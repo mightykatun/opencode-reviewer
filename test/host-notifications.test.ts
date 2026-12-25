@@ -506,6 +506,7 @@ test("unavailable background observations suppress only completion, not manual a
 test("malformed activity, shell scope and terminal ownership cannot prove completion", async t => {
   for (const change of ["active", "shell-scope", "shell-status", "terminal-owner", "terminal-status", "job-shape"] as const) {
     const f = fixture(); t.after(() => f.host.dispose())
+    const valid = { ...f.work }
     if (change === "active") f.work.active = async () => ({ deep: { type: "unknown" } })
     if (change === "shell-scope") f.work.shells = async () => ({ location: { directory: "/elsewhere" }, data: [] })
     if (change === "shell-status") f.shells.push({ ...runningShell("bad", "root"), status: "unknown" } as unknown as ShellInfo)
@@ -516,6 +517,11 @@ test("malformed activity, shell scope and terminal ownership cannot prove comple
     f.emit("session.execution.started", { sessionID: "root" })
     f.emit("session.execution.succeeded", { sessionID: "root" })
     await settle(); assert.equal(f.banners.length, 0, change)
+    Object.assign(f.work, valid)
+    f.shells.length = f.terminals.length = 0
+    f.host.snapshot([], true)
+    await settle()
+    assert.deepEqual(f.banners.map(value => value.kind), ["ended"], change)
   }
 })
 

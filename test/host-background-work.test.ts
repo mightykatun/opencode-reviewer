@@ -22,5 +22,7 @@ test("a family's running shell at a member location keeps the conversation from 
   assert.equal(await hostBackgroundIdle(client, [home], ["root", "child"], signal), true, "The home alone cannot see the member's shell")
   assert.equal(await hostBackgroundIdle(client, [home, worktree], ["root", "child"], signal), false)
   assert.deepEqual(listed, [home.directory, home.directory, worktree.directory])
-  assert.equal(await hostBackgroundIdle(client, [], ["root"], signal), false, "No readable location proves nothing")
+  await assert.rejects(hostBackgroundIdle(client, [], ["root"], signal), /unavailable/)
+  client.session.active = async () => ({ child: { type: "invalid" } }) as never
+  await assert.rejects(hostBackgroundIdle(client, [home], ["root", "child"], signal), /unavailable/)
 })

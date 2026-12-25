@@ -6,6 +6,17 @@ import { TransportOwnership } from "./transport-ownership.js"
 
 const key = (location: HostLocation) => JSON.stringify([location.directory, location.workspaceID ?? null])
 
+function pending(queue: readonly { id: string; sessionID: string }[], sessionID: string) {
+  if (!Array.isArray(queue) || queue.length > 16384) throw Error("Invalid conversation queue")
+  const ids = new Set<string>()
+  for (const item of queue) {
+    if (item?.sessionID !== sessionID || typeof item.id !== "string" || !item.id || ids.has(item.id))
+      throw Error("Invalid conversation queue")
+    ids.add(item.id)
+  }
+  return ids.size > 0
+}
+
 /** The server has no TUI family cache. Enumerate children across locations and
  * require an empty inbox of permissions and forms for every member. */
 export async function conversationIdle(client: OpenCodeClient, root: string, home: HostLocation, signal: AbortSignal,
@@ -16,15 +27,19 @@ export async function conversationIdle(client: OpenCodeClient, root: string, hom
   const seen = new Set(family)
   for (const sessionID of family) {
     signal.throwIfAborted()
-    if ((await client.permission.list({ sessionID }, { signal })).length !== 0) return false
-    if ((await client.session.form.list({ sessionID }, { signal })).length !== 0) return false
+    if (pending(await client.permission.list({ sessionID }, { signal }), sessionID)) return false
+    signal.throwIfAborted()
+    if (pending(await client.session.form.list({ sessionID }, { signal }), sessionID)) return false
     let cursor: string | undefined
     const cursors = new Set<string>()
     do {
       signal.throwIfAborted()
       const page = await client.session.list({ parentID: sessionID, limit: 100, cursor }, { signal })
+      if (!Array.isArray(page.data) || page.data.length > 100 || !page.cursor || typeof page.cursor !== "object" || Array.isArray(page.cursor))
+        throw Error("Invalid conversation page")
       for (const child of page.data) {
-        if (!child.id || seen.has(child.id) || child.parentID !== sessionID || !child.location.directory || seen.size >= 16384)
+        if (typeof child.id !== "string" || !child.id || seen.has(child.id) || child.parentID !== sessionID
+          || typeof child.location.directory !== "string" || !child.location.directory || seen.size >= 16384)
           throw Error("Invalid conversation family")
         seen.add(child.id)
         members.add(child.id)
@@ -32,7 +47,8 @@ export async function conversationIdle(client: OpenCodeClient, root: string, hom
         locations.set(key(child.location), child.location)
       }
       cursor = page.cursor.next ?? undefined
-      if (cursor && (cursors.has(cursor) || !page.data.length)) throw Error("Invalid family cursor")
+      if (cursor !== undefined && (typeof cursor !== "string" || !cursor || cursors.has(cursor) || !page.data.length))
+        throw Error("Invalid family cursor")
       if (cursor) cursors.add(cursor)
     } while (cursor)
   }
