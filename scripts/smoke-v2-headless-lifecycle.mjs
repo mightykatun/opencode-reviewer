@@ -8,7 +8,7 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { runtimeArguments } from "./runtime-inventory.mjs"
-import { headlessFixture, reviewerModel } from "./smoke-v2-headless-support.mjs"
+import { headlessFixture, rejectionReference, reviewerModel } from "./smoke-v2-headless-support.mjs"
 
 const { scenario } = runtimeArguments("smoke-v2-headless-lifecycle.mjs")
 const requiredCommand = "echo HEADLESS_REQUIRED"
@@ -34,7 +34,7 @@ const fixture = await headlessFixture({ fixture: "v2-headless-lifecycle", scenar
   holdPermissionRead: scenario === "overlapping-edit",
   review: (evidence, body) => {
     assert.ok([reviewerModel, `${reviewerModel}-b`].includes(body.model) || scenario === "overlapping-edit" && body.model === `${reviewerModel}-c`, body.model)
-    if (scenario === "same-step-steering" && evidence.kind === "external-directory") return safe
+    if (scenario === "same-step-steering" && evidence.steeringContext) return { ...safe, chain: "none" }
     assert.equal(evidence.kind, "shell")
     systemPrompts.push(body.messages[0].content)
     if (/BLOCKER/.test(evidence.command)) return unsafe(scenario === "same-step-steering" || scenario === "managed-required")
@@ -194,7 +194,7 @@ try {
     assert.ok(result.reviewPOSTs.length <= 2, "At most one review per permission")
     assert.equal(result.reviewPOSTs.filter(post => post.assessment.safe === false).length, 1, "Exactly one Unsafe steering verdict")
     const blockerResult = await until("blocker tool result", () => toolResult(blocker.data.source.id))
-    assert.match(blockerResult.content, /Rejected by opencode-reviewer: Blocker command not needed\. Skip the blocker command\./)
+    const ref = rejectionReference(blockerResult.content, unsafe(true).reason, unsafe(true).steering)
     assert.equal((await until("sibling tool result", () => toolResult(sibling.data.source.id))).content, blockerResult.content)
     // Both native rejections count once. Only the dispatched steering is an automatic rejection.
     const statistics = await until("recorded statistics", async () => { const value = await totals(session.id); return value.conversation?.totals.activity.autoRejected === 1 && value })
@@ -217,12 +217,16 @@ try {
     const grant = async (index, action) => {
       const { data } = await until(action, () => fixture.asked(session.id)[index])
       assert.equal(data.action, action)
+      const post = await until("review with one issue", () => result.reviewPOSTs.find(item => item.evidence.permission.id === data.id))
+      assert.deepEqual(post.evidence.steeringContext.issues.map(issue => issue.ref), [ref])
+      assert.equal(post.evidence.steeringContext.issues[0].original.operation.input.command, "echo HEADLESS_BLOCKER")
       await client.permission.reply({ sessionID: session.id, requestID: data.id, decision: "once" })
       return data
     }
     const directory = await grant(2, "external_directory")
     const shell = await grant(3, "shell")
     assert.deepEqual(directory.source, shell.source)
+    assert.equal((await snapshot()).recent.filter(entry => entry.decision === "reject").length, 1)
     const completed = await terminal(shell, "session.tool.success")
     assert.equal(completed.status, "completed")
     assert.equal(completed.exit, 0)

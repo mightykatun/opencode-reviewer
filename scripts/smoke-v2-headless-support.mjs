@@ -22,6 +22,18 @@ import { permissionReadBarrier } from "./smoke-permission-read.mjs"
 export const archiveFiles = ["dist/server.js", "dist/tui.js", "package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"].sort()
 export const reviewerModel = "v2-headless-reviewer"
 
+export function rejectionReference(content, reason, steering) {
+  const error = JSON.parse(content).error
+  assert.equal(error.type, "permission.rejected")
+  const ref = /Correction reference: (R-[A-F0-9]{6})\./.exec(error.message)?.[1]
+  assert.ok(ref)
+  assert.equal(error.message, `Rejected by opencode-reviewer: ${reason} ${steering} Correction reference: ${ref}.`
+    + ` You may investigate first without the reference. Immediately before one corrected tool call, start a line with [${ref}]`
+    + " and explain in one or two sentences what changed or what evidence addresses the concern. Reuse the reference for later attempts."
+    + " Ask the user if permission is missing. Do not repeat the same call without new evidence or authorization.")
+  return ref
+}
+
 /** Loose schemas: the fixture inspects raw JSON results, the production viewer validates. */
 export const reviewerRpc = Rpc.define({ id: "opencode-reviewer", methods: {
   identity: { input: { type: "object" }, output: { type: "object" } },
@@ -81,15 +93,16 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     for await (const chunk of req) { text += chunk; assert.ok(text.length < 8 * 1024 * 1024) }
     const body = JSON.parse(text)
     const json = value => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)) }
-    if (req.url === "/review/chat/completions") {
+    if (req.url === "/review/chat/completions" || req.url === "/replacement/chat/completions") {
       assert.equal(body.stream, false)
       assert.equal(body.messages.length, 2)
       assert.equal(body.messages[0].role, "system")
       const evidence = JSON.parse(body.messages[1].content)
       assert.ok(!body.tools, "The verdict request never declares tools")
       const assessment = review(evidence, body)
-      result.reviewPOSTs.push({ at: Date.now(), model: body.model, assessment,
-        evidence: { kind: evidence.kind, command: evidence.command, userPrompt: evidence.userPrompt, retrieval: evidence.retrieval, permission: evidence.permission } })
+      result.reviewPOSTs.push({ at: Date.now(), model: body.model, path: req.url, assessment,
+        evidence: { kind: evidence.kind, command: evidence.command, userPrompt: evidence.userPrompt, retrieval: evidence.retrieval,
+          permission: evidence.permission, steeringContext: evidence.steeringContext } })
       return json({ choices: [{ message: { role: "assistant", content: JSON.stringify(assessment) }, finish_reason: "stop" }],
         usage: { prompt_tokens: 40, completion_tokens: 20 } })
     }
@@ -100,7 +113,7 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     const user = body.messages.filter(message => message.role === "user").at(-1)
     const userText = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content ?? "")
     result.modelCalls.push({ at: Date.now(), roles: body.messages.map(message => message.role), toolMessages, userText })
-    const plan = agent ? agent(body, { userText, lastRole: last.role, toolMessages }) : (last.role === "tool" ? { text: "done" } : { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_MARKER" } }] })
+    const plan = agent ? await agent(body, { userText, lastRole: last.role, toolMessages }) : (last.role === "tool" ? { text: "done" } : { toolCalls: [{ name: "shell", arguments: { command: "echo HEADLESS_MARKER" } }] })
     const message = plan.toolCalls?.length ? { role: "assistant", content: plan.text ?? null, tool_calls: plan.toolCalls.map((call, index) => ({ index, id: `headless-call-${++callCounter}`, type: "function",
       function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) } : { role: "assistant", content: plan.text ?? "done" }
     const finish = message.tool_calls ? "tool_calls" : "stop"
@@ -173,7 +186,8 @@ export async function headlessFixture({ fixture, scenario, limitations, review, 
     const info = await client.server.info()
     const subscription = new AbortController()
     void (async () => { try { for await (const event of client.event.subscribe({ signal: subscription.signal })) {
-      if (event.type === "permission.asked" || event.type === "permission.replied") result.events.push({ at: Date.now(), type: event.type, service: name, location: event.location?.directory, data: event.data })
+      if (event.type === "permission.asked" || event.type === "permission.replied" || event.type === "form.created")
+        result.events.push({ at: Date.now(), type: event.type, service: name, location: event.location?.directory, data: event.data })
       if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
         const { sessionID, assistantMessageID, id, metadata } = event.data
         const { status, exit, signal, timeout, killed, background } = metadata ?? {}

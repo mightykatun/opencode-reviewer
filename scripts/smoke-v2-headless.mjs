@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { setTimeout as sleep } from "node:timers/promises"
 import { runtimeArguments } from "./runtime-inventory.mjs"
-import { headlessFixture, reviewerModel } from "./smoke-v2-headless-support.mjs"
+import { headlessFixture, rejectionReference, reviewerModel } from "./smoke-v2-headless-support.mjs"
 
 const { scenario } = runtimeArguments("smoke-v2-headless.mjs")
 const yolo = scenario === "yolo"
@@ -84,8 +84,7 @@ try {
   await until("session idle", async () => (await client.session.get({ sessionID: session.id })).time.idle)
   const output = await until("tool result delivered to the session model", () => toolResult("headless-call-1"))
   if (steering) {
-    assert.match(output.content, /permission\.rejected/)
-    assert.match(output.content, /Rejected by opencode-reviewer: Marker command not needed\. Skip the marker command\./)
+    rejectionReference(output.content, assessment.reason, assessment.steering)
   } else assert.match(output.content, new RegExp(marker))
   assert.equal(replied(asked.data.id).length, 1, "Exactly one native resolution")
   const reviews = configured && !yolo ? 1 : 0
