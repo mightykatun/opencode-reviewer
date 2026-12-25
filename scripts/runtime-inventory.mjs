@@ -12,15 +12,16 @@ export const runtimeInventory = {
       "normal-ledger-extra-state", "normal-hide", "normal-dialog", "normal-resize", "fast-dialog", "normal-hidden-complete", "normal-home-route", "normal-location-tab", "normal-highlighted-choice", "fast-highlighted-choice", "normal-edit", "normal-directory-edit", "normal-skill", "fast-skill", "normal-tool", "fast-tool", "normal-code-mode-tool", "fast-code-mode-tool", "normal-project-transition", "normal-long-session", "normal-large-source", "viewer-reconnect-idle", "viewer-reconnect-countdown", "viewer-stalled-stream", "normal-instructions"], [], { scenarioHosts: { "viewer-reconnect-idle": 2, "viewer-reconnect-countdown": 2, "viewer-stalled-stream": 2 }, requires: ["linux", "git", "python3", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"] }),
   "smoke-v2-notifications.mjs": host(["manual-handoff", "forms", "execution", "unavailable-review", "yolo"], [], {
     requires: ["linux", "git", "python3", "tmux", "npm-pack", "tar", "bundle"], timeoutMs: 360000 }),
-  "smoke-v2-steering.mjs": host(["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification"], [], {
-    requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
+  "smoke-v2-steering.mjs": host(["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification",
+    "normal-steering-investigation", "normal-steering-multiple", "normal-steering-omissions", "normal-steering-completion", "fast-steering-chain", "normal-steering-policy"], [], {
+    requires: ["linux", "git", "tmux", "bundle", "node-sqlite", "npm-pack", "tar"] }),
   "smoke-v2-worktree.mjs": host(["normal-worktree-descendant", "normal-removed-worktree", "disable-during-verification"], [], { requires: ["linux", "git", "tmux", "bundle", "node-sqlite"] }),
   "smoke-v2-headless.mjs": host(["advisory", "once", "steering", "unconfigured", "yolo"], [], { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle"] }),
   "smoke-v2-headless-lifecycle.mjs": host(["human-reply-race", "managed-required", "same-step-steering", "root-blocker-child-progress", "policy-edit-pending", "overlapping-edit", "policy-directory-replaced", "restart-shared-stats", "server-state-upgrade"], [],
     { requires: ["linux", "git", "tmux", "npm-pack", "tar", "bundle", "node-sqlite"], timeoutMs: 480000 }),
   "smoke-notification-desktop.ts": { classification: "interactive", scenarios: ["default"], default: "default", flags: ["all", "sounds", "click", "critical"],
     rules: [], exactlyOne: ["all", "sounds", "click"], requires: ["linux", "desktop-bus", "audio-player", "source", "tsx"], hosts: 0, timeoutMs: 180000 },
-  ...Object.fromEntries(["smoke-runtime.mjs", "smoke-package.mjs", "smoke-desktop-playback.mjs", "smoke-observations.mjs", "smoke-driver.mjs", "smoke-monitor.mjs", "smoke-notifications.mjs", "smoke-permission-read.mjs", "smoke-connection.mjs", "smoke-ui.mjs", "smoke-v2-review-support.mjs", "smoke-v2-headless-support.mjs", "smoke-v2-rpc.mjs", "runtime-inventory.mjs", "runtime-runner.mjs", "runtime-summary.mjs", "test-runtime.mjs"]
+  ...Object.fromEntries(["smoke-runtime.mjs", "smoke-package.mjs", "smoke-desktop-playback.mjs", "smoke-observations.mjs", "smoke-driver.mjs", "smoke-monitor.mjs", "smoke-notifications.mjs", "smoke-permission-read.mjs", "smoke-connection.mjs", "smoke-ui.mjs", "smoke-v2-review-support.mjs", "smoke-v2-headless-support.mjs", "smoke-v2-steering-chains.mjs", "smoke-v2-rpc.mjs", "runtime-inventory.mjs", "runtime-runner.mjs", "runtime-summary.mjs", "test-runtime.mjs"]
     .map(name => [name, { classification: "helper", internal: name === "smoke-runtime.mjs" ? ["--guard <absolute-socket>"]
       : name === "test-runtime.mjs" ? ["--list", "--plan [--profile <name> | <entrypoint> <scenario> <flags>]", "--profile <name>"] : [] }])),
 }
@@ -85,7 +86,8 @@ export const runtimeProfiles = {
       "normal-ledger-extra-state", "fast-history-cover", "fast-notifications", "normal-hide", "normal-dialog", "normal-resize", "fast-dialog",
       "normal-hidden-complete", "normal-home-route", "normal-location-tab", "normal-highlighted-choice", "fast-highlighted-choice", "normal-edit", "normal-directory-edit"].map(scenario => ["smoke-v2-review.mjs", scenario]),
     ...["manual-handoff", "forms", "execution", "unavailable-review", "yolo"].map(scenario => ["smoke-v2-notifications.mjs", scenario]),
-    ...["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification"].map(scenario => ["smoke-v2-steering.mjs", scenario]),
+    ...["normal-steering", "fast-steering", "normal-steering-cap", "normal-steering-follow-up", "normal-steering-stream-gap", "normal-steering-cancel-verification",
+      "normal-steering-investigation", "normal-steering-multiple", "normal-steering-omissions", "normal-steering-completion", "fast-steering-chain", "normal-steering-policy"].map(scenario => ["smoke-v2-steering.mjs", scenario]),
     ["smoke-v2-worktree.mjs", "normal-worktree-descendant"],
     ["smoke-v2-worktree.mjs", "normal-removed-worktree"],
     ["smoke-v2-worktree.mjs", "disable-during-verification"],

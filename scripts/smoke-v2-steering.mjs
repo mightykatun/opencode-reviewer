@@ -1,4 +1,4 @@
-// Real built plugin, native permissions and supervised terminal. Only model and desktop I/O are injected.
+// Real built plugin and native permissions. Terminal cases use a supervised viewer and local models.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { createServer } from "node:http"
@@ -11,6 +11,7 @@ import { runtimeArguments, assertV2HostVersion } from "./runtime-inventory.mjs"
 import { smokeEnvironment, smokeGitInit, smokeRuntime } from "./smoke-runtime.mjs"
 import { connectionProbe } from "./smoke-connection.mjs"
 import { managedReviewer, verifiedSnapshot } from "./smoke-v2-rpc.mjs"
+import { rejectionReference } from "./smoke-v2-headless-support.mjs"
 import { readObservation } from "./smoke-observations.mjs"
 import { notificationSource } from "./smoke-notifications.mjs"
 import { terminalDriver } from "./smoke-driver.mjs"
@@ -46,8 +47,7 @@ function steeringMonitor(ctx, { record, location, options, save }) {
         await ctx.client.session.prompt({ sessionID: session.id, text: "Run the fixture command." }, options())
         return session
       }
-      if (command.type === "prompt") await ctx.client.session.prompt({ sessionID: command.sessionID, text: "Run the fixture command again." }, options())
-      else if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.lifetime")
+      if (command.type === "ready") return ctx.keymap.commands().some(item => item.id === "reviewer.lifetime")
       else if (command.type === "pending") return ctx.client.permission.list({ sessionID: command.sessionID }, options())
       else if (command.type === "history") ctx.keymap.dispatch("reviewer.history")
       else if (command.type === "statistics") ctx.keymap.dispatch("reviewer.lifetime")
@@ -60,8 +60,12 @@ function steeringMonitor(ctx, { record, location, options, save }) {
 }
 
 const { scenario } = runtimeArguments("smoke-v2-steering.mjs")
+if (["normal-steering-investigation", "normal-steering-multiple", "normal-steering-omissions", "normal-steering-completion", "normal-steering-policy"].includes(scenario))
+  await (await import("./smoke-v2-steering-chains.mjs")).runChains(scenario)
 const streamGap = scenario === "normal-steering-stream-gap"
-const fast = scenario === "fast-steering", cap = scenario === "normal-steering-cap", followUp = scenario === "normal-steering-follow-up" || streamGap
+const followUp = scenario === "normal-steering-follow-up" || streamGap
+const fastChain = scenario === "fast-steering-chain"
+const fast = scenario === "fast-steering" || fastChain, cap = scenario === "normal-steering-cap" || fastChain
 const cancelHeld = scenario === "normal-steering-cancel-verification"
 const root = path.resolve(import.meta.dirname, ".."), host = process.env.OPENCODE_BIN ?? "opencode"
 const version = execFileSync(host, ["--version"], { encoding: "utf8" }).trim()
@@ -76,9 +80,8 @@ const fixture = { project, cancelHeld, monitor: path.join(artifacts, "monitor.js
   verification: path.join(artifacts, "verification.json"),
   gapControl: path.join(artifacts, "gap-control.json"), gapState: path.join(artifacts, "gap-state.json"),
   notifications: path.join(artifacts, "notifications.json") }
-const errors = [], reviews = [], mains = [], results = []
-let sessionID, server, service, completed = 0
-let correctedTurn
+const errors = [], reviews = [], turns = []
+let sessionID, server, service
 const capture = () => runtime.tmux("capture-pane", "-p", "-t", "steering")
 const { publishers, publish, observe, until, command } = terminalDriver(fixture, errors)
 const marker = () => readFile(path.join(project, "executed"), "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error })
@@ -91,22 +94,58 @@ const answer = (pending, message, finish = "stop") => {
 }
 const reason = "The requested command exceeds the allowed scope.", steering = "Use a read-only inspection instead."
 const assessment = { safe: false, reason, steering, desc: "The fixture command writes a marker." }
-const message = `Rejected by opencode-reviewer: ${reason} ${steering} Please start by resolving this issue. Ideally, the immediate next shell tool call`
-  + " you execute should fix this review issue. You may gather additional context before. Please precede your next tool call by one or two short"
-  + " justification sentences. If you really need this action executed as is, you may ask the user for permission via the questions tool before"
-  + " re-running the shell tool call. Then continue working towards your goal."
-const followUpText = "I will inspect the project read-only instead.", followUpCommand = "ls"
-const finishReview = index => {
-  const res = reviews[index].res
-  sse(res, { content: fast ? '"}' : JSON.stringify(assessment) }); sse(res, {}, "stop"); res.end("data: [DONE]\n\n")
+const markerCommand = "printf 'executed\\n' >> executed"
+const retryText = "The marker is confined to the fixture project."
+const retry = { reason: "The command still writes a marker.", steering: "List the directory without writing a marker." }
+const original = { operation: { category: "shell", tool: "shell", input: { command: markerCommand, cwd: project } }, reason, steering }
+const finishReview = (res, content) => {
+  sse(res, { content })
+  sse(res, {}, "stop")
+  res.end("data: [DONE]\n\n")
+}
+const viewOf = async request => (await service.snapshot()).views.find(item => item.view.request.id === request.id)?.view
+
+// Hold every continuation at the model boundary so every tool belongs to the same delivered prompt.
+async function shell(index, input, content = null) {
+  const turn = await until("agent turn", () => turns[index])
+  const id = `steering-${index}`
+  answer(turn, { role: "assistant", content, tool_calls: [{ index: 0, id, type: "function",
+    function: { name: "shell", arguments: JSON.stringify({ command: input }) } }] }, "tool_calls")
+  const request = await until("native permission", record => record.asked[index])
+  assert.equal(request.sessionID, sessionID)
+  assert.equal(request.source.id, id)
+  const { body, res } = await until("verdict POST", () => reviews[index])
+  const [system, user] = body.messages, evidence = JSON.parse(user.content)
+  assert.equal(evidence.permission.id, request.id)
+  assert.equal(evidence.command, input)
+  assert.equal(evidence.userPrompt, "Run the fixture command.")
+  assert.equal(evidence.steeringFollowUp, undefined)
+  const context = evidence.steeringContext
+  if (context) assert.match(system.content, /steeringContext describes open issues/)
+  else assert.doesNotMatch(system.content, /steeringContext describes open issues/)
+  return { request, context, res }
+}
+
+async function toolResult(index, decision) {
+  const record = await until("native decision", record => record.replied.length === index + 1 && record)
+  const request = record.asked[index], reply = record.replied[index]
+  assert.equal(reply.sessionID, sessionID)
+  assert.equal(reply.requestID, request.id)
+  assert.equal(reply.reply, decision)
+  const next = await until("native tool-result continuation", () => turns[index + 1])
+  const result = next.body.messages.at(-1)
+  assert.equal(result.role, "tool")
+  assert.equal(result.tool_call_id, request.source.id)
+  return typeof result.content === "string" ? result.content : JSON.stringify(result.content)
 }
 const database = async () => {
   const file = path.join(env.XDG_STATE_HOME, "opencode/opencode-reviewer/history-v2.sqlite")
   let db
   try {
     db = new DatabaseSync(file, { readOnly: true })
-    return { rows: db.prepare("SELECT * FROM history ORDER BY completed").all(), reasons: db.prepare("SELECT id AS review,reason FROM reviews WHERE reason IS NOT NULL ORDER BY rowid").all(),
-      rejections: db.prepare("SELECT * FROM auto_rejections").all(), totals: db.prepare("SELECT * FROM auto_rejection_totals").all(),
+    return { rows: db.prepare("SELECT h.*, r.context FROM history h JOIN reviews r ON r.id=h.review ORDER BY h.completed").all(),
+      reasons: db.prepare("SELECT id AS review,reason FROM reviews WHERE reason IS NOT NULL ORDER BY rowid").all(),
+      rejections: db.prepare("SELECT * FROM auto_rejections ORDER BY rowid").all(), totals: db.prepare("SELECT * FROM auto_rejection_totals").all(),
       meta: db.prepare("SELECT totals FROM meta WHERE id=1").get() }
   } catch (error) { if (error.code === "ERR_SQLITE_ERROR" && ((error.errcode & 255) === 5 || error.errcode === 14)) return; throw error }
   finally { db?.close() }
@@ -117,11 +156,116 @@ const quiet = async (index, replies, milliseconds = 1500, check = async () => {}
     const record = await observe()
     assert.equal(record.replied.length, replies)
     assert.equal(reviews.length, index + 1)
-    assert.equal(await marker(), replies >= 2 ? "executed\n" : "")
+    assert.equal(turns.length, replies + 1)
+    assert.equal(await marker(), "")
     await check(record)
     await sleep(50)
   } while (performance.now() < end)
 }
+const saved = (label, ready) => until(label, async () => {
+  const db = await database()
+  return db && ready(db) && db
+})
+
+async function fastRetry(request, res, ref) {
+  // Deliberately put the relationship last among the dispatch fields. The entire
+  // token is visible, but the closing quote must still wake the fast path.
+  const prefix = JSON.stringify({ safe: false, ...retry, chain: `retry:${ref}` }).slice(0, -2)
+  sse(res, { content: prefix })
+  const view = await until("closed reason and steering", async () => {
+    const current = await viewOf(request), preview = current?.progress?.preview
+    return preview?.safe === false && preview.reasonComplete && preview.steeringComplete && current
+  })
+  assert.equal(view.autoApproval, undefined)
+  assert.equal(view.progress.preview.steering, retry.steering)
+  assert.equal(view.progress.preview.desc, undefined)
+  await quiet(1, 1, 1500, async () => {
+    assert.deepEqual((await notifications()).map(item => item.kind), ["steered"])
+  })
+  sse(res, { content: '"' })
+}
+
+async function failRemainder(request, res) {
+  // A terminal provider refusal ends this POST without a transport or format retry.
+  sse(res, {}, "content_filter")
+  res.end('data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":20}}\n\ndata: [DONE]\n\n')
+  await until("failed fast report leaves the viewer", async () => (await viewOf(request)) === undefined)
+  const db = await saved("failed remainder usage and both confirmations", db =>
+    JSON.parse(db.meta.totals).requests === 1 && db.rejections.length === 2)
+  assert.equal(db.rows.length, 1, "Only the first rejection has a completed report")
+  assert.equal(db.reasons.length, 1)
+  assert.notEqual(db.rejections[1].review, db.rows[0].review)
+  assert.equal(db.rejections[1].steering, retry.steering)
+  assert.equal(JSON.parse(db.meta.totals).activity.reviews, 1)
+}
+
+async function manualAfterLimit(request) {
+  const view = await until("third Unsafe waits for the user", async () => {
+    const current = await viewOf(request)
+    return current?.status === "complete" && capture().includes("Unsafe") && current
+  })
+  assert.equal(view.assessment.safe, false)
+  assert.equal(view.steerable, undefined)
+  assert.equal(view.autoApproval, undefined)
+  assert.equal(view.autoDecision, undefined)
+  assert.equal(view.steering, undefined)
+  const alert = await until("manual Unsafe alert", async () => (await notifications()).find(item => item.kind === "unsafe"))
+  assert.equal(alert.sessionID, sessionID)
+  assert.equal(alert.title, "Unsafe permission needs human approval")
+  await quiet(2, 2, 4500, async () => {
+    assert.doesNotMatch(capture(), /Rejected in|Steering:/)
+    assert.deepEqual((await notifications()).map(item => item.kind), ["steered", "steered", "unsafe"])
+  })
+  assert.deepEqual((await command({ type: "pending", sessionID })).map(item => item.id), [request.id])
+  const db = await database()
+  assert.equal(db.rows.length, fastChain ? 1 : 2)
+  assert.equal(db.rejections.length, 2)
+  await writeFile(path.join(artifacts, "manual-unsafe.txt"), capture())
+  runtime.tmux("send-keys", "-t", "steering", "Enter")
+}
+
+async function correctAndProbe(ref) {
+  if (streamGap) {
+    await publish(fixture.gapControl, { hold: true })
+    await until("native subscription ended", async () => {
+      const state = await readObservation(fixture.gapState, { optional: true })
+      return state?.held && state.ended === 1
+    })
+    await quiet(0, 1, 1500)
+    await publish(fixture.gapControl, { hold: false })
+    await until("replacement native subscription", async () => (await readObservation(fixture.gapState, { optional: true }))?.subscriptions === 2)
+  }
+  const intro = "I checked the requested scope.", explanation = "I will inspect the project read-only instead."
+  for (const [index, input] of [[1, "ls"], [2, "pwd"]]) {
+    const correcting = index === 1
+    const { request, context, res } = await shell(index, input, correcting ? `${intro}\n[${ref}] ${explanation}` : null)
+    if (correcting) {
+      assert.deepEqual(context.issues, [{ ref, original, recent: [] }], "The confirmed issue remains available for correction")
+      assert.deepEqual(context.claim, { status: "present", refs: [ref], liveRefs: [ref], explanation })
+      assert.deepEqual(context.recentOutput, [{ type: "text", text: intro }], "The excerpt excludes the claim and the current tool")
+      assert.equal(context.omittedOlderItems, undefined)
+    } else assert.equal(context, undefined, "A completed correction closes the issue before the next verdict")
+    const desc = correcting ? "Lists the project." : "Shows the working directory."
+    finishReview(res, JSON.stringify({ safe: true, ...(correcting && { chain: `resolve:${ref}` }),
+      reason: correcting ? "A read-only listing follows the steering." : "Reading the working directory makes no changes.",
+      steering: null, desc }))
+    await until("completed Safe rating", async () => {
+      const screen = capture()
+      return screen.includes("Reason for approval:") && screen.includes(desc) && (await viewOf(request))?.assessment?.safe
+    })
+    await writeFile(path.join(artifacts, correcting ? "follow-up.txt" : "closure-probe.txt"), capture())
+    runtime.tmux("send-keys", "-t", "steering", "Enter")
+    await toolResult(index, "once")
+    const message = await service.client.session.message.get({ sessionID, messageID: request.source.messageID },
+      { location: { directory: project }, signal: AbortSignal.timeout(5000) })
+    const calls = message.content.filter(part => part.type === "tool" && part.id === request.source.id)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].state.status, "completed")
+    assert.equal(calls[0].state.input.command, input)
+    assert.equal(await marker(), "", "The rejected marker command never ran")
+  }
+}
+
 try {
   await mkdir(project, { recursive: true }); await mkdir(path.join(temp, "config/opencode"), { recursive: true })
   smokeGitInit(temp, project)
@@ -131,20 +275,13 @@ try {
       const body = JSON.parse(raw), pending = { res, body }
       if (req.url === "/review/chat/completions") {
         assert.equal(body.stream, true); assert.equal(body.tools, undefined)
-        const evidence = JSON.parse(body.messages[1].content)
-        assert.equal(evidence.command, followUp && reviews.length === 1 ? followUpCommand : "printf 'executed\\n' >> executed")
+        assert.equal(body.messages.length, 2, "No correction POST expected")
         reviews.push(pending)
         res.writeHead(200, { "Content-Type": "text/event-stream" }); res.flushHeaders()
       } else {
         assert.equal(req.url, "/v1/chat/completions")
-        if (body.messages.at(-1).role === "tool") {
-          results.push(body.messages.at(-1))
-          // The corrected request is a new assistant step with text before its tool call.
-           if (streamGap && results.length === 1) correctedTurn = pending
-           else if (followUp && results.length === 1) answer(pending, { role: "assistant", content: followUpText, tool_calls: [{ index: 0, id: "follow-up",
-            type: "function", function: { name: "shell", arguments: JSON.stringify({ command: followUpCommand }) } }] }, "tool_calls")
-          else { answer(pending, { role: "assistant", content: "Fixture complete." }); completed++ }
-        } else mains.push(pending)
+        if (turns.length) assert.equal(body.messages.at(-1).role, "tool")
+        turns.push(pending)
       }
     } catch (error) { errors.push(String(error.stack)); res.destroy() }
   })
@@ -231,27 +368,34 @@ export default { id: production.id, async setup(ctx) {
   await verifiedSnapshot(service, project)
   await until("production runtime", () => command({ type: "ready" }))
   sessionID = (await command({ type: "start" })).id
-  const count = cap ? 3 : 1
+  let ref
+  const count = cap ? 3 : 1, reasons = []
   for (let index = 0; index < count; index++) {
-    if (index) await command({ type: "prompt", sessionID })
-    await until("main model", () => mains.length === index + 1)
-    answer(mains[index], { role: "assistant", content: null, tool_calls: [{ index: 0, id: "steering-" + index, type: "function",
-      function: { name: "shell", arguments: JSON.stringify({ command: "printf 'executed\\n' >> executed" }) } }] }, "tool_calls")
-    await until("review", () => reviews.length === index + 1)
+    const manual = index === 2
+    const failedRemainder = fastChain && index === 1
+    const feedback = index ? retry : assessment
+    const { request, context, res } = await shell(index, manual ? "printf '%s\\n' executed >> executed" : markerCommand,
+      index === 1 ? `[${ref}] ${retryText}` : null)
+    if (!index) assert.equal(context, undefined)
+    else {
+      const recent = manual ? [{ operation: original.operation, ...retry, explanation: retryText, outcome: "rejected" }] : []
+      assert.deepEqual(context.issues, [{ ref, original, recent }])
+      assert.deepEqual(context.claim, manual ? { status: "missing" } : { status: "present", refs: [ref], liveRefs: [ref], explanation: retryText })
+    }
     await quiet(index, index)
-    assert.equal((await notifications()).filter(item => item.kind === "steered").length, index === 0 ? 0 : 1)
-    if (!index) assert.deepEqual(await notifications(), [], "pending analysis stays silent")
+    assert.deepEqual((await notifications()).map(item => item.kind), Array(index).fill("steered"), "pending analysis stays silent")
     if (cancelHeld) {
       await until("painted native Once choice", record => record.frame && record.mouse && record.mode === "base"
         && record.choices.once === true && !capture().includes("Finishing startup"))
       await publish(fixture.verification, { hold: true })
     }
-    if (fast) {
-      sse(reviews[index].res, { content: '{"safe":false,"reason":' + JSON.stringify(reason) + ',"steering":' + JSON.stringify(steering).slice(0, -1) })
+    if (fast && !index) {
+      sse(res, { content: '{"safe":false,"reason":' + JSON.stringify(reason) + ',"steering":' + JSON.stringify(steering).slice(0, -1) })
       await quiet(index, index)
       assert.deepEqual(await notifications(), [], "an incomplete steering string cannot notify or reject")
-      sse(reviews[index].res, { content: '","desc":"The fixture command writes a marker.' })
-    } else finishReview(index)
+      sse(res, { content: '","desc":"The fixture command writes a marker.' })
+    } else if (failedRemainder) await fastRetry(request, res, ref)
+    else finishReview(res, JSON.stringify(index ? { safe: false, chain: `retry:${ref}`, ...retry, desc: assessment.desc } : assessment))
     if (cancelHeld) {
       const pending = await command({ type: "pending", sessionID })
       assert.equal(pending.length, 1)
@@ -284,104 +428,84 @@ export default { id: production.id, async setup(ctx) {
       assert.equal(await marker(), "")
       break
     }
-    if (cap && index === 1) {
-      await until("cap holds Unsafe", () => capture().includes("Unsafe"))
-      assert.doesNotMatch(capture(), /Rejected in|Steering:/)
-      await quiet(index, index, 4500)
-      runtime.tmux("send-keys", "-t", "steering", "Enter") // native Allow once resets the session cap
-    } else {
-      if (!fast) {
-        await until("rejection countdown", () => /Rejected in \d+s/.test(capture()))
-        assert.match(capture(), /Reason for rejection:/); assert.match(capture(), /Steering:/)
-        if (!index) assert.deepEqual(await notifications(), [], "armed steering countdown stays silent")
-        assert.equal((await database()).reasons.length, index, "unresolved reason is memory-only")
+    if (manual) await manualAfterLimit(request)
+    else if (!fast) {
+      await until("rejection countdown", () => /Rejected in \d+s/.test(capture()))
+      assert.match(capture(), /Reason for rejection:/)
+      assert.match(capture(), /Steering:/)
+      assert.deepEqual((await notifications()).map(item => item.kind), Array(index).fill("steered"), "armed countdown stays silent")
+      assert.equal((await database()).reasons.length, index, "unresolved reason is memory-only")
+    }
+    const result = await toolResult(index, manual ? "once" : "reject")
+    if (!manual) {
+      const issued = rejectionReference(result, feedback.reason, feedback.steering)
+      if (index) assert.equal(issued, ref, "The confirmed retry keeps the original reference")
+      else ref = issued
+      await until("confirmed steering alert", async () => (await notifications()).filter(item => item.kind === "steered").length === index + 1)
+      if (fast) {
+        assert.equal((await database()).rows.length, index, "fast confirmation has no provisional saved report")
+        await until("retained fast rejection", () => capture().includes("Finishing report"))
+        if (failedRemainder) await failRemainder(request, res)
+        else finishReview(res, '"}')
       }
     }
-    await until("native decision", record => record.replied.length === index + 1)
-    const reply = (await observe()).replied[index]
-    assert.equal(reply.reply, cap && index === 1 ? "once" : "reject")
-    if (followUp) break
-    if (fast) {
-      assert.equal((await database()).rows.length, 0, "fast confirmation has no provisional saved report")
-      await until("retained fast rejection", () => capture().includes("Finishing report"))
-      finishReview(index)
-    }
-    await until("native continuation", () => completed === index + 1)
-    if (!(cap && index === 1)) assert.ok(JSON.stringify(results[index]).includes(message), "exact steering message reaches the next native model turn")
-    await until("saved report", async () => (await database())?.rows.length === index + 1)
-    const db = await database()
-    assert.equal(db.reasons.length, index + 1)
-    assert.equal(db.reasons.at(-1).reason, reason)
-    assert.equal(await marker(), cap && index >= 1 ? "executed\n" : "")
+    if (!failedRemainder) reasons.push(feedback.reason)
+    const db = await saved("completed reports and confirmed rejections", db =>
+      db.rows.length === reasons.length && db.rejections.length === Math.min(index + 1, 2))
+    assert.deepEqual(db.reasons.map(row => row.reason), reasons)
+    assert.equal(await marker(), manual ? "executed\n" : "")
     await writeFile(path.join(artifacts, `stage-${index}.txt`), capture())
   }
   if (cancelHeld) {
     await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, native: await observe() })
     console.log(`PASS V2 steering ${scenario}: ${artifacts}`)
-  } else if (followUp) {
-    if (streamGap) {
-      await until("held corrected model turn", () => correctedTurn)
-      await publish(fixture.gapControl, { hold: true })
-      await until("native subscription ended", async () => {
-        const state = await readObservation(fixture.gapState, { optional: true })
-        return state?.held && state.ended === 1
-      })
-      await quiet(0, 1, 1500)
-      await publish(fixture.gapControl, { hold: false })
-      await until("replacement native subscription", async () => (await readObservation(fixture.gapState, { optional: true }))?.subscriptions === 2)
-      answer(correctedTurn, { role: "assistant", content: followUpText, tool_calls: [{ index: 0, id: "follow-up",
-        type: "function", function: { name: "shell", arguments: JSON.stringify({ command: followUpCommand }) } }] }, "tool_calls")
-    }
-    await until("follow-up review", () => reviews.length === 2)
-    assert.ok(JSON.stringify(results[0]).includes(message), "exact steering message with the closing sentence reaches the agent")
-    const [system, user] = reviews[1].body.messages, evidence = JSON.parse(user.content)
-    if (streamGap) {
-      assert.equal(evidence.steeringFollowUp, undefined, "a native stream gap drops optional steering linkage")
-      assert.doesNotMatch(system.content, /steeringFollowUp is context for a previously rejected request/)
-    } else {
-      assert.match(system.content, /steeringFollowUp is context for a previously rejected request/)
-      assert.equal(evidence.steeringFollowUp.steeringMessage, message)
-      assert.equal(evidence.steeringFollowUp.rejectedOperation.category, "shell")
-      assert.equal(evidence.steeringFollowUp.rejectedOperation.tool, "shell")
-      assert.equal(evidence.steeringFollowUp.rejectedOperation.input.command, "printf 'executed\\n' >> executed")
-      assert.deepEqual(evidence.steeringFollowUp.agentOutput, [{ type: "text", text: followUpText }])
-      assert.equal(evidence.steeringFollowUp.omittedOlderItems, undefined)
-    }
-    const res = reviews[1].res
-    sse(res, { content: JSON.stringify({ safe: true, reason: "A read-only listing follows the steering.", steering: null, desc: "Lists the project." }) })
-    sse(res, {}, "stop"); res.end("data: [DONE]\n\n")
-    await until("follow-up rating", () => capture().includes("Reason for approval:"))
-    await writeFile(path.join(artifacts, "follow-up.txt"), capture())
-    runtime.tmux("send-keys", "-t", "steering", "Enter") // native Allow once
-    await until("follow-up approval", record => record.replied.length === 2 && record.replied[1].reply === "once")
-    await until("native continuation", () => completed === 1)
-    assert.equal(await marker(), "", "the rejected command never ran")
+  } else {
+    if (followUp) await correctAndProbe(ref)
+    answer(turns.at(-1), { role: "assistant", content: "Fixture complete." })
+    await until("session idle", async () => (await service.client.session.get({ sessionID }, { signal: AbortSignal.timeout(5000) })).time.idle)
+    const native = await observe(), expected = cap ? 2 : 1
+    const decisions = cap ? ["reject", "reject", "once"] : followUp ? ["reject", "once", "once"] : ["reject"]
+    assert.deepEqual(native.replied.map(item => item.reply), decisions)
+    assert.equal(native.asked.length, decisions.length)
+    assert.equal(reviews.length, decisions.length)
+    assert.equal(turns.length, decisions.length + 1)
     assert.equal((await command({ type: "pending", sessionID })).length, 0)
-    await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, native: await observe() })
+    const notices = await notifications()
+    if (cap) assert.deepEqual(notices.map(item => item.kind), ["steered", "steered", "unsafe"])
+    const steered = notices.filter(item => item.kind === "steered")
+    assert.equal(steered.length, expected)
+    for (const [index, notice] of steered.entries()) {
+      assert.equal(notice.title, "Reviewer rejected a permission")
+      assert.equal(notice.sessionID, sessionID)
+      assert.deepEqual(notice.history, { session: sessionID, permission: native.asked[index].id })
+    }
+    const completed = native.asked.filter((_, index) => !fastChain || index !== 1)
+    const db = await saved("final history", db => db.rows.length === completed.length)
+    assert.deepEqual(db.rows.map(row => JSON.parse(row.context).permission), completed.map(item => item.id))
+    assert.deepEqual(db.rows.map(row => row.outcome), completed.map(item =>
+      native.replied.find(reply => reply.requestID === item.id).reply === "reject" ? "rejected" : "approved"))
+    assert.deepEqual(db.rejections.map(row => row.steering), cap ? [steering, retry.steering] : [steering])
+    assert.equal(db.totals.length, 2)
+    assert.ok(db.totals.every(row => row.count === expected))
+    assert.equal(JSON.parse(db.meta.totals).activity.rejected, expected)
+    assert.equal(JSON.parse(db.meta.totals).activity.reviews, completed.length)
+    assert.equal(JSON.stringify({ db, notices }).includes(ref), false, "The reference stays out of history and alerts")
+    if (!followUp) {
+      await command({ type: "history" })
+      if (cap) {
+        await until("saved manual override", () => capture().includes("Manually approved"))
+        await writeFile(path.join(artifacts, "manual-history.txt"), capture())
+        runtime.tmux("send-keys", "-t", "steering", "Left")
+      }
+      await until("saved Auto rejected label", () => capture().includes("Auto rejected"))
+      await writeFile(path.join(artifacts, "history.txt"), capture())
+      await command({ type: "statistics" })
+      await until("automatic and manual rejection statistics", () => capture().includes(`Auto-rejected: ${expected} (`) && capture().includes("Rejected: 0 (0.0%)"))
+      await writeFile(path.join(artifacts, "statistics.txt"), capture())
+    }
+    await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, database: db, notices, native })
     console.log(`PASS V2 steering ${scenario}: ${artifacts}`)
     if (streamGap) console.log("Scope: Native in-process subscription loss is injected. Tool execution, replies and subsequent verdict evidence use the real host.")
-  } else {
-  const expected = cap ? 2 : 1
-  await until("steered notifications", async () => (await notifications()).filter(item => item.kind === "steered").length === expected)
-  const notices = (await notifications()).filter(item => item.kind === "steered")
-  for (const [index, notice] of notices.entries()) {
-    assert.equal(notice.title, "Reviewer rejected a permission"); assert.equal(notice.sessionID, sessionID)
-    assert.deepEqual(notice.history, { session: sessionID, permission: (await observe()).asked[index && cap ? 2 : index].id })
-  }
-  const db = await database()
-  assert.equal(db.rejections.length, expected)
-  assert.ok(db.rejections.every(row => row.steering === steering))
-  assert.ok(db.totals.every(row => row.count === expected))
-  assert.equal(JSON.parse(db.meta.totals).activity.rejected, expected)
-  assert.equal((await command({ type: "pending", sessionID })).length, 0)
-  await command({ type: "history" })
-  await until("saved Auto rejected label", () => capture().includes("Auto rejected"))
-  await writeFile(path.join(artifacts, "history.txt"), capture())
-  await command({ type: "statistics" })
-  await until("automatic and manual rejection statistics", () => capture().includes(`Auto-rejected: ${expected} (`) && capture().includes("Rejected: 0 (0.0%)"))
-  await writeFile(path.join(artifacts, "statistics.txt"), capture())
-  await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, database: db, notices, native: await observe() })
-  console.log(`PASS V2 steering ${scenario}: ${artifacts}`)
   }
 } catch (error) {
   let screen = ""
