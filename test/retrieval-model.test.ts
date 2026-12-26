@@ -64,6 +64,8 @@ test("retrieval effort follows the normalized endpoint and model independently o
     [{ retrievalBaseURL: router }, {}, undefined],
     [{ retrievalBaseURL: "HTTPS://JUDGE.INVALID:443/v1///", retrievalApiKey: "other" }, { reasoning_effort: "high" }, "other"],
     [{ retrievalModel: "scout", retrievalReasoningEffort: "none" }, { reasoning_effort: "none" }, "judge-key"],
+    [{ retrievalModel: "scout", retrievalReasoningEffort: "disable" }, { reasoning_effort: "none" }, "judge-key"],
+    [{ retrievalBaseURL: router, retrievalReasoningEffort: "disable" }, { reasoning: { enabled: false } }, undefined],
     [{ retrievalBaseURL: router, retrievalReasoningEffort: "low" }, { reasoning: { effort: "low" } }, undefined],
   ] as const) {
     const requests: { fields: Record<string, unknown>; key: string | null }[] = []

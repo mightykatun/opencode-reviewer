@@ -18,6 +18,14 @@ test("reasoning effort uses the OpenRouter object there and the standard field e
   assert.deepEqual(reasoningRequest({ baseURL: "https://openrouter.ai/api/v1" }), {})
 })
 
+test("disable explicitly turns off reasoning for the verdict and inherited retrieval connection", () => {
+  const config = parseConfig({ baseURL: "https://openrouter.ai/api/v1/", model: "m", reasoningEffort: "disable" })
+  assert.deepEqual(reasoningRequest(config), { reasoning: { enabled: false } })
+  assert.deepEqual(reasoningRequest(retrievalConnection(config)), { reasoning: { enabled: false } })
+  assert.deepEqual(reasoningRequest({ ...config, reasoningEffort: "none" }), { reasoning: { effort: "none" } })
+  assert.deepEqual(reasoningRequest({ ...config, baseURL: "https://api.openai.com/v1" }), { reasoning_effort: "none" })
+})
+
 test("reasoning efforts parse from the fixed list and reject anything else", () => {
   const base = { baseURL: "https://openrouter.ai/api/v1", model: "m" }
   for (const effort of reasoningEfforts) assert.equal(parseConfig({ ...base, reasoningEffort: effort }).reasoningEffort, effort)

@@ -1307,7 +1307,10 @@ try {
        }
        calls.push({ url: req.url, body })
        if (req.url === "/review/chat/completions") {
-         if (retrievalModelCase) assert.equal(req.headers.authorization, "Bearer verdict-only-key")
+         if (retrievalModelCase) {
+           assert.equal(req.headers.authorization, "Bearer verdict-only-key")
+           assert.equal(body.reasoning_effort, "none")
+         }
          reviewPOSTs++
           assert.ok(reviewPOSTs <= expectedReviewPOSTs, "Evidence timeout must fail before any reviewer model POST")
         assert.equal(body.model, "v2-production-reviewer")
@@ -1460,6 +1463,7 @@ try {
         for await (const chunk of req) { text += chunk; assert.ok(text.length < 8 * 1024 * 1024) }
         const body = JSON.parse(text)
         assert.ok(Array.isArray(body.tools), "The separate endpoint receives retrieval only")
+        assert.equal(body.reasoning_effort, "none")
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(JSON.stringify(retrievalReply(body)))
       } catch (error) { errors.push(String(error)); res.destroy() }
@@ -1496,7 +1500,8 @@ try {
   if (registeredTool) await writeFile(mcpFile, lookupServerSource(codeModeTool, fast))
   await publish(path.join(path.dirname(cliPath), "opencode-reviewer.json"), { server: { baseURL: origin + "/review", model: "v2-production-reviewer",
         ...(retrievalModelCase ? { apiKey: "verdict-only-key", retrievalBaseURL: `http://127.0.0.1:${retrievalServer.address().port}/v1`,
-          retrievalModel: "v2-retrieval-only", retrievalApiKey: "retrieval-only-key" } : {}),
+          retrievalModel: "v2-retrieval-only", retrievalApiKey: "retrieval-only-key",
+          reasoningEffort: "disable", retrievalReasoningEffort: "disable" } : {}),
         stream: streaming, autoApprove: automatic && !nativePinCase, fastMode: fast, autoApproveDelaySeconds: approvalDelaySeconds,
          retrieval: retrievalCase,
         ...(directoryEditCase ? { reviewExternalDirectories: true } : {}),
