@@ -278,7 +278,7 @@ test("native statistics keeps loading and unavailable independent from aggregate
   assert.equal(hostStatisticsMessage(state), lifetimeReport(state.conversation.totals))
 })
 
-test("statistics styles only Safe/Unsafe values in both scopes without changing report text", () => {
+test("statistics distinguish ratings, decisions and totals with consistent theme colors in both scopes", () => {
   const totals = { ...empty(), safe: 3, unsafe: 1, ratingsSince: 1 }
   const state: StatisticsState = { open: true, view: "lifetime", unavailable: false, ancestry: "ready",
     totals, conversation: { totals: { ...totals, safe: 1, unsafe: 1 }, partialHistory: false } }
@@ -286,22 +286,25 @@ test("statistics styles only Safe/Unsafe values in both scopes without changing 
     state.view = view
     const parts = hostStatisticsParts(state)
     assert.equal(parts.map(part => part.text).join(""), hostStatisticsMessage(state))
-    assert.deepEqual(parts.filter(part => part.rating), [{ text: safe, rating: "safe" }, { text: unsafe, rating: "unsafe" }])
-    assert.ok(parts.some(part => !part.rating && part.text.endsWith("Safe: ")))
-    assert.ok(parts.some(part => !part.rating && part.text === "\nUnsafe: "))
+    const values = (tone: string) => parts.filter(part => part.tone === tone).map(part => part.text)
+    assert.deepEqual(values("success"), [safe, "0", "0"])
+    assert.deepEqual(values("error"), [unsafe, "0", "0"])
+    assert.deepEqual(values("warning"), ["0"])
+    assert.deepEqual(values("muted"), Array(4).fill("unavailable"))
+    assert.deepEqual(values("info"), ["Reviews", view === "lifetime" ? "4" : "2", "Permission decisions", "Performance", "Usage", "$0.0000"])
+    assert.deepEqual(parts.filter(part => part.bold).map(part => part.text), values("info"))
   }
   state.unavailable = true
   assert.deepEqual(hostStatisticsParts(state), [{ text: "Conversation statistics unavailable. Recorded totals have not been reset." }])
   state.unavailable = false; state.ancestry = "loading"
   assert.deepEqual(hostStatisticsParts(state), [{ text: "Loading recorded usage…" }], "Pending conversation reads cannot render cached values")
   state.view = "lifetime"; state.totals = empty()
-  assert.deepEqual(hostStatisticsParts(state).filter(part => part.rating), [
-    { text: "0 (n/a)", rating: "safe" }, { text: "0 (n/a)", rating: "unsafe" },
-  ])
+  assert.deepEqual(hostStatisticsParts(state).filter(part => part.text === "0 (n/a)").map(part => part.tone), ["success", "error"])
 })
 
-test("statistics palette opens the actual selected session and stale dialog closure cannot close a replacement", () => {
+test("Alt+S opens statistics in base mode and stale dialog closure cannot close a replacement", () => {
   let generation = 0, opened: string | undefined, enabled = true, closed = 0
+  let mode = "base"
   let route: { type: "session"; sessionID: string } | { type: "home" } = { type: "session", sessionID: "child" }
   const state: StatisticsState = { open: false, view: "lifetime", unavailable: false, ancestry: "none" }
   const controller = {
@@ -311,17 +314,25 @@ test("statistics palette opens the actual selected session and stale dialog clos
   } as StatisticsController
   let factory: (() => KeymapLayer) | undefined
   const callbacks: (() => void)[] = []
-  const context = { keymap: { layer(value: () => KeymapLayer) { factory = value } },
+  const context = { keymap: { mode: { current: () => mode }, layer(value: () => KeymapLayer) { factory = value } },
     ui: { router: { current: () => route }, dialog: { show(_render: unknown, close: () => void) { callbacks.push(close) } } },
   } as unknown as Plugin.Context
   const tracker = setupHostStatistics(context, context.keymap.layer, controller, () => state, () => enabled)
   tracker.register()
-  const command = factory!().commands![0]!
+  const layer = factory!()
+  assert.equal(layer.mode, "global")
+  const command = layer.commands![0]!
   assert.equal(command.id, "reviewer.lifetime")
+  assert.equal(command.bind, "alt+s")
+  assert.deepEqual(command.slash, { name: "reviewer-stats" })
   assert.equal(command.palette, true)
-  command.run()
+  const press = () => command.run(undefined, { sequence: "\x1bs" } as never)
+  press()
   assert.equal(opened, "child", "conversation ancestry belongs to the controller, not cached root guessing")
+  mode = "modal"
+  assert.equal(press(), false)
   assert.equal(callbacks.length, 1)
+  mode = "base"
   tracker.open("root")
   callbacks[0]!()
   assert.equal(state.open, true)

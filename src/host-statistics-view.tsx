@@ -1,4 +1,5 @@
-import { createSignal, For, onCleanup } from "solid-js"
+import { createMemo, createSignal, For, onCleanup } from "solid-js"
+import { CliRenderEvents, type ScrollBoxRenderable } from "@opentui/core"
 import type { Plugin } from "@opencode/plugin/tui"
 import type { RegisterLayer } from "./host-locations.js"
 import { empty, lifetimeCost, lifetimeReport, lifetimeReportParts, type LifetimeReportPart } from "./lifetime.js"
@@ -14,17 +15,18 @@ export function hostStatisticsMessage(state: StatisticsState): string {
   return lifetimeReport(state.conversation.totals)
 }
 
-export function hostStatisticsParts(state: StatisticsState): LifetimeReportPart[] {
+export function hostStatisticsParts(state: StatisticsState, width?: number, compact?: boolean): LifetimeReportPart[] {
   if (!state.unavailable) {
     const totals = state.view === "lifetime" ? state.totals
       : state.ancestry === "ready" ? state.conversation?.totals : undefined
-    if (totals) return lifetimeReportParts(totals)
+    if (totals) return lifetimeReportParts(totals, width, compact)
   }
   return [{ text: hostStatisticsMessage(state) }]
 }
 
 // Loading/error text must not collapse and recenter the native dialog between scopes.
-const reportLines = lifetimeReport(empty()).split("\n").length
+const reportLines = (compact: boolean) => lifetimeReportParts(empty(), undefined, compact).map(part => part.text).join("").split("\n").length
+const fullLines = reportLines(false), compactLines = reportLines(true)
 
 export interface HostStatisticsViewProps {
   context: Plugin.Context
@@ -39,11 +41,35 @@ export interface HostStatisticsViewProps {
 function HostStatisticsView(props: HostStatisticsViewProps) {
   const { context, controller, token } = props
   const [hover, setHover] = createSignal<StatisticsScope>()
+  const [height, setHeight] = createSignal(context.renderer.height)
+  const [width, setWidth] = createSignal(56)
+  const [contentHeight, setContentHeight] = createSignal(0)
+  const resize = () => setHeight(context.renderer.height)
+  context.renderer.on(CliRenderEvents.RESIZE, resize)
+  onCleanup(() => context.renderer.off(CliRenderEvents.RESIZE, resize))
+  // Reserve the dialog frame, title, tabs and footer before sizing the scroll area.
+  const compact = () => height() < fullLines + 9
+  const lines = () => compact() ? compactLines : fullLines
+  const visible = () => Math.max(1, Math.min(lines(), height() - (compact() ? 6 : 9)))
+  const parts = createMemo(() => hostStatisticsParts(props.state(), width(), compact()))
+  const color = (tone: LifetimeReportPart["tone"]) => {
+    const text = context.theme.text
+    return tone === "muted" ? text.muted : tone ? text.feedback[tone].base : text.base
+  }
+  let scroll: ScrollBoxRenderable | undefined
   const current = () => controller.current(token)
-  const select = (scope: StatisticsScope) => { if (current()) controller.select(scope) }
+  const select = (scope: StatisticsScope) => {
+    if (!current()) return
+    if (props.state().view !== scope) scroll?.scrollTo(0)
+    controller.select(scope)
+  }
   const close = () => { if (current()) context.ui.dialog.clear() }
   props.layer(() => ({ priority: 110, mode: "modal", enabled: current, commands: [
     { bind: "tab", title: uiText.lifetime.switchScope, run: () => select(props.state().view === "lifetime" ? "conversation" : "lifetime") },
+    { bind: "up", run: () => scroll?.scrollBy(-1) },
+    { bind: "down", run: () => scroll?.scrollBy(1) },
+    { bind: "pageup", run: () => scroll?.scrollBy(-visible()) },
+    { bind: "pagedown", run: () => scroll?.scrollBy(visible()) },
     { bind: "escape", title: uiText.lifetime.close, run: () => {
       if (context.renderer.getSelection()) { context.renderer.clearSelection(); return }
       close()
@@ -51,7 +77,7 @@ function HostStatisticsView(props: HostStatisticsViewProps) {
     { bind: "return", title: uiText.lifetime.close, run: close },
   ] }))
   onCleanup(() => controller.close(token))
-  return <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
+  return <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={compact() ? 0 : 1}>
     <box flexDirection="row" justifyContent="space-between">
       <text fg={context.theme.text.base}><b>{uiText.lifetime.title}</b></text>
       <text fg={context.theme.text.muted} onMouseUp={event => {
@@ -74,12 +100,21 @@ function HostStatisticsView(props: HostStatisticsViewProps) {
         </box>
       }}</For>
     </box>
-    <text id="reviewer.statistics.report" minHeight={reportLines} fg={context.theme.text.base}>
-      <For each={hostStatisticsParts(props.state())}>{part => <span style={{ fg: part.rating === "safe"
-        ? context.theme.text.feedback.success.base : part.rating === "unsafe"
-          ? context.theme.text.feedback.error.base : context.theme.text.base }}>{part.text}</span>}</For>
-    </text>
-    <text fg={context.theme.text.muted}>{uiText.lifetime.switchScope}</text>
+    <scrollbox ref={(node: ScrollBoxRenderable) => { scroll = node }} height={visible()} flexShrink={0}
+      scrollbarOptions={{ trackOptions: { backgroundColor: context.theme.background.raised.base, foregroundColor: context.theme.scrollbar.base } }}>
+      <box width="100%" flexShrink={0} onSizeChange={function() {
+        setWidth(this.width)
+        setContentHeight(this.height)
+      }}>
+        <text id="reviewer.statistics.report" minHeight={visible()} fg={context.theme.text.base}>
+          <For each={parts()}>{part => <span style={{ fg: color(part.tone) }}>{part.bold ? <b>{part.text}</b> : part.text}</span>}</For>
+        </text>
+      </box>
+    </scrollbox>
+    <box flexDirection="row" justifyContent="space-between">
+      <text fg={context.theme.text.muted}>{uiText.lifetime.switchScope}</text>
+      <text fg={context.theme.text.muted}>{contentHeight() > visible() ? uiText.lifetime.scroll : ""}</text>
+    </box>
   </box>
 }
 
@@ -94,12 +129,14 @@ export function setupHostStatistics(context: Plugin.Context, layer: RegisterLaye
     if (!controller.current(token)) return
     activeToken = token
     context.ui.dialog.show(() => {
-      context.ui.dialog.set({ size: "large", centered: true })
+      context.ui.dialog.set({ size: "medium", centered: true })
       return <HostStatisticsView context={context} layer={layer} controller={controller} state={state} token={token} />
     }, () => { controller.close(token); if (activeToken === token) activeToken = undefined })
   }
-  const register = () => layer(() => ({ mode: "global", commands: [{ id: "reviewer.lifetime", title: uiText.commands.lifetime,
-    group: uiText.commands.category, palette: true, slash: { name: "reviewer-stats" }, enabled, run: () => {
+  const register = () => layer(() => ({ mode: "global", priority: 100, commands: [{
+    id: "reviewer.lifetime", title: uiText.commands.lifetime, group: uiText.commands.category,
+    palette: true, slash: { name: "reviewer-stats" }, bind: "alt+s", enabled, run: (_input, event) => {
+      if (event?.sequence && context.keymap.mode.current() !== "base") return false
       const route = context.ui.router.current()
       open(route.type === "session" ? route.sessionID : undefined)
     } }] }))

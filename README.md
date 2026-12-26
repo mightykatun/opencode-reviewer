@@ -16,6 +16,9 @@ permission auto-approval, auto model steering, and Linux desktop status notifica
     <td>Review/outcome history panel: <strong>Alt+H</strong></td>
     <td>Custom reviewer instructions: <strong>Alt+I</strong></td>
   </tr>
+  <tr>
+    <td colspan="2">Reviewer statistics: <strong>Alt+S</strong></td>
+  </tr>
 </table>
 
 You can customize the review guidance, choose which permissions to review and decide
@@ -202,7 +205,7 @@ requests rated Unsafe.
 | `/reviewer` or Alt+R | Reviewer: Toggle for conversation | Turns review on or off for the main conversation and all its subagents. Turning it off also ends YOLO and stops pending reviews and countdowns. |
 | `/reviewer-yolo` or Alt+Y | Reviewer: Toggle YOLO mode | Switches between ordinary review and temporary YOLO. Has no effect while Reviewer is off. |
 | `/reviewer-history` or Alt+H | Reviewer: Report history | Opens saved reports. |
-| `/reviewer-stats` | Reviewer: Statistics | Opens usage totals. |
+| `/reviewer-stats` or Alt+S | Reviewer: Statistics | Opens lifetime and conversation statistics. |
 | `/reviewer-instructions` or Alt+I | Reviewer: Session instructions | Edits review rules for the conversation. |
 
 ## Additional details
@@ -236,6 +239,7 @@ before the first message and stays hidden on Home and subagent screens.
 | Alt+R | `keybinds["reviewer.toggle"]` |
 | Alt+Y | `keybinds["reviewer.yolo"]` |
 | Alt+H | `keybinds["reviewer.history.toggle"]` |
+| Alt+S | `keybinds["reviewer.lifetime"]` |
 | Alt+I | `keybinds["reviewer.instructions"]` |
 
 </details>
@@ -380,8 +384,8 @@ restart, plugin reload, invalid server policy or loss of the event stream, hosti
 verification or decision ledger clears it too.
 
 YOLO discards unsaved reports for requests it takes over. Previous usage still counts.
-YOLO approvals have their own statistics row and never generate an approval notification
-or history entry.
+Reviewer records the confirmation time of each YOLO approval for statistics. These
+approvals have their own count and never generate an approval notification or history entry.
 
 </details>
 
@@ -517,22 +521,29 @@ the panel.
 <details>
 <summary>Statistics and costs</summary>
 
-Open `/reviewer-stats` and press Tab or click to switch between Lifetime (everything in
-the state directory) and Conversation (the main conversation and its subagents). Totals
-survive restarts and report deletion. They include only saved counts, so pending or
+Press Alt+S or run `/reviewer-stats` to open Lifetime statistics. Press Tab or click to switch
+between Lifetime (everything in the state directory) and Conversation (the main conversation
+and its subagents). On short screens, scroll with the arrow keys or Page Up and Page Down.
+Press Escape to close the panel.
+
+Only Safe and Unsafe show percentages. A permission can be reviewed more than once,
+and YOLO can approve a permission without a review. Decision counts can therefore
+differ from the review count.
+
+Totals survive restarts and report deletion. They include only saved counts, so pending or
 dropped writes can leave totals short without warning. If storage fails, the view shows
 that statistics are unavailable.
 
 | Metric | What counts |
 | --- | --- |
 | Reviews | Each validated review, including re-reviews. Safe and Unsafe percentages use the sum of both ratings. |
-| Retries | Each extra request sent, including format corrections. Ordinary retrieval rounds are separate requests. |
-| Tokens | Reported usage across retrieval, retries and failed reviews. Input includes cached tokens. Missing usage shows as partial. |
-| Tool calls | Each attempted `read`, `list`, `glob`, `grep` or `ask_context`, including failed calls and direct attachment reads. Excludes `finish` and skipped reads. |
-| Cost | At `https://openrouter.ai/api/v1`, the reported charge. Elsewhere, an estimate using OpenCode's matching model and provider prices. Missing costs count as zero. Retrieval and verdict costs use their own endpoints. |
 | Approvals and rejections | Manual decisions count once per permission. Allow always counts as manual. An unattributed Allow once shows Manually approved in history but stays unclassified in statistics. Confirmed steering rejections count as Auto-rejected. |
 | YOLO-approved | One per confirmed YOLO permission, separate from ordinary auto-approvals and ratings. |
 | Average times | Review start to first rating and to validated report, excluding the countdown. |
+| Input and output tokens | Reported usage across retrieval, retries and failed reviews. Input includes cached tokens. Missing usage shows as partial. |
+| Retrieval tool calls | Each attempted `read`, `list`, `glob`, `grep` or `ask_context`, including failed calls and direct attachment reads. Excludes `finish` and skipped reads. |
+| Model retries | Each extra request sent, including format corrections. Ordinary retrieval rounds are separate requests. |
+| Total cost | At `https://openrouter.ai/api/v1`, the reported charge. Elsewhere, an estimate using OpenCode's matching model and provider prices. Missing costs count as zero. Retrieval and verdict costs use their own endpoints. |
 
 </details>
 

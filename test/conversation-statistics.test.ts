@@ -54,7 +54,7 @@ test("root, child and deep descendant contributions share persistent metrics whi
   const total = (reopened.query({ type: "totals", conversation: { root: "root" } }) as HistoryTotals)
   assert.deepEqual(total.conversation?.totals, combined.totals)
   assert.deepEqual(total.totals, add(add(combined.totals, conversation(reopened, "other").totals), conversation(reopened, "different").totals))
-  assert.match(lifetimeReport(combined.totals), /Safe: 2 \(66.7%\)/)
+  assert.match(lifetimeReport(combined.totals), /Safe +2 \(66.7%\)/)
 })
 
 test("both scopes retain failed/interrupted received usage, exclude missing usage, and deduplicate event replay", t => {
@@ -73,7 +73,7 @@ test("both scopes retain failed/interrupted received usage, exclude missing usag
   assert.equal(before.input, 290); assert.equal(before.output, 35)
   assert.equal(before.requests, 4); assert.equal(before.tokenRequests, 3); assert.equal(before.priced, 3)
   assert.equal(before.activity.retries, 3); assert.equal(before.activity.reviews, 1)
-  assert.match(lifetimeReport(before), /Tokens: 290 in 35 out \(partial coverage\)/)
+  assert.match(lifetimeReport(before), /Input tokens +290 \(partial coverage\)\n  Output tokens +35 \(partial coverage\)/)
 })
 
 test("deletion, rollback and restart cannot reduce or double-count conversation totals", t => {

@@ -8,9 +8,7 @@ function compactTokens(count: number): string {
   return String(count)
 }
 
-function statisticsRating(count: number, percentage: string | undefined): string {
-  return `${count} (${percentage === undefined ? "n/a" : `${percentage}%`})`
-}
+const counts = new Intl.NumberFormat("en-US")
 
 /**
  * User-facing interface copy. Edit the values here, then rebuild and restart
@@ -200,6 +198,7 @@ export const uiText = {
     close: "Close",
     scopeTab: (scope: "conversation" | "lifetime") => scope === "conversation" ? "Conversation" : "Lifetime",
     switchScope: "Tab: switch view",
+    scroll: "↑↓: scroll",
     noConversation: "Select a conversation to see its statistics.",
     conversationUnavailable: "Conversation statistics unavailable. Recorded totals have not been reset.",
     loading: "Loading recorded usage…",
@@ -214,22 +213,30 @@ export const uiText = {
     pricingCoverage: (available: number, total: number) => `Pricing available: ${available}/${total} requests`,
     since: (date: string) => `Recorded since: ${date}`,
     ratings: (safe: number, unsafe: number) => `ratings: ${safe} ✓ ${unsafe} ✗`,
-    dialogReviews: (count: number) => `Reviews: ${count}`,
-    dialogRetries: (count: number) => `Retries: ${count}`,
-    dialogTokens: (input: number, output: number, partial: boolean) => `Tokens: ${compactTokens(input)} in ${compactTokens(output)} out${partial ? " (partial coverage)" : ""}`,
-    dialogTokensUnavailable: "Tokens: unavailable",
-    dialogToolCalls: (count: number) => `Tool calls: ${count}`,
-    dialogCost: (amount: string) => `Cost: $${amount}`,
-    dialogSafeLabel: "Safe: ",
-    dialogUnsafeLabel: "Unsafe: ",
-    dialogRating: statisticsRating,
-    dialogAutoApproved: (count: number, percentage: string | undefined) => `Auto-approved: ${count} (${percentage === undefined ? "n/a" : `${percentage}%`})`,
-    dialogYoloApproved: (count: number) => `YOLO-approved: ${count}`,
-    dialogManuallyApproved: (count: number, percentage: string | undefined) => `Manually approved: ${count} (${percentage === undefined ? "n/a" : `${percentage}%`})`,
-    dialogAutoRejected: (count: number, percentage: string | undefined) => `Auto-rejected: ${count} (${percentage === undefined ? "n/a" : `${percentage}%`})`,
-    dialogRejected: (count: number, percentage: string | undefined) => `Rejected: ${count} (${percentage === undefined ? "n/a" : `${percentage}%`})`,
-    averageFullReport: (seconds: string | undefined) => `Average time to full report: ${seconds === undefined ? "unavailable" : `${seconds}s`}`,
-    averageRating: (seconds: string | undefined) => `Average time to rating: ${seconds === undefined ? "unavailable" : `${seconds}s`}`,
+    reviews: "Reviews",
+    safe: "Safe",
+    unsafe: "Unsafe",
+    decisions: "Permission decisions",
+    autoApproved: "Auto-approved",
+    manuallyApproved: "Manually approved",
+    yoloApproved: "YOLO-approved",
+    autoRejected: "Auto-rejected",
+    manuallyRejected: "Manually rejected",
+    performance: "Performance",
+    averageRating: "Avg. time to rating",
+    averageFullReport: "Avg. time to full report",
+    usage: "Usage",
+    input: "Input tokens",
+    output: "Output tokens",
+    toolCalls: "Retrieval tool calls",
+    retries: "Model retries",
+    totalCost: "Total cost",
+    noValue: "unavailable",
+    count: (value: number) => counts.format(value),
+    dialogRating: (count: number, total: number) => `${counts.format(count)} (${total ? `${(count / total * 100).toFixed(1)}%` : "n/a"})`,
+    dialogTokens: (value: number, partial: boolean) => `${compactTokens(value)}${partial ? " (partial coverage)" : ""}`,
+    dialogTime: (ms: number) => `${(ms / 1000).toFixed(2)}s`,
+    dialogCost: (cost: number) => `$${Number(cost).toFixed(4)}`,
     ratingsSince: (date: string) => `Ratings recorded since: ${date}`,
   },
   notifications: {

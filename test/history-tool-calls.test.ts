@@ -98,7 +98,7 @@ test("real retrieval, report resolution and interrupted work feed history and id
   const state = { open: true, view: "lifetime" as const, unavailable: false, ancestry: "ready" as const,
     totals: both.totals, conversation: both.conversation }
   assert.equal(hostStatisticsMessage(state), hostStatisticsMessage({ ...state, view: "conversation" }))
-  assert.match(hostStatisticsMessage(state), /Tokens: 30 in 6 out\nTool calls: 2\nCost:/)
+  assert.match(hostStatisticsMessage(state), /Input tokens +30\n  Output tokens +6\n  Retrieval tool calls +2\n  Model retries +0\n  Total cost/)
   const abort = new AbortController(), interrupted = { review: "interrupted", root: context.root }
   posts = 0
   await assert.rejects(review(shellEvidence(), config, abort.signal, { fetcher,

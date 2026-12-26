@@ -96,32 +96,56 @@ export function lifetimeCost(totals: LifetimeTotals): string {
   return uiText.lifetime.cost(totals.cost.toFixed(4))
 }
 
-export interface LifetimeReportPart { text: string; rating?: "safe" | "unsafe" }
+export interface LifetimeReportPart {
+  text: string
+  tone?: "info" | "success" | "error" | "warning" | "muted"
+  bold?: boolean
+}
 
-/** Preserve the plain report contract while exposing only rating values for styling. */
-export function lifetimeReportParts(totals: LifetimeTotals): LifetimeReportPart[] {
+/** Both scopes use the same rows. Only ratings share a denominator. */
+export function lifetimeReportParts(totals: LifetimeTotals, width = 56, compact = false): LifetimeReportPart[] {
+  const copy = uiText.lifetime
   const reviews = totals.safe + totals.unsafe, activity = totals.activity
-  const percentage = (count: number) => reviews ? (count / reviews * 100).toFixed(1) : undefined
-  // Rejections count native rejects. Automatic steering rejections are shown apart,
-  // so Rejected counts manual ones, disjoint like the two approval rows.
   const autoRejected = activity.autoRejected ?? 0, manuallyRejected = Math.max(0, activity.rejected - autoRejected)
-  return [{ text: [uiText.lifetime.dialogReviews(reviews), uiText.lifetime.dialogRetries(activity.retries),
-    totals.tokenRequests ? uiText.lifetime.dialogTokens(totals.input, totals.output, totals.tokenRequests < totals.requests) : uiText.lifetime.dialogTokensUnavailable,
-    uiText.lifetime.dialogToolCalls(activity.toolCalls),
-    uiText.lifetime.dialogCost(totals.cost.toFixed(4)),
-    "", uiText.lifetime.dialogSafeLabel].join("\n") },
-    { text: uiText.lifetime.dialogRating(totals.safe, percentage(totals.safe)), rating: "safe" },
-    { text: `\n${uiText.lifetime.dialogUnsafeLabel}` },
-    { text: uiText.lifetime.dialogRating(totals.unsafe, percentage(totals.unsafe)), rating: "unsafe" },
-    { text: ["",
-    uiText.lifetime.dialogAutoApproved(activity.autoApproved, percentage(activity.autoApproved)),
-    uiText.lifetime.dialogYoloApproved(activity.yoloApproved ?? 0),
-    uiText.lifetime.dialogManuallyApproved(activity.manuallyApproved, percentage(activity.manuallyApproved)),
-    uiText.lifetime.dialogAutoRejected(autoRejected, percentage(autoRejected)),
-    uiText.lifetime.dialogRejected(manuallyRejected, percentage(manuallyRejected)),
-    "", uiText.lifetime.averageFullReport(activity.timedReviews ? (activity.meanFullReportMs / 1000).toFixed(2) : undefined),
-    uiText.lifetime.averageRating(activity.timedReviews ? (activity.meanRatingMs / 1000).toFixed(2) : undefined),
-  ].join("\n") }]
+  const parts: LifetimeReportPart[] = []
+  const heading = (text: string) => {
+    if (parts.length) parts.push({ text: compact ? "\n" : "\n\n" })
+    parts.push({ text, tone: "info", bold: true })
+  }
+  const value = (label: string, text: string, tone?: LifetimeReportPart["tone"], bold = false) => {
+    const gap = width - label.length - text.length
+    parts.push({ text: gap > 0 ? " ".repeat(gap) : "\n" + " ".repeat(Math.max(0, width - text.length)) })
+    parts.push({ text, tone, bold })
+  }
+  const row = (label: string, text?: string, tone?: LifetimeReportPart["tone"], bold = false) => {
+    const indent = `  ${label}`
+    parts.push({ text: `\n${indent}` })
+    value(indent, text ?? copy.noValue, text === undefined ? "muted" : tone, bold)
+  }
+  heading(copy.reviews)
+  value(copy.reviews, copy.count(reviews), "info", true)
+  row(copy.safe, copy.dialogRating(totals.safe, reviews), "success")
+  row(copy.unsafe, copy.dialogRating(totals.unsafe, reviews), "error")
+
+  heading(copy.decisions)
+  row(copy.autoApproved, copy.count(activity.autoApproved), "success")
+  row(copy.manuallyApproved, copy.count(activity.manuallyApproved), "success")
+  row(copy.yoloApproved, copy.count(activity.yoloApproved ?? 0), "warning")
+  row(copy.autoRejected, copy.count(autoRejected), "error")
+  row(copy.manuallyRejected, copy.count(manuallyRejected), "error")
+
+  heading(copy.performance)
+  row(copy.averageRating, activity.timedReviews ? copy.dialogTime(activity.meanRatingMs) : undefined)
+  row(copy.averageFullReport, activity.timedReviews ? copy.dialogTime(activity.meanFullReportMs) : undefined)
+
+  heading(copy.usage)
+  const tokens = (count: number) => totals.tokenRequests ? copy.dialogTokens(count, totals.tokenRequests < totals.requests) : undefined
+  row(copy.input, tokens(totals.input))
+  row(copy.output, tokens(totals.output))
+  row(copy.toolCalls, copy.count(activity.toolCalls))
+  row(copy.retries, copy.count(activity.retries))
+  row(copy.totalCost, copy.dialogCost(totals.cost), "info", true)
+  return parts
 }
 
 export function lifetimeReport(totals: LifetimeTotals): string {

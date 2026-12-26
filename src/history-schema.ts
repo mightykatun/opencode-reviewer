@@ -110,6 +110,8 @@ export class HistorySQL {
       if (!count(meta.revision)) throw new HistoryInvalid("Invalid aggregate revision")
       this.parseTotals(meta.totals)
       db.exec("CREATE TABLE IF NOT EXISTS yolo_approval_totals (id TEXT PRIMARY KEY, count INTEGER NOT NULL)")
+      db.exec("CREATE TABLE IF NOT EXISTS yolo_approvals (entry TEXT PRIMARY KEY, root TEXT NOT NULL, at INTEGER NOT NULL)")
+      db.exec("CREATE INDEX IF NOT EXISTS yolo_approvals_at ON yolo_approvals(at, root)")
     })
   }
   private statement(sql: string) {
@@ -194,10 +196,13 @@ export class HistorySQL {
   }
   private event(e: Exclude<HistoryEvent, { type: "sessionDeleted" }>) {
     if (e.type === "yoloConfirmed") {
-      const key = opaque(e.type, opaque(e.context.permission))
+      const entry = opaque(e.context.permission), root = rootID(e.context)
+      const key = opaque(e.type, entry)
       if (this.get("SELECT id FROM contributions WHERE id=?", key)) return
       this.run("INSERT INTO contributions VALUES (?)", key)
-      for (const id of [LIFETIME, opaque(e.context.root)]) {
+      // Keep the first confirmation time. A replay of an older count has no known date.
+      this.run("INSERT INTO yolo_approvals (entry,root,at) VALUES (?,?,?)", entry, root, e.at)
+      for (const id of [LIFETIME, root]) {
         this.run("INSERT INTO yolo_approval_totals VALUES (?,1) ON CONFLICT(id) DO UPDATE SET count=count+1", id)
       }
       this.run("UPDATE meta SET revision=revision+1 WHERE id=1")

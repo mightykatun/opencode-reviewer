@@ -1,6 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { add, empty, validate, lifetimeCost, lifetimeReport } from "../src/lifetime.js"
+import { add, empty, validate, lifetimeCost, lifetimeReport, lifetimeReportParts, type LifetimeTotals } from "../src/lifetime.js"
+
+const rows = (totals: LifetimeTotals) => lifetimeReport(totals).replace(/ +/g, " ").split("\n").map(line => line.trim())
 
 test("pure aggregate helpers retain weighted means and exact compact presentation", () => {
   let totals = empty()
@@ -11,30 +13,45 @@ test("pure aggregate helpers retain weighted means and exact compact presentatio
   totals = add(totals, { ...empty(), requests: 2, tokenRequests: 1, input: 100, output: 20, priced: 2, cost: 0.15, since: 2,
     activity: { ...empty().activity, usageRequests: 2, retries: 2, autoApproved: 1, manuallyApproved: 2, rejected: 1, since: 2 } })
   assert.equal(totals.activity.timedReviews, 4)
-  assert.equal(lifetimeReport(totals), [
-    "Reviews: 4", "Retries: 2", "Tokens: 100 in 20 out (partial coverage)", "Tool calls: 0", "Cost: $0.1500", "",
-    "Safe: 2 (50.0%)", "Unsafe: 2 (50.0%)", "Auto-approved: 1 (25.0%)", "YOLO-approved: 0", "Manually approved: 2 (50.0%)", "Auto-rejected: 0 (0.0%)", "Rejected: 1 (25.0%)", "",
-    "Average time to full report: 4.00s", "Average time to rating: 0.55s",
-  ].join("\n"))
+  assert.deepEqual(rows(totals), [
+    "Reviews 4", "Safe 2 (50.0%)", "Unsafe 2 (50.0%)", "",
+    "Permission decisions", "Auto-approved 1", "Manually approved 2", "YOLO-approved 0", "Auto-rejected 0", "Manually rejected 1", "",
+    "Performance", "Avg. time to rating 0.55s", "Avg. time to full report 4.00s", "",
+    "Usage", "Input tokens 100 (partial coverage)", "Output tokens 20 (partial coverage)", "Retrieval tool calls 0", "Model retries 2", "Total cost $0.1500",
+  ])
   assert.equal(totals.since, 2); assert.equal(totals.ratingsSince, 1)
 })
 
 test("missing costs count as zero without pricing labels while token coverage stays independent", () => {
   assert.equal(lifetimeCost(empty()), "lifetime: no recorded usage")
-  assert.equal(lifetimeReport(empty()), ["Reviews: 0", "Retries: 0", "Tokens: unavailable", "Tool calls: 0", "Cost: $0.0000", "",
-    "Safe: 0 (n/a)", "Unsafe: 0 (n/a)", "Auto-approved: 0 (n/a)", "YOLO-approved: 0", "Manually approved: 0 (n/a)", "Auto-rejected: 0 (n/a)", "Rejected: 0 (n/a)", "",
-    "Average time to full report: unavailable", "Average time to rating: unavailable"].join("\n"))
+  assert.deepEqual(rows(empty()), ["Reviews 0", "Safe 0 (n/a)", "Unsafe 0 (n/a)", "",
+    "Permission decisions", "Auto-approved 0", "Manually approved 0", "YOLO-approved 0", "Auto-rejected 0", "Manually rejected 0", "",
+    "Performance", "Avg. time to rating unavailable", "Avg. time to full report unavailable", "",
+    "Usage", "Input tokens unavailable", "Output tokens unavailable", "Retrieval tool calls 0", "Model retries 0", "Total cost $0.0000"])
   const unpriced = { ...empty(), requests: 1, tokenRequests: 1, input: 10, output: 2, since: 1 }
   assert.equal(lifetimeCost(unpriced), "lifetime: $0.0000")
   const zero = { ...empty(), requests: 1, priced: 1, since: 1 }
   assert.equal(lifetimeCost(zero), "lifetime: $0.0000")
-  assert.match(lifetimeReport(zero), /Tokens: unavailable/)
+  assert.match(lifetimeReport(zero), /Input tokens +unavailable/)
   const mixed = add(unpriced, zero)
   assert.equal(lifetimeCost(mixed), "lifetime: $0.0000")
-  assert.match(lifetimeReport(mixed), /Tokens: 10 in 2 out \(partial coverage\)/)
+  assert.match(lifetimeReport(mixed), /Input tokens +10 \(partial coverage\)\n  Output tokens +2 \(partial coverage\)/)
   const paid = add(mixed, { ...empty(), requests: 1, priced: 1, cost: 0.25, since: 1 })
   assert.equal(lifetimeCost(paid), "lifetime: $0.2500")
-  assert.ok(lifetimeReport(paid).split("\n").includes("Cost: $0.2500"))
+  assert.ok(rows(paid).includes("Total cost $0.2500"))
+})
+
+test("statistics align grouped counts, limit percentages to ratings and preserve values on narrow screens", () => {
+  const totals = { ...empty(), safe: 1125, unsafe: 125, activity: { ...empty().activity, autoApproved: 1050, yoloApproved: 42 } }
+  const full = lifetimeReport(totals).split("\n")
+  assert.ok(full.filter(line => /\d|unavailable/.test(line)).every(line => line.length === 56))
+  assert.deepEqual(full.filter(line => line.includes("%")).map(line => line.trim().replace(/ +/g, " ")), ["Safe 1,125 (90.0%)", "Unsafe 125 (10.0%)"])
+  assert.ok(rows(totals).includes("Reviews 1,250"))
+  assert.ok(rows(totals).includes("Auto-approved 1,050"))
+  assert.ok(rows(totals).includes("YOLO-approved 42"))
+  const narrow = lifetimeReportParts(totals, 30, true).map(part => part.text).join("")
+  assert.ok(narrow.split("\n").every(line => line.length <= 30 && line.length > 0))
+  assert.equal(narrow.replace(/\s+/g, " "), full.join("\n").replace(/\s+/g, " "))
 })
 
 test("invalid aggregate components and overflow fail explicitly", () => {
@@ -58,28 +75,29 @@ test("invalid aggregate components and overflow fail explicitly", () => {
 })
 
 test("statistics abbreviate token counts without rounding up or changing recorded totals", () => {
-  for (const [input, output, expected] of [
-    [544897, 111913, "544k in 111k out"],
-    [2300, 999, "2.3k in 999 out"],
-    [1000, 0, "1k in 0 out"],
-    [999999, 1000000, "999k in 1M out"],
-    [2300000, 12999, "2.3M in 12.9k out"],
-    [2300000000, 2300000000000, "2.3B in 2.3T out"],
-    [Number.MAX_SAFE_INTEGER, 1000000000000000, "9Q in 1Q out"],
+  for (const [input, output, expectedInput, expectedOutput] of [
+    [544897, 111913, "544k", "111k"],
+    [2300, 999, "2.3k", "999"],
+    [1000, 0, "1k", "0"],
+    [999999, 1000000, "999k", "1M"],
+    [2300000, 12999, "2.3M", "12.9k"],
+    [2300000000, 2300000000000, "2.3B", "2.3T"],
+    [Number.MAX_SAFE_INTEGER, 1000000000000000, "9Q", "1Q"],
   ] as const) {
     const totals = { ...empty(), requests: 1, tokenRequests: 1, input, output, since: 1 }
-    assert.ok(lifetimeReport(totals).split("\n").includes(`Tokens: ${expected}`))
+    assert.ok(rows(totals).includes(`Input tokens ${expectedInput}`))
+    assert.ok(rows(totals).includes(`Output tokens ${expectedOutput}`))
     assert.equal(totals.input, input); assert.equal(totals.output, output)
   }
 })
 
-test("automatic steering rejections are a separate row and Rejected counts only manual rejections", () => {
+test("automatic steering rejections are separate from manual rejections", () => {
   const totals = { ...empty(), safe: 1, unsafe: 3, ratingsSince: 1,
     activity: { ...empty().activity, reviews: 4, rejected: 3, autoRejected: 2, since: 1 } }
-  const lines = lifetimeReport(totals).split("\n")
-  assert.ok(lines.includes("Auto-rejected: 2 (50.0%)"))
-  assert.ok(lines.includes("Rejected: 1 (25.0%)"))
-  assert.ok(lines.indexOf("Manually approved: 0 (0.0%)") < lines.indexOf("Auto-rejected: 2 (50.0%)"))
+  const lines = rows(totals)
+  assert.ok(lines.includes("Auto-rejected 2"))
+  assert.ok(lines.includes("Manually rejected 1"))
+  assert.ok(lines.indexOf("Manually approved 0") < lines.indexOf("Auto-rejected 2"))
   const inconsistent = { ...totals, activity: { ...totals.activity, rejected: 1 } }
-  assert.ok(lifetimeReport(inconsistent).split("\n").includes("Rejected: 0 (0.0%)"), "never negative")
+  assert.ok(rows(inconsistent).includes("Manually rejected 0"), "never negative")
 })

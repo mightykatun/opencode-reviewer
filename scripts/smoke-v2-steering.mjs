@@ -500,7 +500,10 @@ export default { id: production.id, async setup(ctx) {
       await until("saved Auto rejected label", () => capture().includes("Auto rejected"))
       await writeFile(path.join(artifacts, "history.txt"), capture())
       await command({ type: "statistics" })
-      await until("automatic and manual rejection statistics", () => capture().includes(`Auto-rejected: ${expected} (`) && capture().includes("Rejected: 0 (0.0%)"))
+      await until("automatic and manual rejection statistics", () => {
+        const rows = capture().replace(/ +/g, " ")
+        return rows.includes(`Auto-rejected ${expected}`) && rows.includes("Manually rejected 0")
+      })
       await writeFile(path.join(artifacts, "statistics.txt"), capture())
     }
     await publish(path.join(artifacts, "results.json"), { outcome: "pass", version, scenario, sessionID, database: db, notices, native })

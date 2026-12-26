@@ -117,6 +117,8 @@ async function reviewMonitor(ctx, { record, location, options, save }) {
       if (node.id === "reviewer.statistics.report" && node.visible) record.statisticsReport = {
         num: node.num, x: node.x, y: node.y, width: node.width, height: node.height, text: node.plainText,
         chunks: node.textNode.toChunks().map(chunk => ({ text: chunk.text,
+          info: chunk.fg?.equals(ctx.theme.text.feedback.info.base) === true,
+          warning: chunk.fg?.equals(ctx.theme.text.feedback.warning.base) === true,
           safe: chunk.fg?.equals(ctx.theme.text.feedback.success.base) === true,
           unsafe: chunk.fg?.equals(ctx.theme.text.feedback.error.base) === true })),
       }
@@ -2884,9 +2886,10 @@ try {
     runtime.tmux("send-keys", "-t", "v2-review", "Escape")
     await until("history keyboard close", record => record?.mode === "base" && !capture().includes("Analysis history"))
     await saveCapture("history-keyboard-closed")
-    const statisticsCommand = await command({ type: "keymap", id: "reviewer.lifetime", dispatch: true })
+    const statisticsCommand = await command({ type: "keymap", id: "reviewer.lifetime" })
     assert.equal(statisticsCommand.registered, true)
     assert.equal(statisticsCommand.enabled, true)
+    runtime.tmux("send-keys", "-t", "v2-review", "-l", "\x1bs")
     const statisticsScreen = (record, screen) => {
       assert.deepEqual(record.route, { type: "session", sessionID })
       assert.equal(record.mode, "modal", "Actual native statistics dialog owns the input mode")
@@ -2894,23 +2897,34 @@ try {
       assert.match(screen, /Conversation/)
       assert.match(screen, /Lifetime/)
       assert.match(screen, /Tab: switch view/)
-      assert.match(screen, /Reviews: 1/)
-      assert.match(screen, /Retries: 0/)
-       assert.match(screen, /Tokens: 23 in 11 out/)
-       assert.ok(screen.includes(`Tool calls: ${expectedToolCalls}`))
-       assert.ok(record.statisticsReport?.text.includes(`Tokens: 23 in 11 out\nTool calls: ${expectedToolCalls}\n`),
-         "Both statistics scopes render tool calls directly below tokens")
-      assert.match(screen, /Safe: 1 \(100\.0%\)/)
-      assert.match(screen, /Unsafe: 0 \(0\.0%\)/)
-      assert.match(screen, /Auto-approved: 1 \(100\.0%\)/)
-      assert.match(screen, /Manually approved: 0 \(0\.0%\)/)
-      assert.match(screen, /Rejected: 0 \(0\.0%\)/)
+      const rows = screen.replace(/ +/g, " ")
+      assert.match(rows, /Reviews 1\b/)
+      assert.match(rows, /Safe 1 \(100\.0%\)/)
+      assert.match(rows, /Unsafe 0 \(0\.0%\)/)
+      assert.match(rows, /Permission decisions/)
+      assert.match(rows, /Auto-approved 1\b/)
+      assert.match(rows, /Manually approved 0\b/)
+      assert.match(rows, /YOLO-approved 0\b/)
+      assert.match(rows, /Auto-rejected 0\b/)
+      assert.match(rows, /Manually rejected 0\b/)
+      assert.match(rows, /Performance/)
+      assert.match(rows, /Avg\. time to rating \d+\.\d{2}s/)
+      assert.match(rows, /Avg\. time to full report \d+\.\d{2}s/)
+      assert.match(rows, /Usage/)
+      assert.match(rows, /Input tokens 23\b/)
+      assert.match(rows, /Output tokens 11\b/)
+      assert.ok(rows.includes(`Retrieval tool calls ${expectedToolCalls}`))
+      assert.match(rows, /Model retries 0\b/)
+      assert.match(rows, /Total cost \$0\.0000/)
+      assert.ok(record.statisticsReport.text.replace(/ +/g, " ").includes(`Output tokens 11\n Retrieval tool calls ${expectedToolCalls}\n`))
+      assert.ok(record.statisticsReport.chunks.some(chunk => chunk.text === "Performance" && chunk.info))
+      assert.ok(record.statisticsReport.chunks.some(chunk => chunk.text === "0" && chunk.warning), "YOLO count uses the warning color")
       assert.ok(record.statisticsReport?.chunks.some(chunk => chunk.text === "1 (100.0%)" && chunk.safe), "Safe values use the actual success theme color")
       assert.ok(record.statisticsReport?.chunks.some(chunk => chunk.text === "0 (0.0%)" && chunk.unsafe), "Unsafe values use the actual error theme color")
       assert.doesNotMatch(screen, /Analysis history|Permission analysis|Loading recorded usage|statistics unavailable/)
       assert.equal(calls.filter(call => call.url === "/v1/chat/completions").length, 2)
     }
-    await until("rendered native lifetime statistics dialog", record => {
+    await until("Alt+S opens the native lifetime statistics dialog", record => {
       try { statisticsScreen(record, capture()); return true } catch { return false }
     }, 15000).catch(async error => {
       const record = await observations()
@@ -2948,8 +2962,8 @@ try {
     assert.ok(frames.length > 0, "The scope transition must paint real native frames")
     for (const frame of frames) {
       assert.ok(frame.report, "Statistics report cannot disappear for even one observed frame")
-      assert.match(frame.report.text, /Safe: 1 \(100\.0%\)/)
-      assert.match(frame.report.text, /Unsafe: 0 \(0\.0%\)/)
+      assert.match(frame.report.text, /Safe +1 \(100\.0%\)/)
+      assert.match(frame.report.text, /Unsafe +0 \(0\.0%\)/)
       for (const property of ["num", "x", "y", "width", "height"])
         assert.equal(frame.report[property], geometry[property], `Stable native statistics ${property} through scope changes`)
     }
@@ -2957,6 +2971,22 @@ try {
     runtime.tmux("send-keys", "-t", "v2-review", "Tab")
     await until("lifetime scope restored after frame continuity check", () => tabRendition() === lifetimeTabs, 5000)
     await publish(path.join(artifacts, "statistics-native-tabs.json"), { lifetimeTabs, conversationTabs, restoredTabs: tabRendition() })
+    if (scenario === "normal-history") {
+      resizeWindow(24)
+      await until("compact statistics fit in 24 rows", record => {
+        if (record.terminal.height !== 24) return false
+        try { statisticsScreen(record, capture()); return true } catch { return false }
+      })
+      await saveCapture("statistics-compact")
+      resizeWindow(16)
+      await until("short statistics show scroll controls", record => record.terminal.height === 16
+        && capture().includes("↑↓: scroll") && !capture().includes("Total cost"))
+      runtime.tmux("send-keys", "-t", "v2-review", "PageDown")
+      await until("statistics scroll to usage", () => /Total cost +\$0\.0000/.test(capture()))
+      await saveCapture("statistics-scrolled")
+      resizeWindow(40)
+      await until("statistics restore after resize", record => record.terminal.height === 40 && capture().includes("Permission decisions"))
+    }
     runtime.tmux("send-keys", "-t", "v2-review", "Escape")
     await until("native statistics keyboard close", record => record?.mode === "base" && !capture().includes("Reviewer statistics"))
     assert.deepEqual(await savedHistory(), historyEvidence, "All production browsing/statistics leaves saved truth unchanged")
@@ -3033,10 +3063,11 @@ try {
       const statisticsScreen = (record, screen) => {
         assert.equal(record.mode, "modal")
         assert.match(screen, /Reviewer statistics/)
-        assert.match(screen, /Reviews: 1/)
-        assert.match(screen, /Auto-approved: 0 \(0\.0%\)/)
-        assert.ok(screen.includes(manualReply === "always" ? "Manually approved: 1 (100.0%)" : "Manually approved: 0 (0.0%)"))
-        assert.ok(screen.includes(manualReply === "reject" ? "Rejected: 1 (100.0%)" : "Rejected: 0 (0.0%)"))
+        const rows = screen.replace(/ +/g, " ")
+        assert.match(rows, /Reviews 1\b/)
+        assert.match(rows, /Auto-approved 0\b/)
+        assert.ok(rows.includes(`Manually approved ${manualReply === "always" ? 1 : 0}`))
+        assert.ok(rows.includes(`Manually rejected ${manualReply === "reject" ? 1 : 0}`))
         assert.doesNotMatch(screen, /Analysis history|Loading recorded usage|statistics unavailable/)
       }
       await until("native decision lifetime statistics rendered", record => {

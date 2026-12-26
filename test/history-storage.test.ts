@@ -25,8 +25,12 @@ test("YOLO confirmations deduplicate across writers with no report or ordinary o
   const event = { type: "yoloConfirmed" as const, at: 101, context: { root: "root", session: "child", permission: "p1" } }
   f.apply(event)
   const second = f.second()
-  second.apply("writer2", 1, encodeEvent(event))
-  f.apply({ ...event, context: { root: "another", session: "another", permission: "p2" } })
+  second.apply("writer2", 1, encodeEvent({ ...event, at: 999 }))
+  f.apply({ ...event, at: 202, context: { root: "another", session: "another", permission: "p2" } })
+  assert.deepEqual(f.db.prepare("SELECT * FROM yolo_approvals ORDER BY at").all().map(row => ({ ...row })), [
+    { entry: entryID({ ...context, permission: "p1" }), root: rootID(context), at: 101 },
+    { entry: entryID({ ...context, permission: "p2" }), root: rootID({ root: "another" }), at: 202 },
+  ])
   const totals = second.query({ type: "totals", conversation: { root: "root" } }) as HistoryTotals
   assert.equal(totals.totals.activity.yoloApproved, 2)
   assert.equal(totals.conversation!.totals.activity.yoloApproved, 1)
@@ -37,6 +41,20 @@ test("YOLO confirmations deduplicate across writers with no report or ordinary o
     assert.equal(f.db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n, 0)
   }
   assert.throws(() => encodeEvent({ ...event, context }))
+})
+
+test("opening a counts-only YOLO store preserves old counts and dates only new permissions", t => {
+  const f = fixture(t)
+  const event = { type: "yoloConfirmed" as const, at: 101, context: { root: "root", session: "child", permission: "old" } }
+  f.apply(event)
+  f.db.exec("DROP TABLE yolo_approvals")
+  const reopened = f.second()
+  reopened.apply("writer2", 1, encodeEvent({ ...event, at: 202 }))
+  reopened.apply("writer2", 2, encodeEvent({ ...event, at: 303, context: { ...event.context, permission: "new" } }))
+  const totals = reopened.query({ type: "totals", conversation: { root: "root" } }) as HistoryTotals
+  assert.equal(totals.totals.activity.yoloApproved, 2)
+  assert.equal(totals.conversation!.totals.activity.yoloApproved, 2)
+  assert.deepEqual(f.db.prepare("SELECT at FROM yolo_approvals").all().map(row => row.at), [303])
 })
 
 test("validated report controls survive resolved storage and remain escaped for display", t => {
