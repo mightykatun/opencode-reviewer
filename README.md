@@ -10,7 +10,7 @@ permission auto-approval, auto model steering, and Linux desktop status notifica
 <table>
   <tr>
     <td colspan=2>Toggle Reviewer for the conversation: <strong>Alt+R</strong></td>
-    <td>Toggle YOLO mode (allow all): <strong>Alt+Y</strong></td>
+    <td>Toggle YOLO mode: <strong>Alt+Y</strong></td>
   </tr>
   <tr>
     <td>Review/outcome history panel: <strong>Alt+H</strong></td>
